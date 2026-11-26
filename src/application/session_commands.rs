@@ -35,6 +35,49 @@ pub async fn delete_session(app: Arc<App>, id: String) -> Result<(), Application
   session_edit::delete(&app, &id).await?;
   Ok(())
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchDeleteSessions {
+  pub ids: Vec<String>,
+}
+
+pub async fn batch_delete_sessions(
+  app: Arc<App>,
+  input: BatchDeleteSessions,
+) -> Result<Value, ApplicationError> {
+  use futures_util::stream::{self, StreamExt};
+  app.lifecycle.require_open()?;
+  if input.ids.is_empty() || input.ids.len() > 500 {
+    return Err(ApplicationError::invalid("ids must contain between 1 and 500 items"));
+  }
+  let mut seen = std::collections::HashSet::with_capacity(input.ids.len());
+  let ids: Vec<String> = input.ids.into_iter().filter(|id| seen.insert(id.clone())).collect();
+  let outcomes: Vec<(String, Result<(), ApplicationError>)> = stream::iter(ids)
+    .map(|id| {
+      let app = app.clone();
+      async move {
+        let result = session_edit::delete(&app, &id).await.map(|_| ());
+        (id, result)
+      }
+    })
+    .buffered(4)
+    .collect()
+    .await;
+  let mut succeeded = Vec::new();
+  let mut failed = Vec::new();
+  for (id, result) in outcomes {
+    match result {
+      Ok(()) => succeeded.push(id),
+      Err(err) => failed.push(json!({
+        "id": id,
+        "status": err.kind.http_status(),
+        "error": err.message,
+      })),
+    }
+  }
+  Ok(json!({ "succeeded": succeeded, "failed": failed }))
+}
 pub async fn cancel_input(
   app: Arc<App>,
   (id, entry): (String, usize),

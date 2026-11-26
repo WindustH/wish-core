@@ -15,6 +15,22 @@ pub enum ErrorKind {
   Rejected,
   Timeout,
 }
+impl ErrorKind {
+  pub fn http_status(self) -> u16 {
+    match self {
+      Self::InvalidInput => 400,
+      Self::Conflict => 409,
+      Self::NotFound => 404,
+      Self::Unauthorized => 401,
+      Self::Forbidden => 403,
+      Self::Internal => 500,
+      Self::Unsupported => 501,
+      Self::Upstream => 502,
+      Self::Rejected => 422,
+      Self::Timeout => 504,
+    }
+  }
+}
 #[derive(Debug)]
 pub struct ApplicationError {
   pub kind: ErrorKind,

@@ -1,4 +1,5 @@
 //! Live website resources store an address on the development host, never a copy of its pages.
+//! HTML files can also be served on an isolated preview origin with static sibling assets.
 use super::{
   app::App,
   attachments,
@@ -7,10 +8,17 @@ use super::{
 use crate::storage::blobs;
 use reqwest::Url;
 use serde::Deserialize;
-use std::sync::Arc;
-use tokio::io::AsyncReadExt;
+use std::{
+  collections::HashMap,
+  path::{Component, Path, PathBuf},
+  sync::{Arc, Mutex},
+  time::{Duration, Instant},
+};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::sync::CancellationToken;
 
 use blobs::{WEBSITE_MIME, WEBSITE_PREFIX};
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Website {
@@ -38,6 +46,7 @@ fn address(raw: &str) -> Result<Url, ApplicationError> {
   }
   Ok(url)
 }
+
 pub async fn create(
   app: &Arc<App>,
   owner: &str,
@@ -74,46 +83,295 @@ pub async fn create(
   .await
 }
 
-pub struct WebsiteSource {
-  pub url: Url,
-  entry: std::path::PathBuf,
+pub enum PreviewTarget {
+  Upstream { url: Url, entry: PathBuf },
+  StaticDir { root: PathBuf, entry: PathBuf, entry_path: String },
+  StaticBlob { file: PathBuf },
 }
-impl WebsiteSource {
+
+pub(crate) struct StaticFile {
+  pub file: tokio::fs::File,
+  pub length: u64,
+  pub version: String,
+  pub mime_type: String,
+}
+
+pub(crate) enum StaticError {
+  NotFound,
+  Internal,
+}
+
+impl PreviewTarget {
+  pub fn kind(&self) -> &'static str {
+    match self {
+      Self::Upstream { .. } => "upstream",
+      Self::StaticDir { .. } => "static_dir",
+      Self::StaticBlob { .. } => "static_blob",
+    }
+  }
+
+  pub fn site_path(&self) -> &str {
+    match self {
+      Self::Upstream { url, .. } => &url[url::Position::BeforePath..],
+      Self::StaticDir { entry_path, .. } => entry_path.as_str(),
+      Self::StaticBlob { .. } => "/",
+    }
+  }
+
   pub async fn available(&self) -> bool {
-    tokio::fs::try_exists(&self.entry).await.unwrap_or(false)
+    let path = match self {
+      Self::Upstream { entry, .. } | Self::StaticDir { entry, .. } => entry,
+      Self::StaticBlob { file } => file,
+    };
+    tokio::fs::try_exists(path).await.unwrap_or(false)
+  }
+
+  pub(crate) async fn open_static(&self, raw_path: &str) -> Result<StaticFile, StaticError> {
+    match self {
+      Self::Upstream { .. } => Err(StaticError::NotFound),
+      Self::StaticBlob { file } => {
+        if raw_path != "/" {
+          return Err(StaticError::NotFound);
+        }
+        open_regular_file(file, Some("text/html;charset=utf-8")).await
+      }
+      Self::StaticDir { root, entry, .. } => {
+        let trimmed = raw_path.strip_prefix('/').unwrap_or(raw_path);
+        let candidate = if trimmed.is_empty() {
+          let index = root.join("index.html");
+          match resolve_under_root(root, &index).await {
+            Ok(path) => path,
+            Err(_) => resolve_under_root(root, entry).await?,
+          }
+        } else {
+          let decoded = percent_decode_utf8(trimmed).ok_or(StaticError::NotFound)?;
+          if decoded.contains('\0') || decoded.contains('\\') {
+            return Err(StaticError::NotFound);
+          }
+          let trailing_slash = decoded.ends_with('/');
+          let rel = decoded.strip_suffix('/').unwrap_or(&decoded);
+          let mut path = root.clone();
+          for segment in rel.split('/') {
+            if segment.is_empty() || segment.starts_with('.') {
+              return Err(StaticError::NotFound);
+            }
+            path.push(segment);
+          }
+          if trailing_slash {
+            path.push("index.html");
+          }
+          resolve_under_root(root, &path).await?
+        };
+        open_regular_file(&candidate, None).await
+      }
+    }
   }
 }
+
+async fn resolve_under_root(root: &Path, candidate: &Path) -> Result<PathBuf, StaticError> {
+  let canonical = tokio::fs::canonicalize(candidate).await.map_err(|_| StaticError::NotFound)?;
+  let relative = canonical.strip_prefix(root).map_err(|_| StaticError::NotFound)?;
+  if relative.as_os_str().is_empty() {
+    return Err(StaticError::NotFound);
+  }
+  for component in relative.components() {
+    match component {
+      Component::Normal(part) => {
+        if part.to_str().is_none_or(|s| s.is_empty() || s.starts_with('.')) {
+          return Err(StaticError::NotFound);
+        }
+      }
+      _ => return Err(StaticError::NotFound),
+    }
+  }
+  Ok(canonical)
+}
+
+async fn open_regular_file(
+  path: &Path,
+  forced_mime: Option<&'static str>,
+) -> Result<StaticFile, StaticError> {
+  let mut file = tokio::fs::File::open(path).await.map_err(|error| {
+    if error.kind() == std::io::ErrorKind::NotFound {
+      StaticError::NotFound
+    } else {
+      StaticError::Internal
+    }
+  })?;
+  let metadata = file.metadata().await.map_err(|_| StaticError::Internal)?;
+  if !metadata.is_file() {
+    return Err(StaticError::NotFound);
+  }
+  let length = metadata.len();
+  let modified = metadata
+    .modified()
+    .ok()
+    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+    .map(|at| at.as_nanos())
+    .unwrap_or(0);
+  let mime_type = if let Some(mime) = forced_mime {
+    mime.to_owned()
+  } else if let Some(mime) = static_mime_for_path(path) {
+    mime.to_owned()
+  } else {
+    let mut prefix = [0u8; 512];
+    let count = file.read(&mut prefix).await.map_err(|_| StaticError::Internal)?;
+    file.rewind().await.map_err(|_| StaticError::Internal)?;
+    blobs::sniff_mime_type(&prefix[..count]).to_owned()
+  };
+  let version = format!("\"st-{length}-{modified}\"");
+  Ok(StaticFile { file, length, version, mime_type })
+}
+
+fn static_mime_for_path(path: &Path) -> Option<&'static str> {
+  let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+  Some(match ext.as_str() {
+    "html" | "htm" => "text/html;charset=utf-8",
+    "js" | "mjs" | "cjs" => "text/javascript;charset=utf-8",
+    "css" => "text/css;charset=utf-8",
+    "json" | "map" => "application/json;charset=utf-8",
+    "wasm" => "application/wasm",
+    "svg" => "image/svg+xml",
+    "png" => "image/png",
+    "jpg" | "jpeg" => "image/jpeg",
+    "webp" => "image/webp",
+    "gif" => "image/gif",
+    "avif" => "image/avif",
+    "ico" => "image/x-icon",
+    "bmp" => "image/bmp",
+    "woff" => "font/woff",
+    "woff2" => "font/woff2",
+    "ttf" => "font/ttf",
+    "otf" => "font/otf",
+    "mp4" | "m4v" => "video/mp4",
+    "webm" => "video/webm",
+    "ogv" => "video/ogg",
+    "mp3" => "audio/mpeg",
+    "ogg" | "oga" => "audio/ogg",
+    "wav" => "audio/wav",
+    "m4a" => "audio/mp4",
+    "flac" => "audio/flac",
+    "glb" => "model/gltf-binary",
+    "gltf" => "model/gltf+json",
+    "xml" => "application/xml;charset=utf-8",
+    "xhtml" => "application/xhtml+xml;charset=utf-8",
+    "txt" | "md" | "glsl" | "vert" | "frag" | "wgsl" | "obj" | "mtl" => "text/plain;charset=utf-8",
+    "csv" => "text/csv;charset=utf-8",
+    "vtt" => "text/vtt;charset=utf-8",
+    "pdf" => "application/pdf",
+    "bin" => "application/octet-stream",
+    _ => return None,
+  })
+}
+
+fn is_html_extension(name: &str) -> bool {
+  Path::new(name)
+    .extension()
+    .and_then(|ext| ext.to_str())
+    .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+fn percent_encode_segment(segment: &str) -> String {
+  let mut out = String::with_capacity(segment.len());
+  for byte in segment.bytes() {
+    if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+      out.push(byte as char);
+    } else {
+      out.push_str(&format!("%{byte:02X}"));
+    }
+  }
+  out
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+  let bytes = input.as_bytes();
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%' {
+      if i + 2 >= bytes.len() {
+        return None;
+      }
+      let hi = (bytes[i + 1] as char).to_digit(16)?;
+      let lo = (bytes[i + 2] as char).to_digit(16)?;
+      out.push(((hi << 4) | lo) as u8);
+      i += 3;
+    } else {
+      out.push(bytes[i]);
+      i += 1;
+    }
+  }
+  String::from_utf8(out).ok()
+}
+
 pub async fn read(
   app: &Arc<App>,
   owner: &str,
   id: &str,
-) -> Result<WebsiteSource, ApplicationError> {
+) -> Result<PreviewTarget, ApplicationError> {
   let source = attachments::open(app, owner, id).await?;
-  if source.mime_type != WEBSITE_MIME || source.length > 8300 {
-    return Err(ApplicationError::invalid("Not a website resource"));
+  let dir = app.data_dir.blobs(owner);
+  if source.mime_type == WEBSITE_MIME && source.length <= 8300 {
+    let mut text = String::new();
+    source.file.take(8301).read_to_string(&mut text).await.map_err(ApplicationError::internal)?;
+    let (key, raw) = text
+      .strip_prefix(WEBSITE_PREFIX)
+      .and_then(|s| s.split_once('\n'))
+      .ok_or_else(|| ApplicationError::invalid("Invalid website resource"))?;
+    uuid::Uuid::parse_str(key)
+      .map_err(|_| ApplicationError::invalid("Invalid website resource"))?;
+    return Ok(PreviewTarget::Upstream {
+      url: address(raw)?,
+      entry: blobs::description_path(&dir, id),
+    });
   }
-  let mut text = String::new();
-  source.file.take(8301).read_to_string(&mut text).await.map_err(ApplicationError::internal)?;
-  let (key, raw) = text
-    .strip_prefix(WEBSITE_PREFIX)
-    .and_then(|s| s.split_once('\n'))
-    .ok_or_else(|| ApplicationError::invalid("Invalid website resource"))?;
-  uuid::Uuid::parse_str(key).map_err(|_| ApplicationError::invalid("Invalid website resource"))?;
-  Ok(WebsiteSource {
-    url: address(raw)?,
-    entry: blobs::description_path(&app.data_dir.blobs(owner), id),
-  })
+  let linked = blobs::read_description(&dir, id).await.ok().is_some_and(|blob| blob.linked);
+  let is_html = if source.mime_type == "text/html" {
+    true
+  } else if matches!(
+    source.mime_type.as_str(),
+    "text/plain" | "application/xml" | "application/xhtml+xml"
+  ) {
+    let linked_html = linked
+      && source.path.file_name().and_then(|name| name.to_str()).is_some_and(is_html_extension);
+    if linked_html {
+      true
+    } else {
+      let dir_clone = dir.clone();
+      let blob_id = id.to_owned();
+      let (entry, _) = blocking(move || Ok(blobs::library::item(&dir_clone, &blob_id)?)).await?;
+      entry.display_name.or(entry.name).as_deref().is_some_and(is_html_extension)
+    }
+  } else {
+    false
+  };
+  if !is_html {
+    return Err(ApplicationError::invalid("Not a website or HTML resource"));
+  }
+  if linked {
+    let canonical =
+      tokio::fs::canonicalize(&source.path).await.map_err(|_| ApplicationError::not_found())?;
+    let root = canonical
+      .parent()
+      .ok_or_else(|| ApplicationError::invalid("Invalid HTML file path"))?
+      .to_path_buf();
+    let entry_path = format!(
+      "/{}",
+      percent_encode_segment(
+        canonical
+          .file_name()
+          .and_then(|name| name.to_str())
+          .filter(|name| !name.is_empty() && !name.starts_with('.'))
+          .ok_or_else(|| ApplicationError::invalid("Invalid HTML file name"))?,
+      )
+    );
+    return Ok(PreviewTarget::StaticDir { root, entry: canonical, entry_path });
+  }
+  Ok(PreviewTarget::StaticBlob { file: source.path })
 }
 
-use std::{
-  collections::HashMap,
-  sync::Mutex,
-  time::{Duration, Instant},
-};
-use tokio_util::sync::CancellationToken;
-
 pub(crate) struct Preview {
-  pub source: WebsiteSource,
+  pub source: PreviewTarget,
   pub secret: String,
   owner: String,
   blob: String,
@@ -141,12 +399,13 @@ impl Previews {
     app: &Arc<App>,
     owner: String,
     blob: String,
-  ) -> Result<(String, String), ApplicationError> {
+  ) -> Result<(String, String, &'static str), ApplicationError> {
     app.lifecycle.require_open()?;
     let slot = app.get_session(&owner).await?;
     let _publication = slot.blob_publication.read().await;
     slot.require_live()?;
     let source = read(app, &owner, &blob).await?;
+    let kind = source.kind();
     let label = format!("ws-{}", uuid::Uuid::new_v4().simple());
     let secret = uuid::Uuid::new_v4().simple().to_string();
     app
@@ -168,7 +427,7 @@ impl Previews {
             expires: Instant::now() + Duration::from_secs(3600),
           }),
         );
-        Ok((label, secret))
+        Ok((label, secret, kind))
       })
       .ok_or_else(ApplicationError::shutting_down)?
   }

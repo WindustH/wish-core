@@ -14,7 +14,25 @@ struct Discovery {
   tool: Option<String>,
 }
 pub(super) fn specification() -> crate::protocol::Tool {
-  crate::protocol::Tool { name: "extension_tools".into(), description: "Discover enabled extension tools by tags before inspecting their usage. search returns compact summaries; inspect returns the selected tool's full schema and instructions. Then call that named tool with its own parameters. Only currently available authorized services are listed.".into(), input_schema: json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{"action":{"type":"string","enum":["search","inspect"]},"tags":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":64}},"tool":{"type":"string"}}}) }
+  crate::protocol::Tool {
+    name: "extension_tools".into(),
+    description: r#"Discover enabled extension tools by tag before inspecting their usage. Pass tags to search (for example ["search"], ["fetch"], ["image"], ["video"], ["audio"], ["transcription"]) to avoid listing unrelated tools. search returns compact tool names and summaries only; inspect returns the selected tool's full schema, examples and service capabilities. Then call that named tool with its own parameters."#.into(),
+    input_schema: json!({
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action"],
+      "properties": {
+        "action": {"type": "string", "enum": ["search", "inspect"]},
+        "tags": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {"type": "string", "maxLength": 64},
+          "description": "Filter tags (all supplied tags must match), e.g. image, video, audio, speech, transcription, search, fetch, editing, mask."
+        },
+        "tool": {"type": "string"}
+      }
+    }),
+  }
 }
 impl SessionTools {
   pub(super) async fn execute_extension(
@@ -72,13 +90,38 @@ impl SessionTools {
         .iter()
         .filter_map(|id| catalog.providers.iter().find(|p| &p.id == id))
         .filter(|p| {
-          p.available
-            && p.enabled
-            && registration.service_presets.contains(&p.preset.as_str())
+          p.available && p.enabled && registration.service_presets.contains(&p.preset.as_str())
         })
-        .map(|p| json!({"id":p.id,"name":p.name,"model":p.model,"preset":p.preset,
-          "capabilities":{"video":p.video,"image_options":p.image_options,"reference_images":p.reference_images,
-          "mask_editing":p.mask_editing,"markup_editing":p.markup_editing,"image_required":p.image_required}}))
+        .map(|p| {
+          let mut capabilities = serde_json::Map::new();
+          if let Some(video) = &p.video {
+            capabilities.insert("video".into(), json!(video));
+          }
+          if let Some(image_options) = p.image_options {
+            capabilities.insert("image_options".into(), json!(image_options));
+          }
+          if let Some(reference_images) = p.reference_images {
+            capabilities.insert("reference_images".into(), json!(reference_images));
+          }
+          if let Some(mask_editing) = p.mask_editing {
+            capabilities.insert("mask_editing".into(), json!(mask_editing));
+          }
+          if let Some(markup_editing) = p.markup_editing {
+            capabilities.insert("markup_editing".into(), json!(markup_editing));
+          }
+          if let Some(image_required) = p.image_required {
+            capabilities.insert("image_required".into(), json!(image_required));
+          }
+          let mut service = serde_json::Map::new();
+          service.insert("id".into(), json!(p.id));
+          service.insert("name".into(), json!(p.name));
+          if let Some(model) = &p.model {
+            service.insert("model".into(), json!(model));
+          }
+          service.insert("preset".into(), json!(p.preset));
+          service.insert("capabilities".into(), Value::Object(capabilities));
+          Value::Object(service)
+        })
         .collect::<Vec<_>>()
     };
     if call.name == catalog::DISCOVERY_TOOL {
@@ -100,8 +143,8 @@ impl SessionTools {
               let services = services_for(registration);
               (matches && !services.is_empty()).then(|| {
                 json!({
-                  "extension":registration.extension, "tool":registration.name,
-                  "summary":registration.summary, "tags":registration.tags, "services":services
+                  "tool": registration.name,
+                  "summary": registration.summary
                 })
               })
             })

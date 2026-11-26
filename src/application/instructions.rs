@@ -56,15 +56,17 @@ fn extension_instructions(switches: super::session::ToolSwitches) -> String {
   use crate::capability::Capability;
   let mut direct = Vec::new();
   let mut commands = Vec::new();
-  for (capability, name) in [
-    (Capability::ImageGenerate, "image generation"),
-    (Capability::VideoGenerate, "video generation"),
-    (Capability::AudioGenerate, "audio generation"),
-    (Capability::AudioTranscribe, "audio transcription"),
-    (Capability::WebFetch, "webpage reading"),
-    (Capability::WebSearch, "web search"),
+  let mut tags = Vec::new();
+  for (capability, name, tag) in [
+    (Capability::ImageGenerate, "image generation", "image"),
+    (Capability::VideoGenerate, "video generation", "video"),
+    (Capability::AudioGenerate, "audio generation", "audio"),
+    (Capability::AudioTranscribe, "audio transcription", "transcription"),
+    (Capability::WebFetch, "webpage reading", "fetch"),
+    (Capability::WebSearch, "web search", "search"),
   ] {
     if switches.enabled(capability) {
+      tags.push(tag);
       if switches.advertised(capability) {
         direct.push(name);
       } else {
@@ -75,17 +77,19 @@ fn extension_instructions(switches: super::session::ToolSwitches) -> String {
   if direct.is_empty() && commands.is_empty() {
     return String::new();
   }
-  let mut text =
-    String::from("\n\n# Extension tools\nDiscover tool names and schemas before calling.");
+  let mut text = format!(
+    "\n\n# Extension tools\nDiscover tool names and schemas before calling. Always filter search by tag ({}) instead of running an unfiltered search.",
+    tags.join(", ")
+  );
   if !direct.is_empty() {
     text.push_str(&format!(
-      "\nDirect tools ({}): call `extension_tools` with {{\"action\":\"search\"}}, then {{\"action\":\"inspect\",\"tool\":\"TOOL\"}}; invoke the discovered tool.",
+      "\nDirect tools ({}): call `extension_tools` with {{\"action\":\"search\",\"tags\":[\"<tag>\"]}}, then {{\"action\":\"inspect\",\"tool\":\"TOOL\"}}; invoke the discovered tool.",
       direct.join(", ")
     ));
   }
   if !commands.is_empty() {
     text.push_str(&format!(
-      "\nShell ({}): `wish extension search` → `wish extension inspect TOOL` → `wish extension call TOOL --json '<arguments>'`.",
+      "\nShell ({}): `wish extension search <tag>` → `wish extension inspect TOOL` → `wish extension call TOOL --json '<arguments>'`.",
       commands.join(", ")
     ));
   }

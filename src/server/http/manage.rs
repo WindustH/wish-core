@@ -43,6 +43,12 @@ pub async fn delete_session(
   session_commands::delete_session(app, id).await?;
   Ok(StatusCode::NO_CONTENT.into_response())
 }
+pub async fn batch_delete_sessions(
+  State(app): State<Arc<App>>,
+  Json(input): Json<session_commands::BatchDeleteSessions>,
+) -> Result<Json<Value>, ApiError> {
+  Ok(Json(session_commands::batch_delete_sessions(app, input).await?))
+}
 pub async fn cancel_input(
   State(app): State<Arc<App>>,
   Path((id, entry)): Path<(String, usize)>,

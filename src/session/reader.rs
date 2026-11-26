@@ -74,7 +74,7 @@ impl SessionReader {
     id: GenerationId,
     start: u64,
     limit: usize,
-    kind: Option<String>,
+    kinds: Option<Vec<String>>,
     origin: Option<String>,
     descending: bool,
   ) -> Result<GenerationStructure, SessionError> {
@@ -105,7 +105,7 @@ impl SessionReader {
             .ok_or_else(|| StorageError::Corrupt("missing entry".into()))?;
           let message_type =
             crate::session::history::query::MessageType::of(&entry.message).structure_name();
-          if kind.as_ref().is_none_or(|kind| kind == message_type)
+          if kinds.as_ref().is_none_or(|kinds| kinds.iter().any(|kind| kind == message_type))
             && origin.as_ref().is_none_or(|origin| origin == entry.origin.as_str())
           {
             positions.push(position);

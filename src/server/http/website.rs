@@ -39,11 +39,11 @@ pub async fn open(
   State(app): State<Arc<App>>,
   Path((owner, id)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-  let (label, secret) = websites::Previews::issue(&app, owner, id).await?;
+  let (label, secret, kind) = websites::Previews::issue(&app, owner, id).await?;
   Ok(
     (
       [("cache-control", "no-store"), ("x-wish-site", label.as_str())],
-      Json(json!({"label":label,"secret":secret})),
+      Json(json!({"label":label,"secret":secret,"kind":kind})),
     )
       .into_response(),
   )
@@ -135,7 +135,7 @@ pub async fn dispatch(State(proxy): State<Proxy>, mut req: Request, next: Next) 
       grant.secure_cookies.store(true, Ordering::Relaxed);
     }
     let suffix = if secure { "; SameSite=None; Secure; Partitioned" } else { "; SameSite=Lax" };
-    let path = serde_json::to_string(&grant.source.url[url::Position::BeforePath..])
+    let path = serde_json::to_string(grant.source.site_path())
       .map(|s| s.replace('<', "\\u003c"))
       .unwrap_or_default();
     let html = include_str!("../../../assets/website/frame.html").replace("SITE_PATH", &path);
@@ -169,13 +169,6 @@ pub async fn dispatch(State(proxy): State<Proxy>, mut req: Request, next: Next) 
       "<!doctype html><meta name=wish-preview-error content=cookies>Website preview expired or preview cookies are blocked.")
       .into_response();
   }
-  if req.uri().path() == "/.wish-view/html2canvas.js" {
-    return (
-      [("content-type", "text/javascript;charset=utf-8")],
-      include_str!("../../../assets/website/html2canvas-1.4.1.min.js"),
-    )
-      .into_response();
-  }
   if req.headers().contains_key("service-worker") || req.method() == Method::CONNECT {
     return StatusCode::FORBIDDEN.into_response();
   }
@@ -186,7 +179,13 @@ pub async fn dispatch(State(proxy): State<Proxy>, mut req: Request, next: Next) 
   {
     return StatusCode::FORBIDDEN.into_response();
   }
-  let mut target = grant.source.url.clone();
+  let upstream_url = match &grant.source {
+    websites::PreviewTarget::Upstream { url, .. } => url,
+    websites::PreviewTarget::StaticDir { .. } | websites::PreviewTarget::StaticBlob { .. } => {
+      return serve_static(grant, req).await;
+    }
+  };
+  let mut target = upstream_url.clone();
   target.set_path(req.uri().path());
   target.set_query(req.uri().query());
   target.set_fragment(None);
@@ -234,7 +233,7 @@ pub async fn dispatch(State(proxy): State<Proxy>, mut req: Request, next: Next) 
     headers.insert(header::COOKIE, value);
   }
   if req.headers().contains_key(header::ORIGIN) {
-    let Ok(origin) = HeaderValue::from_str(&grant.source.url.origin().ascii_serialization()) else {
+    let Ok(origin) = HeaderValue::from_str(&upstream_url.origin().ascii_serialization()) else {
       return StatusCode::BAD_GATEWAY.into_response();
     };
     headers.insert(header::ORIGIN, origin);
@@ -310,7 +309,7 @@ pub async fn dispatch(State(proxy): State<Proxy>, mut req: Request, next: Next) 
         if let Ok(raw) = value.to_str()
           && let Ok(url) = target.join(raw)
         {
-          if url.origin() != grant.source.url.origin() {
+          if url.origin() != upstream_url.origin() {
             return (StatusCode::BAD_GATEWAY, "Redirect leaves this local website").into_response();
           }
           out = out.header(key, format!("/.{}", &url[url::Position::BeforePath..]));
@@ -372,4 +371,90 @@ pub async fn dispatch(State(proxy): State<Proxy>, mut req: Request, next: Next) 
   out
     .body(Body::from_stream(res.bytes_stream().take_until(async move { grant.closed().await })))
     .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
+async fn serve_static(grant: Arc<websites::Preview>, req: Request) -> Response {
+  use tokio::io::{AsyncReadExt, AsyncSeekExt};
+  if !matches!(req.method(), &Method::GET | &Method::HEAD) {
+    return (StatusCode::METHOD_NOT_ALLOWED, [("allow", "GET, HEAD")]).into_response();
+  }
+  let head = req.method() == Method::HEAD;
+  let mut opened = match grant.source.open_static(req.uri().path()).await {
+    Ok(file) => file,
+    Err(websites::StaticError::NotFound) => return StatusCode::NOT_FOUND.into_response(),
+    Err(websites::StaticError::Internal) => {
+      return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+  };
+  let mut headers = HeaderMap::new();
+  headers.insert(
+    header::CONTENT_TYPE,
+    opened
+      .mime_type
+      .parse()
+      .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+  );
+  headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+  headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+  headers.insert(
+    header::HeaderName::from_static("x-content-type-options"),
+    HeaderValue::from_static("nosniff"),
+  );
+  let etag = opened.version.clone();
+  if let Ok(value) = HeaderValue::from_str(&etag) {
+    headers.insert(header::ETAG, value);
+  }
+  if super::conditional::not_modified(req.headers(), &etag) {
+    return (StatusCode::NOT_MODIFIED, headers, Body::empty()).into_response();
+  }
+  headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+  let length = opened.length;
+  let range = req
+    .headers()
+    .get(header::RANGE)
+    .filter(|_| req.headers().get(header::IF_RANGE).is_none_or(|v| v == etag.as_str()));
+  let (start, end, status) = if let Some(value) = range {
+    let parsed = value.to_str().ok().and_then(|s| super::content::byte_range(s, length));
+    let Some((start, end)) = parsed else {
+      if let Ok(v) = HeaderValue::from_str(&format!("bytes */{length}")) {
+        headers.insert(header::CONTENT_RANGE, v);
+      }
+      return (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response();
+    };
+    if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{length}")) {
+      headers.insert(header::CONTENT_RANGE, v);
+    }
+    (start, end + 1, StatusCode::PARTIAL_CONTENT)
+  } else {
+    (0, length, StatusCode::OK)
+  };
+  if let Ok(len) = HeaderValue::from_str(&(end - start).to_string()) {
+    headers.insert(header::CONTENT_LENGTH, len);
+  }
+  if head {
+    return (status, headers, Body::empty()).into_response();
+  }
+  if opened.file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+  }
+  let stream = futures_util::stream::try_unfold(
+    (opened.file, end - start),
+    |(mut file, remaining)| async move {
+      if remaining == 0 {
+        return Ok::<_, std::io::Error>(None);
+      }
+      let mut chunk = vec![0u8; remaining.min(64 * 1024) as usize];
+      let read = file.read(&mut chunk).await?;
+      if read == 0 {
+        return Err(std::io::Error::new(
+          std::io::ErrorKind::UnexpectedEof,
+          "static file truncated",
+        ));
+      }
+      chunk.truncate(read);
+      Ok(Some((chunk, (file, remaining - read as u64))))
+    },
+  )
+  .take_until(async move { grant.closed().await });
+  (status, headers, Body::from_stream(stream)).into_response()
 }

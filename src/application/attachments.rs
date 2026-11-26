@@ -233,6 +233,133 @@ pub async fn delete(app: &Arc<App>, owner: &str, blob: &str) -> Result<(), Appli
     })?
   }).await
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LibraryBatchAction {
+  Delete,
+  Hide,
+  Show,
+  Pin,
+  Unpin,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryBatchRequest {
+  pub ids: Vec<String>,
+  pub action: LibraryBatchAction,
+}
+
+pub async fn batch_library(
+  app: &Arc<App>,
+  owner: &str,
+  input: LibraryBatchRequest,
+) -> Result<serde_json::Value, ApplicationError> {
+  app.lifecycle.require_open()?;
+  if input.ids.is_empty() || input.ids.len() > 500 {
+    return Err(ApplicationError::invalid("ids must contain between 1 and 500 items"));
+  }
+  require_owner(app, owner).await?;
+  let mut seen = std::collections::HashSet::with_capacity(input.ids.len());
+  let ids: Vec<String> = input.ids.into_iter().filter(|id| seen.insert(id.clone())).collect();
+  let directory = app.data_dir.blobs(owner);
+
+  if input.action == LibraryBatchAction::Delete {
+    let slot = app.get_session(owner).await?;
+    let owner = owner.to_owned();
+    let publication = slot
+      .blob_publication
+      .clone()
+      .try_write_owned()
+      .map_err(|_| ApplicationError::conflict("files are being added to this session"))?;
+    return super::error::blocking(move || {
+      let _publication = publication;
+      slot.require_live()?;
+      let slot_app = slot.app.clone();
+      slot.sender.with_image_dependencies(move |images| {
+        let mut failed = Vec::new();
+        let mut deletable = Vec::new();
+        for id in ids {
+          if !blobs::is_blob_id(&id) {
+            let err = ApplicationError::not_found();
+            failed.push(serde_json::json!({
+              "id": id,
+              "status": err.kind.http_status(),
+              "error": err.message,
+            }));
+          } else if images.contains(&id) {
+            let err = ApplicationError::conflict("This image is required by the current or standby generation, or a pending message; hide it from the Library instead");
+            failed.push(serde_json::json!({
+              "id": id,
+              "status": err.kind.http_status(),
+              "error": err.message,
+            }));
+          } else {
+            deletable.push(id);
+          }
+        }
+        let mut succeeded = Vec::new();
+        if !deletable.is_empty() {
+          let (deleted, delete_failed) = blobs::library::delete_batch(&directory, &deletable)?;
+          let upgraded = slot_app.upgrade();
+          for id in deleted {
+            if let Some(app) = &upgraded {
+              app.previews.revoke(&owner, Some(&id));
+            }
+            succeeded.push(serde_json::json!({ "id": id }));
+          }
+          for (id, error) in delete_failed {
+            let err: ApplicationError = error.into();
+            failed.push(serde_json::json!({
+              "id": id,
+              "status": err.kind.http_status(),
+              "error": err.message,
+            }));
+          }
+        }
+        Ok(serde_json::json!({ "succeeded": succeeded, "failed": failed }))
+      })?
+    })
+    .await;
+  }
+
+  let patch = match input.action {
+    LibraryBatchAction::Hide => {
+      blobs::library::Patch { visible: Some(false), pinned: None, display_name: None }
+    }
+    LibraryBatchAction::Show => {
+      blobs::library::Patch { visible: Some(true), pinned: None, display_name: None }
+    }
+    LibraryBatchAction::Pin => {
+      blobs::library::Patch { visible: None, pinned: Some(true), display_name: None }
+    }
+    LibraryBatchAction::Unpin => {
+      blobs::library::Patch { visible: None, pinned: Some(false), display_name: None }
+    }
+    LibraryBatchAction::Delete => unreachable!(),
+  };
+  super::error::blocking(move || {
+    let (updated, update_failed) = blobs::library::update_batch(&directory, &ids, patch)?;
+    let succeeded: Vec<serde_json::Value> = updated
+      .into_iter()
+      .map(|(id, entry)| serde_json::json!({ "id": id, "entry": entry }))
+      .collect();
+    let failed: Vec<serde_json::Value> = update_failed
+      .into_iter()
+      .map(|(id, error)| {
+        let err: ApplicationError = error.into();
+        serde_json::json!({
+          "id": id,
+          "status": err.kind.http_status(),
+          "error": err.message,
+        })
+      })
+      .collect();
+    Ok(serde_json::json!({ "succeeded": succeeded, "failed": failed }))
+  })
+  .await
+}
+
 pub struct BlobReader {
   pub(super) path: std::path::PathBuf,
   pub file: tokio::fs::File,

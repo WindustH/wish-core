@@ -1,7 +1,7 @@
 //! HTTP adapters; domain operations live in the application layer.
 use crate::application::session_commands::Answer;
 use crate::application::session_queries::SessionQuery;
-use crate::application::session_queries::{Page, StructurePage};
+use crate::application::session_queries::{GenerationsPage, Page, StructurePage};
 use crate::application::{
   app::App,
   config::ShellSettings,
@@ -114,6 +114,12 @@ pub async fn entries(
 ) -> Result<Json<Value>, ApiError> {
   Ok(Json(session_queries::entries(app, id, page).await?))
 }
+pub async fn entry_detail(
+  State(app): State<Arc<App>>,
+  Path((id, entry)): Path<(String, usize)>,
+) -> Result<Json<Value>, ApiError> {
+  Ok(Json(session_queries::entry_detail(app, (id, entry)).await?))
+}
 pub async fn queue(
   State(app): State<Arc<App>>,
   Path(id): Path<String>,
@@ -124,9 +130,15 @@ pub async fn queue(
 pub async fn generations(
   State(app): State<Arc<App>>,
   Path(id): Path<String>,
-  Query(page): Query<Page>,
+  Query(page): Query<GenerationsPage>,
 ) -> Result<Json<Value>, ApiError> {
   Ok(Json(session_queries::generations(app, id, page).await?))
+}
+pub async fn generation_detail(
+  State(app): State<Arc<App>>,
+  Path((id, generation)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+  Ok(Json(session_queries::generation_detail(app, (id, generation)).await?))
 }
 pub async fn generation_entries(
   State(app): State<Arc<App>>,
@@ -159,7 +171,7 @@ pub async fn inspect_context(
 }
 pub async fn generation_structure(
   State(app): State<Arc<App>>,
-  Path((id, generation)): Path<(String, usize)>,
+  Path((id, generation)): Path<(String, String)>,
   Query(page): Query<StructurePage>,
 ) -> Result<Json<Value>, ApiError> {
   Ok(Json(session_queries::generation_structure(app, (id, generation), page).await?))

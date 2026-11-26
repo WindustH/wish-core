@@ -79,6 +79,13 @@ pub async fn move_library_items(
   attachments::move_library_items(&app, &id, input).await?;
   Ok(Json(serde_json::json!({"moved":true})))
 }
+pub async fn batch_library(
+  State(app): State<Arc<App>>,
+  Path(id): Path<String>,
+  Json(input): Json<attachments::LibraryBatchRequest>,
+) -> Result<Json<Value>, ApiError> {
+  Ok(Json(attachments::batch_library(&app, &id, input).await?))
+}
 pub async fn update_library(
   State(app): State<Arc<App>>,
   Path((id, blob)): Path<(String, String)>,
@@ -182,7 +189,7 @@ pub(super) async fn serve_file(
   );
   Ok((status, headers, Body::from_stream(stream)).into_response())
 }
-fn byte_range(value: &str, length: u64) -> Option<(u64, u64)> {
+pub(super) fn byte_range(value: &str, length: u64) -> Option<(u64, u64)> {
   if length == 0 {
     return None;
   }

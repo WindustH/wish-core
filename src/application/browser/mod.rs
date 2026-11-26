@@ -373,7 +373,7 @@ pub(crate) async fn execute(
     &app,
     &slot.get_descriptor().id,
     stream,
-    false,
+    true,
     Some(name.into()),
     publication,
   )

@@ -298,6 +298,97 @@ pub fn delete(directory: &Path, id: &str) -> Result<(), RepositoryError> {
   write(directory, &library)
 }
 
+pub fn update_batch(
+  directory: &Path,
+  ids: &[String],
+  patch: Patch,
+) -> Result<(Vec<(String, Entry)>, Vec<(String, RepositoryError)>), RepositoryError> {
+  if patch.visible.is_none() && patch.pinned.is_none() && patch.display_name.is_none() {
+    return Err(RepositoryError::invalid("supply visible, pinned or display_name"));
+  }
+  let display_name = patch.display_name.as_deref().map(display_name).transpose()?;
+  if patch.visible == Some(false) && patch.pinned == Some(true) {
+    return Err(RepositoryError::invalid("a hidden Library item cannot be pinned"));
+  }
+  let lock = WRITES.get(directory.to_path_buf());
+  let _guard = lock.lock().map_err(RepositoryError::internal)?;
+  let mut library = read(directory)?;
+  let mut succeeded = Vec::new();
+  let mut failed = Vec::new();
+  for id in ids {
+    if !is_blob_id(id) || !super::catalog::contains(directory, id)? {
+      failed.push((id.clone(), RepositoryError::not_found()));
+      continue;
+    }
+    let entry = library.entries.entry(id.clone()).or_default();
+    if let Some(name) = &display_name {
+      entry.display_name = Some(name.clone());
+    }
+    if let Some(visible) = patch.visible {
+      entry.visible = visible;
+      if !visible {
+        entry.pinned = false;
+      }
+    }
+    if let Some(pinned) = patch.pinned {
+      entry.pinned = pinned;
+      if pinned {
+        entry.visible = true;
+      }
+    }
+    succeeded.push((id.clone(), entry.clone()));
+  }
+  if !succeeded.is_empty() {
+    write(directory, &library)?;
+  }
+  Ok((succeeded, failed))
+}
+
+pub fn delete_batch(
+  directory: &Path,
+  ids: &[String],
+) -> Result<(Vec<String>, Vec<(String, RepositoryError)>), RepositoryError> {
+  let lock = WRITES.get(directory.to_path_buf());
+  let _guard = lock.lock().map_err(RepositoryError::internal)?;
+  let mut library = read(directory)?;
+  let _catalog = super::catalog::Mutation(directory);
+  let mut succeeded = Vec::new();
+  let mut failed = Vec::new();
+  for id in ids {
+    if !is_blob_id(id) {
+      failed.push((id.clone(), RepositoryError::not_found()));
+      continue;
+    }
+    let mut removed = false;
+    let mut io_error = None;
+    for path in [directory.join(id), super::description_path(directory, id)] {
+      match std::fs::remove_file(path) {
+        Ok(()) => removed = true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+          io_error = Some(RepositoryError::internal(error));
+          break;
+        }
+      }
+    }
+    if let Some(error) = io_error {
+      failed.push((id.clone(), error));
+      continue;
+    }
+    if !removed {
+      failed.push((id.clone(), RepositoryError::not_found()));
+      continue;
+    }
+    library.entries.remove(id);
+    library.locations.remove(id);
+    succeeded.push(id.clone());
+  }
+  if !succeeded.is_empty() {
+    write(directory, &library)?;
+  }
+  Ok((succeeded, failed))
+}
+
 pub(super) fn snapshot(directory: &Path) -> Result<Library, RepositoryError> {
   let lock = WRITES.get(directory.to_path_buf());
   let _guard = lock.lock().map_err(RepositoryError::internal)?;
