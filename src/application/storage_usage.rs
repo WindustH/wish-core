@@ -96,7 +96,6 @@ pub async fn detail(app: Arc<App>) -> Result<Value, ApplicationError> {
       &[
         ("sessions", &["wish_objects"]),
         ("history_index", &["wish_history_index", "wish_history_by_"]),
-        ("search_index", &["wish_history_words", "wish_history_substrings"]),
       ],
       &[
         ("messages", &["entries"]),

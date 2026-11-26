@@ -1,7 +1,7 @@
 //! HTTP adapters; domain operations live in the application layer.
 use crate::application::app::App;
 use crate::application::history_queries;
-use crate::application::history_queries::{Around, HistoryQuery, Search, Timeline};
+use crate::application::history_queries::{Around, HistoryQuery, Timeline};
 use crate::server::error::ApiError;
 use axum::{
   Json,
@@ -30,13 +30,6 @@ pub async fn query(
   Json(query): Json<HistoryQuery>,
 ) -> Result<Json<Value>, ApiError> {
   Ok(Json(history_queries::query(app, id, query).await?))
-}
-pub async fn search(
-  State(app): State<Arc<App>>,
-  Path(id): Path<String>,
-  Json(query): Json<Search>,
-) -> Result<Json<Value>, ApiError> {
-  Ok(Json(history_queries::search(app, id, query).await?))
 }
 pub async fn read(
   State(app): State<Arc<App>>,

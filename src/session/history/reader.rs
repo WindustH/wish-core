@@ -1,4 +1,4 @@
-//! History queries: filtered pages, full-text search, and reading records with what they record.
+//! History queries: filtered pages and reading records with what they record.
 use super::{HistoryItem, HistoryRecord, query::*};
 use crate::{
   session::{
@@ -7,7 +7,7 @@ use crate::{
   },
   storage::{
     StorageError, Transaction,
-    history_index::{IndexFilter, IndexHit, IndexPage, MetadataCondition, SearchText},
+    history_index::{IndexFilter, IndexHit, IndexPage, MetadataCondition},
   },
 };
 use std::sync::Arc;
@@ -87,7 +87,6 @@ impl SessionReader {
           newest_first: page.order == HistoryOrder::NewestFirst,
           limit: page.limit + 1,
         },
-        None,
       )?;
       let has_more = hits.len() > page.limit;
       let items = reader.load_matches(tx, hits.into_iter().take(page.limit))?;
@@ -101,36 +100,6 @@ impl SessionReader {
         None
       };
       Ok(HistoryPage { items, next, end_sequence: end })
-    })
-  }
-  pub fn search_history(
-    &self,
-    query: HistorySearch,
-    filter: HistoryFilter,
-  ) -> Result<HistorySearchResults, SessionError> {
-    validate_limit(query.limit)?;
-    if query.text.trim().is_empty() {
-      return Err(SessionError::InvalidHistoryQuery("search text is empty".into()));
-    }
-    let filter = convert_filter(filter)?;
-    let used_text_index =
-      !matches!(query.mode, HistorySearchMode::Substring) || query.text.chars().count() >= 3;
-    let search = match query.mode {
-      HistorySearchMode::Terms => SearchText::Terms(query.text),
-      HistorySearchMode::Substring => SearchText::Substring(query.text),
-    };
-    let reader = self.clone();
-    self.storage.transaction(move |tx| {
-      let end = tx.list_len::<HistoryRecord>(&reader.history)?;
-      let hits = tx.query_history_index(
-        &reader.history,
-        filter,
-        IndexPage { end, after: None, newest_first: true, limit: query.limit + 1 },
-        Some(search),
-      )?;
-      let has_more = hits.len() > query.limit;
-      let items = reader.load_matches(tx, hits.into_iter().take(query.limit))?;
-      Ok(HistorySearchResults { items, end_sequence: end, has_more, used_text_index })
     })
   }
   pub fn read_history_item(
@@ -208,8 +177,6 @@ impl SessionReader {
           .ok_or_else(|| StorageError::Corrupt("missing indexed history record".into()))?;
         Ok(HistoryMatch {
           record,
-          snippet: hit.snippet,
-          score: hit.score,
           event_type: hit.event_type,
           tool_name: hit.tool_name,
           message_type: hit

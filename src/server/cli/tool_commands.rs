@@ -49,7 +49,6 @@ async fn execute(name: &str, mut args: Vec<String>) -> Result<(), Failure> {
         serde_json::from_str(&args[1]).map_err(|e| (2, e.to_string()))?
       }
       Some(value) if !value.starts_with("--") => match name {
-        "history_search" => json!({"text":args.join(" ")}),
         "history_read" if args.len() == 1 => {
           json!({"sequence":value.parse::<u64>().map_err(|_| (2, "sequence must be a non-negative integer; use wish history --help".into()))?})
         }

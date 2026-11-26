@@ -1,14 +1,14 @@
-//! The index of session history: a row per history record, with the fields it is filtered by and
-//! the text it is searched by. The session layer extracts the fields; the SQL stays here, including
-//! what deleting and measuring lists does to the index.
+//! The index of session history: a row per history record with the structured fields it is
+//! filtered by. The session layer extracts the fields; the SQL stays here, including what
+//! deleting and measuring lists does to the index.
 mod query;
 mod schema;
 use super::{ListId, NamespaceUsage, StorageError, Transaction};
-pub(crate) use query::{IndexFilter, IndexHit, IndexPage, MetadataCondition, SearchText};
+pub(crate) use query::{IndexFilter, IndexHit, IndexPage, MetadataCondition};
 use rusqlite::params;
 use std::collections::BTreeMap;
 
-pub(crate) use schema::{compact_index, create_schema};
+pub(crate) use schema::create_schema;
 
 #[derive(Default)]
 pub(crate) struct IndexRow {
@@ -22,7 +22,6 @@ pub(crate) struct IndexRow {
   pub model_call: Option<u64>,
   pub tool_name: Option<String>,
   pub metadata: String,
-  pub text: String,
 }
 pub(crate) struct ReplyIndexHit {
   pub input: u64,
@@ -31,23 +30,17 @@ pub(crate) struct ReplyIndexHit {
   pub metadata: String,
 }
 impl Transaction<'_> {
-  pub(crate) fn recent_message_excerpts(
+  pub(crate) fn recent_message_sequences(
     &self,
     list: &ListId,
-  ) -> Result<Vec<serde_json::Value>, StorageError> {
+  ) -> Result<Vec<(u64, String, u64)>, StorageError> {
     let mut query = self.sql.prepare(
-      "SELECT sequence,message_type,recorded_at,substr(text,1,641) FROM wish_history_index
+      "SELECT sequence,message_type,recorded_at FROM wish_history_index
        WHERE list=(SELECT id FROM wish_list_keys WHERE name=?) AND item_kind='message'
        AND message_type IN ('user','assistant') ORDER BY sequence DESC LIMIT 6",
     )?;
     let rows = query.query_map([&list.0], |row| {
-      let mut text = row.get::<_, String>(3)?;
-      if text.chars().count() > 640 {
-        text.pop();
-        text.push('…');
-      }
-      Ok(serde_json::json!({"seq":row.get::<_,i64>(0)?, "role":row.get::<_,String>(1)?,
-        "at":row.get::<_,i64>(2)?, "text":text}))
+      Ok((row.get::<_, i64>(0)? as u64, row.get::<_, String>(1)?, row.get::<_, i64>(2)? as u64))
     })?;
     let mut rows = rows.collect::<Result<Vec<_>, _>>()?;
     rows.reverse();
@@ -115,7 +108,7 @@ impl Transaction<'_> {
     )?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
   }
-  /// Drop the index rows of `sequences` and return the bytes of text and metadata they held.
+  /// Drop the index rows of `sequences` and return the bytes of metadata they held.
   pub(crate) fn prune_history_records(
     &self,
     list: &ListId,
@@ -126,11 +119,11 @@ impl Transaction<'_> {
       concat!(
         "DELETE FROM wish_history_index WHERE list=",
         list_key!(),
-        " AND sequence=?2 RETURNING length(text)+length(metadata)"
+        " AND sequence=?2 RETURNING length(metadata)"
       )
     } else {
       concat!(
-        "SELECT length(text)+length(metadata) FROM wish_history_index WHERE list=",
+        "SELECT length(metadata) FROM wish_history_index WHERE list=",
         list_key!(),
         " AND sequence=?2"
       )
@@ -156,10 +149,10 @@ impl Transaction<'_> {
     let generation = to_integer(row.generation)?;
     let model_call = row.model_call.map(to_integer).transpose()?;
     self.sql.execute(concat!("INSERT INTO wish_history_index
-      (list,sequence,recorded_at,generation,item_kind,message_type,event_type,origin,model_call,tool_name,metadata,text)
-      VALUES (", list_key!(), ",?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(list,sequence) DO NOTHING"),
+      (list,sequence,recorded_at,generation,item_kind,message_type,event_type,origin,model_call,tool_name,metadata)
+      VALUES (", list_key!(), ",?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(list,sequence) DO NOTHING"),
       params![list.0,sequence,recorded_at,generation,row.item_kind,row.message_type,row.event_type,
-        row.origin,model_call,row.tool_name,row.metadata,row.text])?;
+        row.origin,model_call,row.tool_name,row.metadata])?;
     Ok(())
   }
 
@@ -172,16 +165,16 @@ impl Transaction<'_> {
   }
 }
 
-/// Adds to `usage` what the index holds for each child namespace: the bytes of its rows' text and
-/// metadata, and its history records by message type. `child` is the SQL naming a list's child
-/// namespace below `prefix`, parameter 1.
+/// Adds to `usage` what the index holds for each child namespace: the bytes of its rows' metadata,
+/// and its history records by message type. `child` is the SQL naming a list's child namespace
+/// below `prefix`, parameter 1.
 pub(super) fn measure_children(
   sql: &rusqlite::Connection,
   prefix: &str,
   child: &str,
   usage: &mut BTreeMap<String, NamespaceUsage>,
 ) -> Result<(), StorageError> {
-  let mut statement = sql.prepare(&format!("SELECT {child}, sum(length(record.text) + length(record.metadata)) FROM wish_history_index record JOIN wish_list_keys list ON list.id = record.list WHERE substr(name, 1, length(?1)) = ?1 GROUP BY 1"))?;
+  let mut statement = sql.prepare(&format!("SELECT {child}, sum(length(record.metadata)) FROM wish_history_index record JOIN wish_list_keys list ON list.id = record.list WHERE substr(name, 1, length(?1)) = ?1 GROUP BY 1"))?;
   let rows = statement
     .query_map([prefix], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)))?;
   for row in rows {

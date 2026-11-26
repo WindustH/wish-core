@@ -1,13 +1,10 @@
-//! `history_search`, `history_read` and `history_query`: the current session's permanent history,
-//! sealed generations included, searched, read around a record and queried.
+//! `history_read` and `history_query`: the current session's permanent history,
+//! sealed generations included, read around a record and queried.
 use crate::{
   protocol::Tool,
   session::{
     Session, SessionReader, ToolCall, ToolOutcome,
-    history::query::{
-      HistoryCursor, HistoryFilter, HistoryKind, HistoryOrder, HistoryPageRequest, HistorySearch,
-      HistorySearchMode,
-    },
+    history::query::{HistoryCursor, HistoryFilter, HistoryKind, HistoryOrder, HistoryPageRequest},
   },
   tool::contract::ToolExecutor,
   utils::control::ExecutionControl,
@@ -15,46 +12,18 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// The three history tools, bound to one session's history.
+/// The history tools, bound to one session's history.
 #[derive(Clone)]
 pub struct HistoryTools {
   reader: SessionReader,
 }
 
 enum Operation {
-  Search { query: HistorySearch, filter: HistoryFilter },
   Query { page: HistoryPageRequest, filter: HistoryFilter },
   Read(ReadArgs),
 }
 fn message_filter() -> HistoryFilter {
   HistoryFilter { kind: Some(HistoryKind::Message), ..Default::default() }
-}
-
-/// `history_search`'s arguments. `query` is a legacy form outside the schema, still read.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SearchArgs {
-  #[serde(default)]
-  text: Option<String>,
-  #[serde(default)]
-  mode: Option<HistorySearchMode>,
-  #[serde(default)]
-  limit: Option<usize>,
-  #[serde(default)]
-  query: Option<HistorySearch>,
-  #[serde(default = "message_filter")]
-  filter: HistoryFilter,
-}
-impl SearchArgs {
-  fn into_operation(self) -> Result<Operation, String> {
-    if let Some(query) = self.query {
-      return Ok(Operation::Search { query, filter: self.filter });
-    }
-    let text = self.text.ok_or_else(|| "missing required field `text`".to_string())?;
-    let mode = self.mode.unwrap_or(HistorySearchMode::Terms);
-    let limit = self.limit.unwrap_or(20);
-    Ok(Operation::Search { query: HistorySearch { text, mode, limit }, filter: self.filter })
-  }
 }
 
 /// `history_read`'s arguments.
@@ -124,20 +93,6 @@ impl HistoryTools {
   pub fn get_specifications(&self) -> Vec<Tool> {
     vec![
       Tool {
-        name: "history_search".into(),
-        description: "Search this session's permanent history using keyword or substring full-text search. Returns matching sequences, snippets and relevance scores. Use history_read on a sequence to retrieve its original message or nearby events.".into(),
-        input_schema: json!({
-          "type": "object", "additionalProperties": false,
-          "required": ["text"],
-          "properties": {
-            "text": {"type": "string", "description": "Search text. terms requires all whitespace-separated terms; substring matches contiguous text, useful for Chinese and paths."},
-            "mode": {"type": "string", "enum": ["terms", "substring"], "default": "terms"},
-            "limit": {"type": "integer", "minimum": 1, "default": 20},
-            "filter": filter_schema()
-          }
-        }),
-      },
-      Tool {
         name: "history_read".into(),
         description: "Read the original message or event at a specific history sequence, optionally including nearby records for context.".into(),
         input_schema: json!({
@@ -177,9 +132,6 @@ impl HistoryTools {
 
   fn run(&self, operation: Operation) -> Result<Value, String> {
     match operation {
-      Operation::Search { query, filter } => {
-        self.reader.search_history(query, filter).map(|result| json!(result))
-      }
       Operation::Query { page, filter } => {
         self.reader.query_history(filter, page).map(|result| json!(result))
       }
@@ -193,7 +145,6 @@ impl HistoryTools {
   /// The operation a call asks for, or why its arguments do not fit.
   fn parse_operation(call: &ToolCall) -> Result<Operation, String> {
     match call.name.as_str() {
-      "history_search" => call.parse_arguments::<SearchArgs>()?.into_operation(),
       "history_read" => call.parse_arguments().map(Operation::Read),
       "history_query" => call.parse_arguments::<QueryArgs>().map(QueryArgs::into_operation),
       _ => Err(format!("unknown tool: {}", call.name)),
@@ -222,7 +173,6 @@ impl ToolExecutor for HistoryTools {
           &call.name,
           error,
           match call.name.as_str() {
-            "history_search" => r#"{"text":"keyword"}"#,
             "history_read" => r#"{"sequence":0}"#,
             _ => {
               "{} (omit cursor to restart; otherwise copy the previous result's next cursor exactly)"

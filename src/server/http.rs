@@ -196,7 +196,6 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route("/sessions/{id}/history", get(history::timeline))
     .route("/sessions/{id}/history/query", post(history::query))
     .route("/sessions/{id}/history/replies", post(history::replies))
-    .route("/sessions/{id}/history/search", post(history::search))
     .route("/sessions/{id}/history/{sequence}", get(history::read))
     .route("/mcp/servers", get(mcp::list))
     .route("/skills", get(skills::list))

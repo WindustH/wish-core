@@ -4,7 +4,6 @@ use crate::application::error::{ApplicationError, blocking};
 use crate::application::{app::App, session::web_event};
 use crate::session::history::query::{
   HistoryContent, HistoryCursor, HistoryFilter, HistoryKind, HistoryOrder, HistoryPageRequest,
-  HistorySearch,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -128,17 +127,6 @@ pub async fn query(
 ) -> Result<Value, ApplicationError> {
   let reader = app.get_session(&id).await?.reader.clone();
   blocking(move || Ok(json!(reader.query_history(query.filter, query.page)?))).await
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Search {
-  #[serde(default)]
-  filter: HistoryFilter,
-  query: HistorySearch,
-}
-pub async fn search(app: Arc<App>, id: String, query: Search) -> Result<Value, ApplicationError> {
-  let reader = app.get_session(&id).await?.reader.clone();
-  blocking(move || Ok(json!(reader.search_history(query.query, query.filter)?))).await
 }
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]

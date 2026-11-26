@@ -196,33 +196,22 @@ impl Storage {
   /// Other storage work waits until it finishes.
   pub fn vacuum(&self) -> Result<(), StorageError> {
     self.dispatch(|database| -> Result<(), StorageError> {
-      super::history_index::compact_index(&database.connection)?;
       database.connection.execute_batch("VACUUM")?;
       database.connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
       Ok(())
     })?
   }
-  /// Submit one bounded slice at a time to the shared storage thread. A negative
-  /// first merge starts coalescing old segments; positive slices resume that merge.
-  pub(crate) fn reclaim_step(&self, first: bool) -> Result<bool, StorageError> {
+  /// Submit one bounded slice of incremental vacuum at a time to the shared storage thread.
+  pub(crate) fn reclaim_step(&self, _first: bool) -> Result<bool, StorageError> {
     self.dispatch(move |database| -> Result<bool, StorageError> {
       let db = &database.connection;
-      let mut more = false;
-      for command in [
-        "INSERT INTO wish_history_words(wish_history_words,rank) VALUES('merge',?1)",
-        "INSERT INTO wish_history_substrings(wish_history_substrings,rank) VALUES('merge',?1)",
-      ] {
-        let before = db.total_changes();
-        db.execute(command, [if first { -64 } else { 64 }])?;
-        more |= db.total_changes() - before >= 2;
-      }
       let mut vacuum = db.prepare("PRAGMA incremental_vacuum(128)")?;
       let mut pages = vacuum.query([])?;
       let mut freed = 0;
       while pages.next()?.is_some() {
         freed += 1;
       }
-      Ok(more || freed >= 128)
+      Ok(freed >= 128)
     })?
   }
   pub(crate) fn finish_reclaim(&self) -> Result<bool, StorageError> {

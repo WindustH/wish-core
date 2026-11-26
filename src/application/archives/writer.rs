@@ -76,7 +76,7 @@ impl Writer {
     let file = options.open(&temp).map_err(Error::internal)?;
     let now = crate::utils::time::Timestamp::now().0;
     let mut manifest = json!({"archive_version":1,"format_version":crate::migration::LATEST,"wish_version":env!("CARGO_PKG_VERSION"),"archive_id":id,"kind":kind,"disposition":if export{"export"}else{"archive"},"session_id":session,"batch_id":batch,"name":name,"archived_at":now,
-    "omitted":{"temp_dir":true,"history_search_index":true,"external_link_targets":true,"shell_env_secrets":true},"external_links":[]});
+    "omitted":{"temp_dir":true,"external_link_targets":true,"shell_env_secrets":true},"external_links":[]});
     if export {
       manifest["expires_at"] = json!(now + 30 * 60 * 1000);
     }

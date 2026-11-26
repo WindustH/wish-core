@@ -39,7 +39,7 @@ impl Capability {
   ];
   pub fn from_tool(name: &str) -> Option<Self> {
     Some(match name {
-      "history_search" | "history_read" | "history_query" => Self::History,
+      "history_read" | "history_query" => Self::History,
       "view_image" => Self::Image,
       "blob" => Self::Blob,
       "session" => Self::Sessions,
@@ -83,7 +83,7 @@ impl Capability {
       Self::ExtensionDiscovery => {
         "`wish extension search [TAG ...]`, `wish extension inspect TOOL`, `wish extension call TOOL --json '<arguments>'` — discover and invoke extension-owned tools"
       }
-      Self::History => "`wish history` — search/read session history",
+      Self::History => "`wish history` — read/query session history",
       Self::Browser => {
         "`wish browser` — operate the session browser, observe pages and run JavaScript (see --help)"
       }

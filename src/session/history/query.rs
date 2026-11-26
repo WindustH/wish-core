@@ -134,44 +134,12 @@ pub struct HistoryMatch {
   pub event_type: Option<String>,
   pub tool_name: Option<String>,
   pub record: Arc<HistoryRecord>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub snippet: Option<String>,
-  /// FTS5 BM25 score: smaller sorts first. Absent for short substring scans.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub score: Option<f64>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct HistoryPage {
   pub items: Vec<HistoryMatch>,
   pub next: Option<HistoryCursor>,
   pub end_sequence: u64,
-}
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HistorySearchMode {
-  #[default]
-  Terms,
-  Substring,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct HistorySearch {
-  pub text: String,
-  pub mode: HistorySearchMode,
-  pub limit: usize,
-}
-impl Default for HistorySearch {
-  fn default() -> Self {
-    Self { text: String::new(), mode: HistorySearchMode::Terms, limit: 20 }
-  }
-}
-#[derive(Clone, Debug, Serialize)]
-pub struct HistorySearchResults {
-  pub items: Vec<HistoryMatch>,
-  pub end_sequence: u64,
-  pub has_more: bool,
-  /// Short substring searches scan the filtered rows because trigram needs three characters.
-  pub used_text_index: bool,
 }
 /// A history record with what it records loaded beside it.
 #[derive(Clone, Debug, Serialize)]

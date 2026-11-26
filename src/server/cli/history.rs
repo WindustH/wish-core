@@ -6,11 +6,10 @@ pub async fn run(mut args: Vec<String>) -> i32 {
   }
   let operation = args.remove(0);
   let name = match operation.as_str() {
-    "search" => "history_search",
     "read" => "history_read",
     "query" => "history_query",
     _ => {
-      eprintln!("wish history: expected search, read or query; use --help");
+      eprintln!("wish history: expected read or query; use --help");
       return 2;
     }
   };

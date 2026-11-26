@@ -34,10 +34,37 @@ impl SessionReader {
     storage: &Storage,
     id: &str,
   ) -> Result<Vec<serde_json::Value>, SessionError> {
+    use crate::protocol::{ContentBlock, Message};
+    use crate::session::HistoryItem;
     let key = Session::build_key(id);
     storage.transaction(move |tx| {
       let record = tx.load_object::<SessionRecord>(&key)?;
-      Ok(tx.recent_message_excerpts(&record.history)?)
+      let rows = tx.recent_message_sequences(&record.history)?;
+      let mut out = Vec::with_capacity(rows.len());
+      for (seq, role, at) in rows {
+        let mut text = String::new();
+        if let Some(history_record) = tx.get_item::<HistoryRecord>(&record.history, seq)?
+          && let HistoryItem::Message(entry_id) = history_record.item
+          && let Some(entry) = tx.get_item::<Entry>(&record.entries, entry_id.0 as u64)?
+          && let Message::User { content, .. } | Message::Assistant { content, .. } = &entry.message
+        {
+          let joined = content
+            .iter()
+            .filter_map(|block| match block {
+              ContentBlock::Text { text } => Some(text.as_str()),
+              ContentBlock::Image { .. } | ContentBlock::ImageRef { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+          let mut chars = joined.chars();
+          text = chars.by_ref().take(640).collect();
+          if chars.next().is_some() {
+            text.push('…');
+          }
+        }
+        out.push(serde_json::json!({"seq": seq, "role": role, "at": at, "text": text}));
+      }
+      Ok(out)
     })
   }
   /// Compatibility reads do not need to claim or open the session's running state machine.
