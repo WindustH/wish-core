@@ -1,7 +1,6 @@
 //! Disk usage views combining persisted database measurements and resource sizes.
 use crate::application::app::App;
 use crate::application::error::{ApplicationError, blocking};
-use crate::storage::management::SessionScope;
 use crate::storage::{
   files::{database_size, size},
   measurement::database_breakdown,
@@ -28,7 +27,7 @@ pub async fn session_storage(app: Arc<App>) -> Result<Value, ApplicationError> {
     let usage = storage.measure_children("session").map_err(ApplicationError::internal)?;
     let mut sessions = Vec::new();
     let mut totals = (0u64, 0u64, 0u64);
-    for record in management.list_all(SessionScope::All, None)? {
+    for record in management.storage_records()? {
       let session = &record["session"];
       let status = &record["status"];
       let Some(id) = session["id"].as_str() else { continue };
@@ -39,7 +38,8 @@ pub async fn session_storage(app: Arc<App>) -> Result<Value, ApplicationError> {
       let count = |kind: &str| stored.messages.get(kind).copied().unwrap_or(0);
       sessions.push(json!({
         "id": id,
-        "parent_id": session["parent_id"],
+        "parent_id": record["parent_id"],
+        "parent_name": record["parent_name"],
         "name": session["name"],
         "provider": session["provider"],
         "model": status["config"]["model"],

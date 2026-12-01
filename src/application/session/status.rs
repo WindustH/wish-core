@@ -24,6 +24,8 @@ pub struct SessionStatus {
   pub config: SessionConfig,
   queue_head: u64,
   pub running: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  running_since: Option<u64>,
   standby_preparing: bool,
   context_tokens: Option<u64>,
   /// How the last operation ended, until the status is next read from the session.
@@ -41,6 +43,7 @@ impl SessionStatus {
       config: session.get_config().clone(),
       queue_head: session.get_queue_head(),
       running: false,
+      running_since: None,
       standby_preparing: false,
       context_tokens: context_tokens(session),
       last_operation: None,
@@ -48,8 +51,13 @@ impl SessionStatus {
   }
   /// Marks an operation begun.
   pub fn begin_operation(&mut self) {
+    self.running_since.get_or_insert_with(|| crate::utils::time::Timestamp::now().0);
     self.running = true;
     self.state = None;
+  }
+  /// Small global change event: never broadcast config or stored messages here.
+  pub(super) fn activity(&self) -> Value {
+    json!({"phase":self.phase,"running":self.running,"running_since":self.running_since})
   }
   /// The status once an operation ended, reporting how.
   pub fn after_operation(session: &Session, ending: Value) -> Self {

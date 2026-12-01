@@ -302,12 +302,16 @@ impl SessionSlot {
   pub(super) fn describe_relationships(&self) -> Result<Value, ApplicationError> {
     let descriptor = self.descriptor.read().unwrap();
     self.require_live()?;
-    let (parent_name, children) = self.management.relationship_info(&descriptor.id)?;
+    let info = self.management.relationship_info(&descriptor.id)?;
     let mut record = self.index_record(&descriptor);
     project_record(&mut record);
-    record["parent_id"] = json!(descriptor.parent_id);
-    record["parent_name"] = json!(parent_name);
-    record["children"] = children;
+    record["parent_id"] = json!(info.parent_id);
+    record["parent_name"] = json!(info.parent_name);
+    record["children"] = info.children;
+    record["depth"] = json!(info.depth);
+    if info.missing_ancestor {
+      record["warnings"] = json!(["session ancestry truncated at missing parent"]);
+    }
     Ok(record)
   }
   /// The session as the index keeps it: the provider it actually uses, which a restart may still
@@ -345,7 +349,8 @@ impl SessionSlot {
     let mut record = json!({"session":descriptor});
     project_record(&mut record);
     let mut event = json!({"type":"session_changed", "id":descriptor.id,
-      "parent_id":descriptor.parent_id, "session":record["session"].take()});
+      "parent_id":descriptor.parent_id, "session":record["session"].take(),
+      "status":self.status.lock().unwrap().activity()});
     if let Some(previous) = previous {
       event["previous_parent_id"] = json!(previous);
     }

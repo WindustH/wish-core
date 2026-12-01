@@ -27,6 +27,14 @@ fn parent_filter(scope: SessionScope, parent: Option<&str>) -> &'static str {
   }
 }
 
+pub struct RelationshipInfo {
+  pub parent_id: Option<String>,
+  pub parent_name: Option<String>,
+  pub children: Value,
+  pub depth: i64,
+  pub missing_ancestor: bool,
+}
+
 pub struct SessionFilter {
   pub start: usize,
   pub limit: usize,
@@ -258,27 +266,56 @@ impl ManagementStore {
     Ok(record["session"].take())
   }
 
-  /// The parent's name, direct-child counts and the size of the whole subtree excluding self.
-  /// Only detail views need the recursive count.
-  pub fn relationship_info(&self, id: &str) -> Result<(Option<String>, Value), RepositoryError> {
+  /// Use one snapshot for both directions. UNION visits each index row at most once,
+  /// even in a damaged cycle. A valid upward chain has exactly one terminal row:
+  /// a root, or (in a damaged index) the last reachable session before a missing parent.
+  pub fn relationship_info(&self, id: &str) -> Result<RelationshipInfo, RepositoryError> {
     let db = self.lock()?;
-    db.prepare(&format!(
+    let (parent_id, parent_name, children, depth, missing_ancestor) = db.prepare(&format!(
       "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT s.id
-         FROM sessions s JOIN tree ON s.parent_id=tree.id)
-       SELECT json_extract(parent.record,'$.session.name'),{CHILD_COUNTS},
-              (SELECT count(*)-1 FROM tree)
+         FROM sessions s JOIN tree ON s.parent_id=tree.id),
+       ancestors(id,parent_id) AS (SELECT id,parent_id FROM sessions WHERE id=?1 UNION
+         SELECT s.id,s.parent_id FROM sessions s JOIN ancestors a ON s.id=a.parent_id)
+       SELECT {CHILD_COUNTS}, (SELECT count(*)-1 FROM tree),
+              parent.id,json_extract(parent.record,'$.session.name'),
+              (SELECT count(*)-1 FROM ancestors),
+              (SELECT a.parent_id IS NOT NULL FROM ancestors a LEFT JOIN sessions p ON p.id=a.parent_id
+                 WHERE p.id IS NULL)
        FROM sessions owner
        LEFT JOIN sessions parent ON parent.id=owner.parent_id
        LEFT JOIN sessions child ON child.parent_id=owner.id
        WHERE owner.id=?1 GROUP BY owner.id"
     ))?
     .query_row([id], |row| {
-      let mut children = child_counts_row(row, 1)?;
-      children["descendants"] = json!(row.get::<_, i64>(4)?);
-      Ok((row.get(0)?, children))
+      let mut children = child_counts_row(row, 0)?;
+      children["descendants"] = json!(row.get::<_, i64>(3)?);
+      Ok((row.get(4)?,row.get(5)?,children,row.get(6)?,row.get::<_, Option<bool>>(7)?))
+    }).optional()?.ok_or_else(RepositoryError::not_found)?;
+    Ok(RelationshipInfo {
+      parent_id,
+      parent_name,
+      children,
+      depth,
+      missing_ancestor: missing_ancestor
+        .ok_or_else(|| RepositoryError::internal("cycle in session ancestry"))?,
     })
-    .optional()?
-    .ok_or_else(RepositoryError::not_found)
+  }
+
+  /// All storage rows in the normal index order, resolving display parents in the same scan.
+  pub fn storage_records(&self) -> Result<Vec<Value>, RepositoryError> {
+    let db = self.lock()?;
+    let mut query = db.prepare("SELECT s.record,p.id,json_extract(p.record,'$.session.name')
+      FROM sessions s LEFT JOIN sessions p ON p.id=s.parent_id ORDER BY s.updated_at DESC,s.id DESC")?;
+    let mut rows = query.query([])?;
+    let mut records = Vec::new();
+    while let Some(row) = rows.next()? {
+      let mut record: Value =
+        serde_json::from_str(&row.get::<_, String>(0)?).map_err(RepositoryError::internal)?;
+      record["parent_id"] = json!(row.get::<_, Option<String>>(1)?);
+      record["parent_name"] = json!(row.get::<_, Option<String>>(2)?);
+      records.push(record);
+    }
+    Ok(records)
   }
 
   pub fn read(&self, id: &str) -> Result<Value, RepositoryError> {

@@ -146,7 +146,15 @@ create does not accept a parent or creator identity. `GET /api/sessions/{id}` in
 `parent_name` (both nullable) and a `children` summary. Its `total`, `running`, and `attention`
 count only direct children. The detail's `children.descendants` counts the entire subtree
 excluding this session; the archive group size is `1 + children.descendants`. List rows include
-only the direct counts.
+only the direct counts. Detail `depth` counts reachable parent edges (root = 0). If an ancestor
+is missing, detail returns the reachable depth and a `warnings` entry; a cycle is an error.
+The storage session table includes `parent_id` and `parent_name` in its existing row order.
+Both fields are null when there is no reachable immediate parent.
+
+While an operation runs, `status.running_since` is its start time in Unix milliseconds. It stays
+the same across turns, retries, and compaction within the operation. Idle or older records may
+omit it. Global `session_changed` events include a compact `status` with `phase`, `running`, and
+`running_since` (null when idle).
 
 `GET /api/sessions` and `GET /api/conversations` default to `scope=root` (only top-level sessions).
 Use `scope=all` to include descendants, or `parent=<id>` to select only the direct children of that
@@ -166,6 +174,13 @@ the whole request is refused. A live operation or writer on any member makes the
 (`409`), including when a running session requests its own archive. No client-supplied actor ID
 can grant permissions, and a session credential does not open other operator routes such as
 `DELETE` or export.
+
+**Known archive limitation:** Solo, folder, and session-group archives refuse sessions with
+active shell processes, terminals, browsers, or background work. Terminal start and client
+browser attachment also share a publication lock with packaging. Independent task starts do
+not yet share that admission check: avoid starting new tasks on members until the archive
+finishes. Release shuts down the member's tools; a concurrent task may be interrupted or the
+session may no longer be found. A shared per-session admission gate is planned.
 
 ### Answering `ask_user` and side questions (`BTW`)
 
