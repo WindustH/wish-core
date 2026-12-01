@@ -1,8 +1,10 @@
 //! Encoded image assets and download outcomes; no provider configuration.
+#[derive(Clone)]
 pub struct ReferenceImage {
   pub mime: String,
   pub data: String,
 }
+#[derive(Clone)]
 pub enum ReferenceInput {
   Inline(ReferenceImage),
   Url(String),

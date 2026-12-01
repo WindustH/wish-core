@@ -33,8 +33,10 @@ pub struct FetchConfig {
 #[serde(deny_unknown_fields)]
 pub struct FetchProvider {
   pub preset: String,
-  #[serde(default)]
+  #[serde(default, skip_serializing_if = "Option::is_none")]
   pub credential_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub credential_ids: Vec<String>,
   #[serde(default)]
   pub base_url: Option<String>,
   #[serde(default = "super::config::yes")]
@@ -44,6 +46,8 @@ pub struct FetchProvider {
   #[serde(default)]
   pub headers: BTreeMap<String, String>,
 }
+crate::application::accounts::binding!(FetchProvider, "fetch provider");
+
 use crate::application::fetch::reader::FetchPage;
 pub fn presets() -> Value {
   super::presets::fetch_presets().clone()
@@ -65,18 +69,13 @@ impl FetchConfig {
     }
     for p in self.providers.values() {
       let spec = preset(&p.preset)?;
-      let account = p
-        .credential_id
-        .as_ref()
-        .map(|id| {
-          accounts.get(id).ok_or_else(|| ApplicationError::invalid(format!("unknown account {id}")))
-        })
-        .transpose()?;
-      if spec["key"] == "required" && account.is_none() {
+      let ids = p.validate_binding(accounts)?;
+      if spec["key"] == "required" && ids.is_empty() {
         return Err(ApplicationError::invalid("fetch provider requires an account"));
       }
       if let Some(required) = spec["account_preset"].as_str()
-        && account.and_then(|a| a.preset.as_deref()) != Some(required)
+        && (ids.is_empty()
+          || ids.iter().any(|id| accounts[*id].preset.as_deref() != Some(required)))
       {
         return Err(ApplicationError::invalid("incompatible fetch account"));
       }
@@ -102,11 +101,16 @@ struct State {
 /// Built before persisting configuration; applying it cannot fail midway through a save.
 pub struct PreparedFetch(State);
 pub struct FetchHub {
+  pub(super) pools: crate::application::account_pool::ExtensionPools,
   state: RwLock<Arc<State>>,
 }
 impl FetchHub {
-  pub fn new(config: FetchConfig, proxy: ProxyConfig) -> Result<Self, ApplicationError> {
-    Ok(Self { state: RwLock::new(Arc::new(Self::prepare(&config, &proxy)?.0)) })
+  pub fn new(
+    config: FetchConfig,
+    proxy: ProxyConfig,
+    pools: crate::application::account_pool::ExtensionPools,
+  ) -> Result<Self, ApplicationError> {
+    Ok(Self { pools, state: RwLock::new(Arc::new(Self::prepare(&config, &proxy)?.0)) })
   }
   pub fn prepare(
     config: &FetchConfig,
@@ -143,9 +147,38 @@ impl FetchHub {
     let state = self.state.read().unwrap();
     state.order.iter().any(|id| state.providers.get(id).is_some_and(|p| p.config.enabled))
   }
-  pub fn describe(&self) -> Value {
+  pub fn describe(&self, accounts: &AccountRegistry) -> Value {
     let state = self.state.read().unwrap();
-    json!({"providers":state.providers.iter().map(|(id,b)| {let p = &b.config; json!({"id":id,"preset":p.preset,"enabled":p.enabled,"credential_id":p.credential_id})}).collect::<Vec<_>>(),"available":state.order.iter().any(|id|state.providers.get(id).is_some_and(|p|p.config.enabled))})
+    let providers = state
+      .providers
+      .iter()
+      .map(|(id, b)| {
+        let p = &b.config;
+        let mut row =
+          json!({"id":id,"preset":p.preset,"enabled":p.enabled,"credential_id":p.credential_id});
+        self.pools.describe(
+          &mut row,
+          p.effective_credential_ids(),
+          format!("fetch:{}", p.preset),
+          accounts,
+        );
+        row
+      })
+      .collect::<Vec<_>>();
+    let available =
+      state.order.iter().any(|id| state.providers.get(id).is_some_and(|p| p.config.enabled));
+    json!({"providers":providers,"available":available})
+  }
+  pub(super) fn pool_cooling(&self, id: &str, accounts: &AccountRegistry) -> bool {
+    let state = self.state.read().unwrap();
+    state.providers.get(id).is_some_and(|built| {
+      self.pools.all_cooling(
+        built.config.effective_credential_ids(),
+        format!("fetch:{}", built.config.preset),
+        accounts,
+        |a| !built.requires_key || !a.client.get_api_key().is_empty(),
+      )
+    })
   }
   pub fn provider_catalog(&self, accounts: &AccountRegistry) -> crate::tool::providers::Catalog {
     let state = self.state.read().unwrap();
@@ -156,11 +189,7 @@ impl FetchHub {
         .providers
         .iter()
         .map(|(id, built)| {
-          let credential = built
-            .config
-            .credential_id
-            .as_ref()
-            .and_then(|id| accounts.get(&format!("account:{id}")));
+          let ready = built.config.ready_account(accounts, |c| !c.api_key.is_empty());
           crate::tool::providers::Provider {
             id: id.clone(),
             name: preset(&built.config.preset)
@@ -179,9 +208,7 @@ impl FetchHub {
             precise_references: None,
             video: None,
             enabled: built.config.enabled,
-            available: built.config.enabled
-              && (!built.requires_key
-                || credential.is_some_and(|a| !a.client.get_credentials().api_key.is_empty())),
+            available: built.config.enabled && (!built.requires_key || ready),
           }
         })
         .collect(),
@@ -237,9 +264,21 @@ impl FetchHub {
     let mut failures = Vec::new();
     for id in order {
       let Some(service) = state.providers.get(&id).filter(|p| p.config.enabled) else { continue };
-      let account =
-        service.config.credential_id.as_ref().and_then(|id| accounts.get(&format!("account:{id}")));
-      match read(service, account, url, refresh, conversation, observer.clone()).await {
+      match self
+        .pools
+        .route(
+          "fetch",
+          &id,
+          format!("fetch:{}", service.config.preset),
+          service.config.effective_credential_ids(),
+          accounts,
+          |a| !service.requires_key || !a.client.get_api_key().is_empty(),
+          |slot, pooled| {
+            read(service, slot.map(|s| s.1), url, refresh, conversation, observer.clone(), pooled)
+          },
+        )
+        .await
+      {
         Ok((title, content)) if !content.trim().is_empty() => {
           return Ok(FetchPage {
             url: url.into(),
@@ -262,11 +301,12 @@ impl FetchHub {
 }
 async fn read(
   service: &BuiltProvider,
-  account: Option<&Arc<AccountRuntime>>,
+  account: Option<&AccountRuntime>,
   url: &str,
   refresh: bool,
   conversation: &str,
   observer: Option<RetryObserver>,
+  pooled: bool,
 ) -> Result<(String, String), crate::protocol::error::Error> {
   let p = &service.config;
   let credentials = account.map(|a| a.client.get_credentials().clone()).unwrap_or_default();
@@ -292,6 +332,7 @@ async fn read(
     crate::utils::retry::RetryPolicy::auxiliary(),
     observer,
   );
-  let page = client.fetch(protocol, &request, p.base_url.as_deref(), &headers).await?;
+  let page =
+    client.pooled(pooled).fetch(protocol, &request, p.base_url.as_deref(), &headers).await?;
   Ok((page.title, page.content))
 }

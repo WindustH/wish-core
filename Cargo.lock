@@ -3740,6 +3740,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chromiumoxide",
+ "chrono",
  "flate2",
  "futures-util",
  "hex",

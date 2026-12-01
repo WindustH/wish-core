@@ -52,7 +52,7 @@ async fn start(
   } = crate::application::browser_login::begin(&app, &provider_id, kind, async {
     let listener = bind_callback(kind).await?;
     let port = listener.local_addr().map_err(ApiError::internal)?.port();
-    let path = if kind == LoginKind::Google { "/oauth-callback" } else { "/auth/callback" };
+    let path = "/auth/callback";
     Ok((listener, format!("http://localhost:{port}{path}")))
   })
   .await?;
@@ -63,7 +63,7 @@ async fn start(
     grant,
     provider: provider_id,
   });
-  let path = if kind == LoginKind::Google { "/oauth-callback" } else { "/auth/callback" };
+  let path = "/auth/callback";
   let router = Router::new().route(path, get(callback)).with_state(context);
   let shutdown = app.lifecycle.stop.clone();
   let worker_app = Arc::clone(&app);

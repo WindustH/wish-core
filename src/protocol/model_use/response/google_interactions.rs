@@ -45,7 +45,11 @@ pub fn decode(body: &Value) -> Result<Response, Error> {
         Some("model_output") => {
           let content = decode_blocks(step.get("content"));
           if !content.is_empty() {
-            messages.push(Message::Assistant { metadata: Default::default(), content });
+            messages.push(Message::Assistant {
+              phase: None,
+              metadata: Default::default(),
+              content,
+            });
           }
         }
         _ => {}

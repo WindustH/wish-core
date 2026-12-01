@@ -43,6 +43,8 @@ pub struct Response {
 pub enum StopReason {
   /// The model finished its answer.
   Stop,
+  /// The response completed, but the provider requests another model call in the same run.
+  Continue,
   /// The model wants tool results before it continues; `messages` holds the calls.
   ToolUse,
   /// The service could not parse the tool call the model produced.

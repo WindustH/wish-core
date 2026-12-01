@@ -100,7 +100,7 @@ pub(crate) async fn retry_upstream<T, F, Fut>(
   operation: RetryOperation,
   observer: Option<RetryObserver>,
   attempt: F,
-  classify: fn(&Error) -> RetryDecision,
+  classify: impl FnMut(&Error) -> RetryDecision,
 ) -> Result<T, Error>
 where
   F: FnMut(u32) -> Fut,

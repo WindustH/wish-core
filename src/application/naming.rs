@@ -49,8 +49,8 @@ pub async fn generate(
   let (mut request, descriptor) = blocking(move || prepare(&owner, input)).await?;
   let provider = app.get_provider(&descriptor.provider)?;
   // No with_history or conversation retry observer: this request must not become a chat turn.
-  let client = provider.client.clone().with_session_id(id.clone());
-  let model = SessionModel::new(provider, app.data_dir.blobs(&id), client);
+  let model =
+    SessionModel::new(provider, app.data_dir.blobs(&id), |c| c.clone().with_session_id(id.clone()));
   crate::executor::model::stateless::constrain_text_call(&model, &mut request);
   let response = app
     .lifecycle

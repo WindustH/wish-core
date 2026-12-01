@@ -8,6 +8,7 @@ pub(super) async fn read<T, F, Fut>(
   policy: &RetryPolicy,
   operation: RetryOperation,
   observer: Option<RetryObserver>,
+  pooled: bool,
   mut attempt: F,
 ) -> Result<T, Error>
 where
@@ -31,13 +32,20 @@ where
         )
       }
     },
-    classify_read_retry,
+    |e| {
+      if pooled && (e.account_failure().is_some() || matches!(e, Error::Transport(_))) {
+        crate::utils::retry::RetryDecision::Stop
+      } else {
+        classify_read_retry(e)
+      }
+    },
   )
   .await
 }
 
 /// Read-only extension calls share retry mechanics, not a feature-specific request type.
 pub struct ReadClient<T> {
+  pooled: bool,
   transport: T,
   credentials: crate::protocol::endpoint::Credentials,
   policy: RetryPolicy,
@@ -50,7 +58,11 @@ impl<T: crate::protocol::attempt::Transport> ReadClient<T> {
     policy: RetryPolicy,
     observer: Option<RetryObserver>,
   ) -> Self {
-    Self { transport, credentials, policy, observer }
+    Self { pooled: false, transport, credentials, policy, observer }
+  }
+  pub(crate) fn pooled(mut self, pooled: bool) -> Self {
+    self.pooled = pooled;
+    self
   }
   pub(crate) async fn execute<'a, R, F, Fut>(
     &'a self,
@@ -61,7 +73,7 @@ impl<T: crate::protocol::attempt::Transport> ReadClient<T> {
     F: FnMut(&'a T, &'a crate::protocol::endpoint::Credentials) -> Fut,
     Fut: Future<Output = Result<R, Error>>,
   {
-    read(&self.policy, operation, self.observer.clone(), || {
+    read(&self.policy, operation, self.observer.clone(), self.pooled, || {
       attempt(&self.transport, &self.credentials)
     })
     .await

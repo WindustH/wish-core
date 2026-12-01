@@ -46,6 +46,7 @@ pub struct Writer {
   destination: PathBuf,
   pub manifest: Value,
   pub original: u64,
+  prefix: String,
   blob_count: u64,
   task_count: u64,
   blob_bytes: u64,
@@ -91,6 +92,7 @@ impl Writer {
       destination: dir.join(format!("{id}.zip")),
       manifest,
       original: 0,
+      prefix: String::new(),
       blob_count: 0,
       task_count: 0,
       blob_bytes: 0,
@@ -109,7 +111,12 @@ impl Writer {
     } else {
       options.compression_method(CompressionMethod::Deflated).compression_level(Some(3))
     };
-    self.zip.start_file(name, options).map_err(Error::internal)
+    self.zip.start_file(format!("{}{name}", self.prefix), options).map_err(Error::internal)
+  }
+  pub fn session_directory(&mut self, id: &str) -> Result<(), Error> {
+    let owner = uuid::Uuid::parse_str(id).map_err(|_| Error::invalid("invalid session ID"))?;
+    self.prefix = format!("sessions/{owner}/");
+    Ok(())
   }
   pub fn bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
     self.check()?;
@@ -231,6 +238,7 @@ impl Writer {
     Ok(())
   }
   pub fn finish(mut self) -> Result<Value, Error> {
+    self.prefix.clear();
     self.manifest["counts"]["blobs"] = json!(self.blob_count);
     self.manifest["counts"]["shell_tasks"] = json!(self.task_count);
     self.manifest["counts"]["external_links"] =

@@ -35,7 +35,7 @@
 //!   boundaries are not retained by the shared message representation.
 //! - The full renderer defaults to `store: false`. System text stays an input item instead of being hoisted into
 //!   the top-level `instructions` field: one ordering rule across all providers is worth more than
-//!   matching this protocol exactly. The assistant `phase` field is not modeled. Streaming adds
+//!   matching this protocol exactly. Assistant items retain their upstream phase. Streaming adds
 //!   `stream: true`; the terminal response event then carries the usage, so nothing else is asked for.
 
 use crate::protocol::error::Error;
@@ -65,7 +65,7 @@ pub const HEADERS: &[(&str, &str)] = &[];
 /// placed with the call: `chatgpt-account-id` names the account, and `session-id` /
 /// `x-client-request-id` name the conversation the answer belongs to.
 pub const CODEX_HEADERS: &[(&str, &str)] =
-  &[("originator", "codex_cli_rs"), ("oai-product-sku", "codex")];
+  &[("originator", crate::protocol::endpoint::codex::ORIGINATOR), ("oai-product-sku", "codex")];
 
 pub fn render(request: &Request, mode: ResponsesApiMode) -> Result<Value, Error> {
   let mut body = Map::new();
@@ -135,8 +135,8 @@ pub(crate) fn render_items(
           items.push(item);
         }
       }
-      Message::Assistant { content, .. } => {
-        if let Some(item) = render_assistant_item(content)? {
+      Message::Assistant { content, phase, .. } => {
+        if let Some(item) = render_assistant_item(content, phase.as_deref())? {
           items.push(item);
         }
       }
@@ -202,7 +202,10 @@ fn render_tool(tool: &Tool) -> Value {
   })
 }
 
-fn render_assistant_item(content: &[ContentBlock]) -> Result<Option<Value>, Error> {
+fn render_assistant_item(
+  content: &[ContentBlock],
+  phase: Option<&str>,
+) -> Result<Option<Value>, Error> {
   let mut parts: Vec<Value> = Vec::new();
   for block in content {
     match block {
@@ -214,10 +217,14 @@ fn render_assistant_item(content: &[ContentBlock]) -> Result<Option<Value>, Erro
       }
     }
   }
-  if parts.is_empty() {
+  if parts.is_empty() && phase.is_none() {
     return Ok(None);
   }
-  Ok(Some(json!({"type": "message", "role": "assistant", "content": parts})))
+  let mut item = json!({"type": "message", "role": "assistant", "content": parts});
+  if let Some(phase) = phase {
+    item["phase"] = json!(phase);
+  }
+  Ok(Some(item))
 }
 
 fn render_reasoning_item(

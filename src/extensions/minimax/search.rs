@@ -20,11 +20,15 @@ pub(crate) fn parse_body(body: &Value) -> Result<Vec<SearchResult>, Error> {
   if let Some(code) =
     body.pointer("/base_resp/status_code").and_then(Value::as_i64).filter(|code| *code != 0)
   {
-    return Err(Error::from_in_band(
-      Some(code.to_string()),
-      read_trimmed_text(&body["base_resp"]["status_msg"])
-        .unwrap_or_else(|| "search failed".to_owned()),
-    ));
+    let message = read_trimmed_text(&body["base_resp"]["status_msg"])
+      .unwrap_or_else(|| "search failed".to_owned());
+    let category = match code {
+      1004 | 2049 => "UNAUTHENTICATED",
+      1002 => "rate_limit_exceeded",
+      1008 | 2056 => "quota_exhausted",
+      _ => return Err(Error::from_in_band(Some(code.to_string()), message)),
+    };
+    return Err(Error::from_in_band(Some(category.into()), format!("MiniMax {code}: {message}")));
   }
   let Some(results) = body.get("organic").and_then(Value::as_array) else {
     return if body.get("base_resp").is_some() {

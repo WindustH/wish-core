@@ -66,6 +66,7 @@ pub fn parse(body: &Value) -> Result<ModelListPage, Error> {
           *selected = (*wire_id).to_owned();
         }
       }
+      model.reasoning_efforts = Some(model.reasoning_variants.keys().cloned().collect());
       model.default_reasoning_effort = [
         "default", "medium", "high", "low", "adaptive", "none", "enabled", "minimal", "xhigh",
         "max",

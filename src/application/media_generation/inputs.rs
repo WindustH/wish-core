@@ -12,7 +12,7 @@ pub(super) async fn resolve(
   spec: &config::MediaPreset,
   credentials: &crate::protocol::endpoint::Credentials,
   state: &State,
-) -> Result<Vec<ResolvedInput>, String> {
+) -> Result<Vec<ResolvedInput>, crate::extensions::shared::operation::Preparation> {
   let protocol = spec.protocol;
   let mut result = Vec::new();
   let mut remaining = 40 * 1024 * 1024u64;

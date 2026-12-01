@@ -70,6 +70,7 @@ pub struct Client<T> {
   endpoint: Endpoint,
   credentials: Credentials,
   transport: std::sync::Arc<T>,
+  prefer_alternate: bool,
   model_retry: RetryPolicy,
   auxiliary_retry: RetryPolicy,
   retry_observer: Option<RetryObserver>,
@@ -87,6 +88,22 @@ impl Client<crate::transport::ReqwestTransport> {
   }
 }
 impl<T: Transport + Send + Sync> Client<T> {
+  pub(crate) fn with_alternate(mut self, available: bool) -> Self {
+    self.prefer_alternate = available;
+    self
+  }
+  fn retry_classifier(
+    &self,
+    normal: fn(&Error) -> RetryDecision,
+  ) -> impl Fn(&Error) -> RetryDecision {
+    move |e| {
+      if self.prefer_alternate && e.account_failure().is_some() {
+        RetryDecision::Stop
+      } else {
+        normal(e)
+      }
+    }
+  }
   pub fn with_retry_observer(mut self, observer: RetryObserver) -> Self {
     self.retry_observer = Some(observer);
     self
@@ -122,6 +139,7 @@ impl<T: Transport + Send + Sync> Client<T> {
       endpoint,
       credentials: Credentials::default(),
       transport: std::sync::Arc::new(transport),
+      prefer_alternate: false,
       model_retry: RetryPolicy::model(),
       auxiliary_retry: RetryPolicy::auxiliary(),
       retry_observer: None,
@@ -247,7 +265,7 @@ impl<T: Transport + Send + Sync> Client<T> {
       RetryOperation::TokenCount,
       self.retry_observer.clone(),
       |_| self.attempt_token_count(protocol, request),
-      classify_read_retry,
+      self.retry_classifier(classify_read_retry),
     )
     .await
   }
@@ -334,7 +352,7 @@ impl<T: Transport + Send + Sync> Client<T> {
         RetryOperation::Model,
         self.retry_observer.clone(),
         |_| self.attempt_streamed_call(request, logical_model, resources),
-        classify_retry,
+        self.retry_classifier(classify_retry),
       )
       .await
       .map(CallResponse::Stream)
@@ -344,7 +362,7 @@ impl<T: Transport + Send + Sync> Client<T> {
         RetryOperation::Model,
         self.retry_observer.clone(),
         |_| self.attempt_buffered_call(request, resources),
-        classify_retry,
+        self.retry_classifier(classify_retry),
       )
       .await
       .map(|response| CallResponse::Complete(Box::new(response)))
@@ -371,7 +389,7 @@ impl<T: Transport + Send + Sync> Client<T> {
       RetryOperation::Compaction,
       self.retry_observer.clone(),
       |_| self.attempt_upstream_compaction(request),
-      classify_retry,
+      self.retry_classifier(classify_retry),
     )
     .await
   }
@@ -411,7 +429,7 @@ impl<T: Transport + Send + Sync> Client<T> {
           unix_seconds(),
         )
       },
-      classify_read_retry,
+      self.retry_classifier(classify_read_retry),
     )
     .await
   }
@@ -447,7 +465,7 @@ impl<T: Transport + Send + Sync> Client<T> {
           unix_seconds(),
         )
       },
-      classify_read_retry,
+      self.retry_classifier(classify_read_retry),
     )
     .await
   }

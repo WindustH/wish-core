@@ -12,7 +12,7 @@ pub async fn check_search(app: &App, id: &str) -> Result<Value, ApplicationError
   app.lifecycle.until_shutdown(app.search.check(id, &accounts)).await?
 }
 pub fn fetch_status(app: &App) -> Value {
-  app.fetch.describe()
+  app.fetch.describe(&app.get_service_accounts())
 }
 pub async fn check_fetch(app: &App, id: &str) -> Result<Value, ApplicationError> {
   app.lifecycle.require_open()?;
@@ -30,4 +30,20 @@ pub async fn check_fetch(app: &App, id: &str) -> Result<Value, ApplicationError>
     .await?
     .map_err(ApplicationError::invalid)?;
   Ok(json!(page))
+}
+
+pub fn images_status(app: &App) -> Value {
+  app.images.describe(&app.get_service_accounts())
+}
+
+pub fn videos_status(app: &App) -> Value {
+  app.videos.describe("video", &app.get_service_accounts())
+}
+
+pub fn audio_status(app: &App) -> Value {
+  app.audio.describe("audio", &app.get_service_accounts())
+}
+
+pub fn asr_status(app: &App) -> Value {
+  app.asr.describe("transcription", &app.get_service_accounts())
 }

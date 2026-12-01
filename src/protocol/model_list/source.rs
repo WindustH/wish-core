@@ -9,7 +9,7 @@
 
 use super::ModelListProtocol;
 use crate::protocol::endpoint::{
-  AuthScheme, CredentialField, Source, SourceHeader, copilot_oauth::API_HEADERS,
+  AuthScheme, CredentialField, Source, SourceHeader, codex, copilot_oauth::API_HEADERS,
 };
 
 /// The source that answers for a model-list protocol. Every protocol has one.
@@ -25,7 +25,11 @@ pub(crate) fn find_source(protocol: ModelListProtocol) -> Source {
     // The list of a subscription sits beside its account endpoint and is read the same way.
     ModelListProtocol::OpenAiCodexModels => asked_with(
       AuthScheme::Bearer(None),
-      &[SourceHeader::Credential("chatgpt-account-id", CredentialField::AccountId)],
+      &[
+        SourceHeader::Literal("originator", codex::ORIGINATOR),
+        SourceHeader::Literal("user-agent", codex::USER_AGENT),
+        SourceHeader::Credential("chatgpt-account-id", CredentialField::AccountId),
+      ],
     ),
     // DeepSeek mounts the OpenAI list at `/models`, almost everyone else at `/v1/models`, which is
     // why the host and the path belong to the caller's own configuration.

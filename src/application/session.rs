@@ -137,6 +137,7 @@ pub struct SessionSlot {
   /// This session's live events, for `GET /sessions/{id}/events`.
   pub(super) events: broadcast::Sender<Value>,
   live: Arc<Mutex<live::LivePreview>>,
+  affinity: super::account_pool::Affinity,
   incremental: super::session_model::TurnHistory,
   instruction_state: Arc<Mutex<super::model_observation::InstructionState>>,
   status: Mutex<SessionStatus>,
@@ -214,6 +215,7 @@ impl SessionSlot {
       events,
       live: Arc::new(Mutex::new(live::LivePreview::default())),
       incremental: Default::default(),
+      affinity: Default::default(),
       instruction_state: Default::default(),
       status,
       observation: Default::default(),
@@ -349,10 +351,22 @@ impl SessionSlot {
     &self,
     commit: impl FnOnce() -> Result<(), ApplicationError>,
   ) -> Result<(), ApplicationError> {
-    let _descriptor = self.descriptor.write().unwrap();
-    self.require_live()?;
+    Self::commit_removals(&[self], commit)
+  }
+
+  /// Callers pass slots in session ID order. Keep every index writer excluded through commit.
+  pub(super) fn commit_removals(
+    slots: &[&Self],
+    commit: impl FnOnce() -> Result<(), ApplicationError>,
+  ) -> Result<(), ApplicationError> {
+    let _descriptors: Vec<_> = slots.iter().map(|slot| slot.descriptor.write().unwrap()).collect();
+    for slot in slots {
+      slot.require_live()?;
+    }
     commit()?;
-    self.deleted.store(true, Ordering::Release);
+    for slot in slots {
+      slot.deleted.store(true, Ordering::Release);
+    }
     Ok(())
   }
   pub fn mark_deleted(&self) {

@@ -2,7 +2,7 @@
 //! and folder names the folder it is in - `folder` for sessions, `parent` for
 //! folders, none for the root - and a folder's listing is read along the index on that pointer,
 //! so it costs what the folder holds, never what the whole list does. Moving anything changes that
-//! one pointer, as renaming a file moves it; deleting a folder hands what it held to its parent.
+//! one pointer, as renaming a file moves it; recursive removal commits the whole subtree together.
 //! Pinned entries come first in their folder.
 use super::ManagementStore;
 use crate::storage::repository_error::RepositoryError;
@@ -10,7 +10,7 @@ use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 
 /// A persisted folder and its placement.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FolderRecord {
   pub id: String,
   pub name: String,
@@ -18,6 +18,44 @@ pub struct FolderRecord {
   pub parent: Option<String>,
   pub pinned: bool,
   pub created_at: u64,
+}
+
+/// A consistent snapshot for packaging and for the final compare-and-delete transaction.
+#[derive(PartialEq, Serialize)]
+pub struct FolderTree {
+  pub root: String,
+  pub folders: Vec<FolderRecord>,
+  pub sessions: Vec<FolderMember>,
+}
+#[derive(PartialEq, Serialize)]
+pub struct FolderMember {
+  pub id: String,
+  pub folder: String,
+  pub pinned: bool,
+}
+
+impl FolderTree {
+  pub fn revision(&self) -> Result<String, RepositoryError> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, self).map_err(RepositoryError::internal)?;
+    Ok(hex::encode(digest.finalize()))
+  }
+}
+fn read_tree(db: &rusqlite::Connection, root: &str) -> Result<FolderTree, RepositoryError> {
+  const TREE: &str = "WITH RECURSIVE tree(id) AS (SELECT id FROM folders WHERE id=?1 UNION SELECT f.id FROM folders f JOIN tree ON f.parent=tree.id)";
+  let mut folders = db.prepare(&format!("{TREE} SELECT f.id,name,parent,pinned,created_at FROM folders f JOIN tree USING(id) ORDER BY f.id"))?;
+  let folders: Vec<_> = folders.query_map([root], folder_row)?.collect::<Result<_, _>>()?;
+  if folders.is_empty() {
+    return Err(RepositoryError::Missing);
+  }
+  let mut sessions = db.prepare(&format!("{TREE} SELECT s.id,s.folder,s.pinned FROM sessions s JOIN tree ON s.folder=tree.id ORDER BY s.id"))?;
+  let sessions = sessions
+    .query_map([root], |r| {
+      Ok(FolderMember { id: r.get(0)?, folder: r.get(1)?, pinned: r.get(2)? })
+    })?
+    .collect::<Result<_, _>>()?;
+  Ok(FolderTree { root: root.to_owned(), folders, sessions })
 }
 
 /// The tables that hold the list's entries, and the column naming the folder each is in.
@@ -62,21 +100,39 @@ impl ManagementStore {
     }
     Ok(())
   }
-  /// Deletes a folder; what it held goes to the folder it was in.
-  pub fn delete_folder(&self, id: &str) -> Result<(), RepositoryError> {
+  pub fn folder_tree(&self, id: &str) -> Result<FolderTree, RepositoryError> {
+    read_tree(&*self.lock()?, id)
+  }
+
+  /// Concurrent moves, additions and renames invalidate the snapshot before anything is removed.
+  pub fn release_folder(
+    &self,
+    tree: &FolderTree,
+    releases: &[(&str, &super::archives::PendingRelease)],
+    archive: Option<&serde_json::Value>,
+  ) -> Result<(), RepositoryError> {
     let mut db = self.lock()?;
     let tx = db.transaction()?;
-    let parent: Option<String> = tx
-      .query_row("SELECT parent FROM folders WHERE id=?1", [id], |row| row.get(0))
-      .optional()?
-      .ok_or_else(RepositoryError::not_found)?;
-    for (table, column) in ENTRIES {
-      tx.execute(
-        &format!("UPDATE {table} SET {column}=?2 WHERE {column}=?1"),
-        params![id, parent],
-      )?;
+    if &read_tree(&tx, &tree.root)? != tree
+      || !tree
+        .sessions
+        .iter()
+        .map(|member| member.id.as_str())
+        .eq(releases.iter().map(|(id, _)| *id))
+    {
+      return Err(RepositoryError::Conflict(
+        "folder contents changed; review and try again".into(),
+      ));
     }
-    tx.execute("DELETE FROM folders WHERE id=?1", [id])?;
+    if let Some(manifest) = archive {
+      super::archives::insert(&tx, manifest, None)?;
+    }
+    for (id, journal) in releases {
+      super::archives::journal_delete(&tx, id, journal)?;
+    }
+    for folder in &tree.folders {
+      tx.execute("DELETE FROM folders WHERE id=?", [&folder.id])?;
+    }
     tx.commit()?;
     Ok(())
   }

@@ -2,7 +2,7 @@
 //!
 //! Conversions:
 //! - This wire announces its own blocks: `output_item.added` opens a block for each `function_call`
-//!   and `reasoning` item, and `content_part.added` opens the text block of a `message` item (first
+//!   and `reasoning` item, and message/part announcements open the text block of a `message` item (first
 //!   `output_text` part only; later parts of that item land in the same block). Indices are handed
 //!   out in announcement order, and blocks close on their own `output_item.done`.
 //! - Deltas attribute by `item_id`: `output_text.delta` streams text, `reasoning_text.delta` the
@@ -78,6 +78,8 @@ pub struct Decoder {
   /// `item_id` -> (block index, shape).
   blocks: HashMap<String, (u32, ItemShape)>,
   open: Vec<u32>,
+  /// Text already streamed for an item must not be emitted again from a full snapshot.
+  emitted_text: HashSet<u32>,
   /// Argument bytes already emitted, used to reconcile full snapshots without duplication.
   tool_arguments: HashMap<u32, String>,
   /// Deltas that arrived before their item was announced, per item, and their total size.
@@ -150,10 +152,13 @@ impl Decoder {
 
   fn handle_item_added(&mut self, value: &Value, out: &mut Vec<StreamEvent>) -> Result<(), Error> {
     let Some(item) = value.get("item") else { return Ok(()) };
+    if item["type"] == "message" {
+      self.handle_message_item(item, out);
+      return Ok(());
+    }
     let shape = match item.get("type").and_then(Value::as_str) {
       Some("function_call") => ItemShape::ToolUse,
       Some("reasoning") => ItemShape::Reasoning,
-      // A message item gets its block from its first output_text content part.
       _ => return Ok(()),
     };
     let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -198,13 +203,41 @@ impl Decoder {
       return;
     }
     let Some(item_id) = value.get("item_id").and_then(Value::as_str) else { return };
-    if self.blocks.contains_key(item_id) {
-      return;
+    self.open_text(item_id, out);
+  }
+
+  fn open_text(&mut self, item_id: &str, out: &mut Vec<StreamEvent>) -> u32 {
+    if let Some(&(index, _)) = self.blocks.get(item_id) {
+      return index;
     }
     let index = self.counter.open(BlockKind::Text, out);
     self.blocks.insert(item_id.to_owned(), (index, ItemShape::Text));
     self.open.push(index);
     self.flush_orphans(item_id, index, out);
+    index
+  }
+
+  /// Message metadata may arrive on the announcement, the done item, or the terminal snapshot.
+  fn handle_message_item(&mut self, item: &Value, out: &mut Vec<StreamEvent>) {
+    let Some(id) = item["id"].as_str() else { return };
+    let phase = item["phase"].as_str();
+    let parts = item["content"].as_array();
+    if phase.is_none()
+      && !parts.is_some_and(|parts| parts.iter().any(|part| part["type"] == "output_text"))
+    {
+      return;
+    }
+    let index = self.open_text(id, out);
+    if let Some(phase) = phase {
+      out.push(StreamEvent::AssistantPhase { index, phase: phase.to_owned() });
+    }
+    if !self.emitted_text.contains(&index) && self.open.contains(&index) {
+      for part in parts.into_iter().flatten().filter(|part| part["type"] == "output_text") {
+        if let Some(text) = part["text"].as_str() {
+          self.emit_delta(index, ItemShape::Text, text, out);
+        }
+      }
+    }
   }
 
   fn handle_delta(
@@ -235,6 +268,9 @@ impl Decoder {
 
   fn handle_item_done(&mut self, value: &Value, out: &mut Vec<StreamEvent>) -> Result<(), Error> {
     let Some(item) = value.get("item") else { return Ok(()) };
+    if item["type"] == "message" {
+      self.handle_message_item(item, out);
+    }
     // A compacted history arrives as one whole item rather than as blocks, so it takes an index of
     // its own among them and travels on as it came.
     if item.get("type").and_then(Value::as_str) == Some("compaction") {
@@ -261,19 +297,14 @@ impl Decoder {
   /// The terminal response event: fail on orphaned content, close every block, report usage, stop.
   fn handle_terminal(&mut self, value: &Value) -> Result<Vec<StreamEvent>, Error> {
     let response = value.get("response").unwrap_or(value);
-    if !self.orphans.is_empty() {
-      let ids: Vec<&str> = self.orphans.keys().map(String::as_str).collect();
-      return Err(Error::Malformed(format!(
-        "terminal event with {} buffered delta byte(s) for unannounced item(s): {}",
-        self.orphan_bytes,
-        ids.join(", ")
-      )));
-    }
     self.done = true;
     let mut out = Vec::new();
     // A final response can supply a snapshot for a still-open tool block.
     if let Some(items) = response.get("output").and_then(Value::as_array) {
       for item in items {
+        if item["type"] == "message" {
+          self.handle_message_item(item, &mut out);
+        }
         if let Some(id) = item.get("id").and_then(Value::as_str)
           && self
             .blocks
@@ -284,12 +315,23 @@ impl Decoder {
         }
       }
     }
+    if !self.orphans.is_empty() {
+      let ids: Vec<&str> = self.orphans.keys().map(String::as_str).collect();
+      return Err(Error::Malformed(format!(
+        "terminal event with {} buffered delta byte(s) for unannounced item(s): {}",
+        self.orphan_bytes,
+        ids.join(", ")
+      )));
+    }
     end_blocks_in_order(std::mem::take(&mut self.open), &mut out);
     if response.get("usage").is_some() {
       out.push(StreamEvent::Usage(buffered::decode_usage(response)));
     }
     let has_tool_uses = self.blocks.values().any(|(_, shape)| *shape == ItemShape::ToolUse);
-    out.push(StreamEvent::Stop(buffered::decode_stop_reason(response, has_tool_uses)));
+    // Some Responses servers convey completion solely through the SSE event type.
+    let event_status = (value["type"] == "response.completed").then_some("completed");
+    let reason = buffered::decode_stop_reason(response, has_tool_uses, event_status);
+    out.push(StreamEvent::Stop(reason));
     Ok(out)
   }
 
@@ -350,7 +392,12 @@ impl Decoder {
 
   fn emit_delta(&mut self, index: u32, shape: ItemShape, delta: &str, out: &mut Vec<StreamEvent>) {
     match shape {
-      ItemShape::Text => out.push(StreamEvent::TextDelta { index, delta: delta.to_owned() }),
+      ItemShape::Text => {
+        if !delta.is_empty() {
+          self.emitted_text.insert(index);
+        }
+        out.push(StreamEvent::TextDelta { index, delta: delta.to_owned() });
+      }
       ItemShape::Reasoning => {
         out.push(StreamEvent::ReasoningDelta { index, delta: delta.to_owned() })
       }

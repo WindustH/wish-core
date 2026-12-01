@@ -11,7 +11,7 @@ pub async fn send(
   credentials: &crate::protocol::endpoint::Credentials,
   upload_transport: &(impl Transport + Sync),
   status_transport: &(impl Transport + Sync),
-) -> Result<String, String> {
+) -> Result<String, crate::extensions::shared::operation::Preparation> {
   use crate::protocol::endpoint::Draft;
   let ext = match mime {
     "image/png" => "png",
@@ -22,11 +22,9 @@ pub async fn send(
   };
   let draft = Draft::post_json(&json!({"type":"ephemeral","filename":format!("input.{ext}")}))
     .map_err(|e| e.to_string())?;
-  let call =
-    super::endpoint::call(base, "/v1/uploads", credentials, draft).map_err(|e| e.to_string())?;
-  let reply = status_transport.execute(&call).await.map_err(|e| e.to_string())?;
-  let value = crate::protocol::http_error::read_provider_json(reply, "runway_upload")
-    .map_err(|e| e.to_string())?;
+  let call = super::endpoint::call(base, "/v1/uploads", credentials, draft)?;
+  let reply = status_transport.execute(&call).await?;
+  let value = crate::protocol::http_error::read_provider_json(reply, "runway_upload")?;
   let url = value["uploadUrl"].as_str().ok_or("upload reply has no URL")?;
   let target = crate::extensions::shared::urls::validate_url(url).map_err(|e| e.to_string())?;
   let origin = crate::extensions::shared::urls::validate_url(base).map_err(|e| e.to_string())?;
@@ -65,13 +63,12 @@ pub async fn send(
       headers: draft.headers,
       body: draft.body.into(),
     })
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
+  // Storage authorization belongs to the signed URL, not the API account.
   if !reply.is_success() {
-    return Err(format!(
-      "media upload failed (HTTP {}); generation was not submitted",
-      reply.status
-    ));
+    return Err(
+      format!("media upload failed (HTTP {}); generation was not submitted", reply.status).into(),
+    );
   }
   Ok(uri.into())
 }

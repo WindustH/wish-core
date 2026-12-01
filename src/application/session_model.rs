@@ -9,7 +9,6 @@ use crate::application::{
   compaction_item,
   provider::{ModelClient, Provider},
 };
-use crate::storage::blobs;
 use crate::{
   executor::model::{CallResponse, ModelCaller},
   protocol::error::Error,
@@ -18,7 +17,6 @@ use crate::{
     model_use::ModelUseProtocol,
   },
 };
-use base64::Engine;
 use serde_json::Value;
 use std::{
   path::PathBuf,
@@ -31,7 +29,8 @@ pub(super) use turns::TurnHistory;
 
 pub struct SessionModel {
   provider: Arc<Provider>,
-  client: Mutex<ModelClient>,
+  clients: Vec<Mutex<ModelClient>>,
+  sticky_account: super::account_pool::Affinity,
   /// The session's blobs, where its images are saved for the model to be pointed at.
   blob_dir: PathBuf,
   /// Set once the upstream refused an image.
@@ -42,10 +41,20 @@ pub struct SessionModel {
 }
 impl SessionModel {
   /// A model calling through `client`, the provider's own dressed for the session.
-  pub fn new(provider: Arc<Provider>, blob_dir: PathBuf, client: ModelClient) -> Self {
+  pub fn new(
+    provider: Arc<Provider>,
+    blob_dir: PathBuf,
+    decorate: impl Fn(&ModelClient) -> ModelClient,
+  ) -> Self {
+    let clients = if provider.accounts.is_empty() {
+      vec![Mutex::new(decorate(&provider.client))]
+    } else {
+      provider.accounts.iter().map(|s| Mutex::new(decorate(&s.client))).collect()
+    };
     Self {
       provider,
-      client: Mutex::new(client),
+      clients,
+      sticky_account: Default::default(),
       blob_dir,
       rejected: AtomicBool::new(false),
       history: Default::default(),
@@ -55,13 +64,20 @@ impl SessionModel {
   }
   /// Snapshot credentials once at a logical call boundary. Physical retries and native
   /// stream recovery retain that snapshot, including the original account identity.
-  fn client(&self) -> ModelClient {
-    let credentials = self.provider.credentials.read().unwrap().clone();
-    let mut client = self.client.lock().unwrap();
+  fn client(&self, i: usize, alternate: bool) -> ModelClient {
+    let credentials = self
+      .provider
+      .accounts
+      .get(i)
+      .map_or(&self.provider.credentials, |s| &s.credentials)
+      .read()
+      .unwrap()
+      .clone();
+    let mut client = self.clients[i].lock().unwrap();
     if client.get_credentials() != &credentials {
       *client = client.clone().with_credentials(credentials);
     }
-    client.clone()
+    client.clone().with_alternate(alternate)
   }
   pub(super) fn with_history(
     mut self,
@@ -70,8 +86,10 @@ impl SessionModel {
     events: tokio::sync::broadcast::Sender<Value>,
     state: Arc<Mutex<super::model_observation::InstructionState>>,
     history: TurnHistory,
+    affinity: super::account_pool::Affinity,
   ) -> Self {
     self.history = history;
+    self.sticky_account = affinity;
     self.instruction_observer =
       Some(super::model_observation::InstructionObserver::new(sender, reader, events, state));
     self
@@ -115,7 +133,11 @@ impl SessionModel {
     let (projected, _, _) = self.prepare_projection(request, ImageProjection::Inspect).await?;
     let mut value =
       serde_json::to_value(projected).map_err(|error| Error::Build(error.to_string()))?;
-    image_references(&mut value);
+    if let Some(messages) = value["conversation"].as_array_mut() {
+      for message in messages {
+        super::model_images::project_message_image_references(message);
+      }
+    }
     Ok(value)
   }
   async fn call_full(
@@ -152,10 +174,10 @@ impl SessionModel {
 impl ModelCaller for SessionModel {
   type Stream = <ModelClient as ModelCaller>::Stream;
   fn get_model_use_protocol(&self) -> Option<ModelUseProtocol> {
-    Some(self.client().get_model_use_protocol())
+    Some(self.provider.client.get_model_use_protocol())
   }
   fn supports_upstream_compaction(&self) -> bool {
-    self.client().supports_upstream_compaction()
+    self.provider.client.supports_upstream_compaction()
   }
   async fn validate_request(&self, request: &Request) -> Result<(), Error> {
     let needs_projection = request.conversation.iter().any(|message| match message {
@@ -173,7 +195,8 @@ impl ModelCaller for SessionModel {
       _ => false,
     });
     if !needs_projection {
-      return self.client().validate_request(request).await;
+      // Structural validation renders locally; it neither needs a ready account nor sets affinity.
+      return self.provider.client.validate_request(request).await;
     }
     let (mut request, _, _) = self.prepare_projection(request, ImageProjection::Inspect).await?;
     // Compaction validates message structure, tool pairing and protocol capabilities.
@@ -195,16 +218,21 @@ impl ModelCaller for SessionModel {
         }
       }
     }
-    self.client().validate_request(&request).await
+    self.provider.client.validate_request(&request).await
   }
   async fn count_tokens(&self, request: &Request) -> Result<Option<TokenCount>, Error> {
-    let client = self.client();
-    if client.get_token_count_protocol().is_none() {
+    if self.provider.client.get_token_count_protocol().is_none() {
       return Ok(None);
     }
     // A real provider count still receives actual image bytes; placeholders would change its meaning.
     let (request, _, _) = self.prepare_projection(request, ImageProjection::CountTokens).await?;
-    ModelCaller::count_tokens(&client, &request)
+    let request = &request;
+    self
+      .provider
+      .route(Some(&request.model), &self.sticky_account, |i, a| {
+        let c = self.client(i, a);
+        async move { ModelCaller::count_tokens(&c, request).await }
+      })
       .await
       .map_err(|error| self.with_model_context(error, &request.model))
   }
@@ -225,15 +253,20 @@ impl ModelCaller for SessionModel {
     };
     projected.conversation = request.conversation.clone();
     let (projected, _) = self.prepare(&projected).await?;
+    let projected = UpstreamCompactionRequest {
+      model: request.model.clone(),
+      conversation: projected.conversation,
+      tools: request.tools.clone(),
+      tool_choice: request.tool_choice,
+      reasoning: request.reasoning.clone(),
+      cache: request.cache.clone(),
+    };
+    let projected = &projected;
     let mut compaction = self
-      .client()
-      .compact_upstream(&UpstreamCompactionRequest {
-        model: request.model.clone(),
-        conversation: projected.conversation,
-        tools: request.tools.clone(),
-        tool_choice: request.tool_choice,
-        reasoning: request.reasoning.clone(),
-        cache: request.cache.clone(),
+      .provider
+      .route(Some(&request.model), &self.sticky_account, |i, a| {
+        let c = self.client(i, a);
+        async move { c.compact_upstream(projected).await }
       })
       .await
       .map_err(|error| self.with_model_context(error, &request.model))?;
@@ -249,49 +282,24 @@ impl ModelCaller for SessionModel {
     request: &Request,
     generation: usize,
   ) -> Result<CallResponse<Self::Stream>, Error> {
-    self.continue_turn(request, generation).await
+    self
+      .provider
+      .route(Some(&request.model), &self.sticky_account, |i, a| {
+        self.continue_turn(request, generation, i, self.client(i, a))
+      })
+      .await
   }
   fn checkpoint(&self, messages: &[Message]) -> Option<Box<dyn FnOnce() + Send>> {
     self.pending.lock().unwrap().take()?.commit(messages, self.history.clone())
   }
   async fn call(&self, original: &Request) -> Result<CallResponse<Self::Stream>, Error> {
-    let mut client = self.client();
-    client.resources = None;
-    self.call_full(original, &client).await
-  }
-}
-
-/// Images remain inspectable by blob reference without duplicating base64 in the JSON response.
-pub(crate) fn image_references(value: &mut Value) {
-  let Some(messages) = value["conversation"].as_array_mut() else { return };
-  for message in messages {
-    for role in ["System", "Developer", "User", "Assistant"] {
-      let Some(blocks) = message
-        .get_mut(role)
-        .and_then(|message| message.get_mut("content"))
-        .and_then(Value::as_array_mut)
-      else {
-        continue;
-      };
-      for block in blocks {
-        if let Some(image) = block.get("ImageRef") {
-          *block = serde_json::json!({"Image": {
-            "mime_type": image["mime_type"], "image_blob_id": image["blob_id"],
-            "byte_count": image["byte_count"], "data_base64": "[image bytes represented by blob reference]"
-          }});
-          continue;
-        }
-        let Some(image) = block.get_mut("Image").and_then(Value::as_object_mut) else { continue };
-        let Some(Value::String(encoded)) = image.remove("data_base64") else { continue };
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&encoded) {
-          image.insert("image_blob_id".into(), Value::String(blobs::blob_id(&bytes)));
-          image.insert("byte_count".into(), serde_json::json!(bytes.len()));
-        }
-        image.insert(
-          "data_base64".into(),
-          Value::String("[image bytes represented by blob reference]".into()),
-        );
-      }
-    }
+    self
+      .provider
+      .route(Some(&original.model), &self.sticky_account, |i, a| {
+        let mut client = self.client(i, a);
+        client.resources = None;
+        async move { self.call_full(original, &client).await }
+      })
+      .await
   }
 }

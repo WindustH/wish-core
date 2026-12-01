@@ -544,6 +544,8 @@ impl SessionSlot {
     &self,
     mut config: SessionConfig,
   ) -> Result<SessionConfig, ApplicationError> {
+    const RETIRED_TOOLS: &[&str] = &["history_search"];
+    config.tools.retain(|tool| !RETIRED_TOOLS.contains(&tool.name.as_str()));
     let switches = self.descriptor.read().unwrap().tools;
     if let Some(tool) = config.tools.iter().find(|tool| !switches.allow(&tool.name)) {
       return Err(ApplicationError::invalid(format!("no executor for tool {}", tool.name)));

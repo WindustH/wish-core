@@ -97,14 +97,62 @@ pub fn decode_openai_envelope(status: u16, body: &Value) -> Error {
 /// is the canonical string (`RESOURCE_EXHAUSTED` and friends).
 pub fn decode_google_envelope(status: u16, body: &Value) -> Error {
   let error = body.get("error");
-  from_envelope(
+  let failure = from_envelope(
     status,
     read_string_member(error, "status"),
     read_string_member(error, "message"),
     body,
-  )
+  );
+  if status == 429
+    || body.pointer("/error/status").and_then(Value::as_str) == Some("RESOURCE_EXHAUSTED")
+  {
+    failure.with_retry_after(google_reset_ms(body))
+  } else {
+    failure
+  }
 }
 
+/// Google quota details report protobuf durations, Go-style compound durations, or a wall-clock deadline.
+pub(super) fn google_reset_ms(body: &Value) -> Option<u64> {
+  let details = body.pointer("/error/details")?.as_array()?;
+  details
+    .iter()
+    .filter_map(|d| match d["@type"].as_str()?.rsplit('/').next()? {
+      "google.rpc.RetryInfo" => duration_ms(d["retryDelay"].as_str()?),
+      "google.rpc.ErrorInfo" => {
+        let m = &d["metadata"];
+        let delay = m["quotaResetDelay"].as_str().and_then(duration_ms);
+        let deadline = m["quotaResetTimeStamp"]
+          .as_str()
+          .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+          .map(|d| {
+            d.timestamp_millis()
+              .saturating_sub(crate::utils::time::Timestamp::now().0 as i64)
+              .max(0) as u64
+          });
+        delay.max(deadline)
+      }
+      _ => None,
+    })
+    .max()
+    .map(|ms| ms.min(86_400_000))
+}
+fn duration_ms(mut s: &str) -> Option<u64> {
+  if s.is_empty() {
+    return None;
+  }
+  let mut total = 0.;
+  while !s.is_empty() {
+    let end = s.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    let n = s[..end].parse::<f64>().ok()?;
+    let (unit, factor) = [("ms", 1.), ("s", 1000.), ("m", 60_000.), ("h", 3_600_000.)]
+      .into_iter()
+      .find(|(u, _)| s[end..].starts_with(u))?;
+    total += n * factor;
+    s = &s[end + unit.len()..];
+  }
+  Some(total.ceil().min(86_400_000.) as u64)
+}
 /// Bedrock Converse: a bare `{message}`, sometimes with `__type` naming the exception.
 pub fn decode_bedrock_converse(status: u16, body: &Value) -> Error {
   // The runtime spells it `message`; the gateway in front of it spells it `Message`.
@@ -145,6 +193,12 @@ pub fn decode_provider_envelope(status: u16, body: &[u8]) -> Error {
 }
 
 fn decode_provider_value(status: u16, value: &Value) -> Error {
+  if matches!(
+    value.pointer("/error/status").and_then(Value::as_str),
+    Some("RESOURCE_EXHAUSTED" | "UNAUTHENTICATED" | "PERMISSION_DENIED")
+  ) {
+    return decode_google_envelope(status, value);
+  }
   // One service answers with a bare string under `error`, and that string is the whole report.
   let base = value
     .get("base_resp")

@@ -45,6 +45,7 @@ pub struct App {
   pub(super) events: tokio::sync::broadcast::Sender<Value>,
   pub(super) started: std::time::Instant,
   providers: RwLock<Providers>,
+  pub(super) cooldowns: Arc<super::account_pool::CooldownTable>,
   /// The shell sessions without their own run commands under. A configuration save replaces it
   /// and hands the new one to those sessions (`SessionSlot::follow_global_shell`).
   pub(super) shell: RwLock<ShellCommand>,
@@ -135,7 +136,9 @@ impl App {
       != serde_json::to_value(&canonical).map_err(ApplicationError::internal)?;
     let config = &canonical;
     config.validate()?;
-    let search = SearchHub::new(&config.resolved_search()?, &config.proxy)?;
+    let cooldowns = Arc::default();
+    let pools = super::account_pool::ExtensionPools::new(Arc::clone(&cooldowns));
+    let search = SearchHub::new(&config.resolved_search()?, &config.proxy, pools.clone())?;
     let shell = config.shell.resolve(&config.proxy)?;
     let data_dir = DataDir::new(config.data_dir.clone()).map_err(ApplicationError::internal)?;
     tokio::fs::create_dir_all(data_dir.root()).await.map_err(ApplicationError::internal)?;
@@ -152,12 +155,8 @@ impl App {
     })
     .await?;
     let lifecycle = Lifecycle::new();
-    let providers = provider::build_all(
-      &config.resolved_providers()?,
-      &config.proxy,
-      &management,
-      &lifecycle.tasks,
-    )?;
+    let providers =
+      provider::build_all(config, Arc::clone(&cooldowns), &management, &lifecycle.tasks)?;
     let skills_dir = std::path::absolute(&config_path)
       .map_err(ApplicationError::internal)?
       .with_file_name("skills");
@@ -177,6 +176,7 @@ impl App {
     let mcp = McpHub::new(config.mcp.clone(), config.proxy.clone(), config.defaults.cwd.clone());
     let bridge = Bridge::new(&data_dir);
     let app = Arc::new(Self {
+      cooldowns,
       reclaim: Default::default(),
       storage,
       management,
@@ -201,11 +201,31 @@ impl App {
       skills_dir,
       mcp,
       search,
-      fetch: super::fetch::FetchHub::new(config.fetch.clone(), config.proxy.clone())?,
-      images: super::image_generation::ImageHub::new(&config.image_generation, &config.proxy)?,
-      videos: super::media_generation::MediaHub::new(&config.video_generation, &config.proxy),
-      audio: super::media_generation::MediaHub::new(&config.audio_generation, &config.proxy),
-      asr: super::media_generation::MediaHub::new(&config.audio_transcription, &config.proxy),
+      fetch: super::fetch::FetchHub::new(
+        config.fetch.clone(),
+        config.proxy.clone(),
+        pools.clone(),
+      )?,
+      images: super::image_generation::ImageHub::new(
+        &config.image_generation,
+        &config.proxy,
+        pools.clone(),
+      )?,
+      videos: super::media_generation::MediaHub::new(
+        &config.video_generation,
+        &config.proxy,
+        pools.clone(),
+      ),
+      audio: super::media_generation::MediaHub::new(
+        &config.audio_generation,
+        &config.proxy,
+        pools.clone(),
+      ),
+      asr: super::media_generation::MediaHub::new(
+        &config.audio_transcription,
+        &config.proxy,
+        pools.clone(),
+      ),
     });
     super::archives::recover(&app).await?;
     crate::application::credentials::start_refresh_worker(&app);
@@ -249,8 +269,8 @@ impl App {
         "account:{}",
         provider
           .config
-          .credential_id
-          .as_ref()
+          .effective_credential_ids()
+          .first()
           .ok_or_else(|| ApplicationError::invalid("provider has no account for sign-in"))?
       )
     };
@@ -444,12 +464,9 @@ impl App {
     account.config = config.clone();
     account.client = account.client.with_credentials(renewed.clone());
     let mut providers = self.providers.read().unwrap().clone();
-    for provider in
-      providers.values_mut().filter(|provider| provider.config.credential_id.as_deref() == Some(id))
-    {
+    for provider in providers.values_mut().filter(|provider| provider.config.uses_account(id)) {
       let provider = Arc::make_mut(provider);
-      config.apply(&mut provider.config);
-      provider.client = provider.client.clone().with_credentials(renewed.clone());
+      provider.renew_account(id, config, &renewed);
     }
     // Search adapters with an embedded account key are the only service definitions
     // that need rebuilding; media/fetch runners receive the account registry per call.
@@ -461,11 +478,14 @@ impl App {
       .then(|| SearchHub::prepare(&next.resolved_search()?, &next.proxy))
       .transpose()?;
     file.write(next).await?;
-    for provider in
-      providers.values().filter(|provider| provider.config.credential_id.as_deref() == Some(id))
-    {
-      *provider.credentials.write().unwrap() = renewed.clone();
+    for provider in providers.values().filter(|provider| provider.config.uses_account(id)) {
+      if let Some(slot) = provider.accounts.iter().find(|s| s.account_id == id) {
+        *slot.credentials.write().unwrap() = renewed.clone();
+      }
     }
+    *account.current.write().unwrap() = false;
+    account.current = Arc::new(RwLock::new(true));
+    self.cooldowns.clear_global(id);
     self.accounts.write().unwrap().insert(account_key, Arc::new(account));
     if let Some(search) = search {
       self.search.apply(search);
@@ -506,12 +526,8 @@ impl App {
          the file and restart",
       ));
     }
-    let providers = provider::build_all(
-      &next.resolved_providers()?,
-      &next.proxy,
-      &self.management,
-      &self.lifecycle.tasks,
-    )?;
+    let providers =
+      provider::build_all(next, self.cooldowns.clone(), &self.management, &self.lifecycle.tasks)?;
     if !next.defaults.provider.is_empty() && !providers.contains_key(&next.defaults.provider) {
       return Err(ApplicationError::invalid("default provider does not exist"));
     }
@@ -565,7 +581,20 @@ impl App {
         }
       })
     });
-    *self.accounts.write().unwrap() = accounts;
+    {
+      let mut registry = self.accounts.write().unwrap();
+      for (key, old) in registry.iter() {
+        *old.current.write().unwrap() = false;
+        if accounts
+          .get(key)
+          .is_none_or(|new| new.client.get_credentials() != old.client.get_credentials())
+          && let Some(id) = key.strip_prefix("account:")
+        {
+          self.cooldowns.clear_global(id);
+        }
+      }
+      *registry = accounts;
+    }
     *self.providers.write().unwrap() = providers;
     *self.shell.write().unwrap() = shell.clone();
     for slot in self.sessions.lock().await.values() {

@@ -3,7 +3,7 @@
 //!
 //! Secrets never leave the server. The settings page reads each as `<redacted>` and sends that back
 //! for the ones it leaves alone; a save puts the stored value in its place.
-use crate::application::{config::Config, error::ApplicationError, provider::ProviderConfig};
+use crate::application::{config::Config, error::ApplicationError};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ impl ConfigFile {
     id: &str,
     provider: Value,
     accounts: Option<Value>,
-  ) -> Result<ProviderConfig, ApplicationError> {
+  ) -> Result<super::provider::Provider, ApplicationError> {
     let mut value = json!({ "providers": { id: provider } });
     if let Some(accounts) = accounts {
       value["accounts"] = accounts;
@@ -69,7 +69,7 @@ impl ConfigFile {
       config.accounts = serde_json::from_value(accounts.clone())
         .map_err(|e| ApplicationError::invalid(e.to_string()))?;
     }
-    config.resolve_provider(&provider)
+    super::provider::Provider::configured(id, &provider, &config, Default::default())
   }
   /// Writes a configuration over the file and takes it as the current one.
   pub async fn write(&mut self, config: Config) -> Result<(), ApplicationError> {

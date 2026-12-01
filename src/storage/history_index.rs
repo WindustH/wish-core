@@ -108,6 +108,28 @@ impl Transaction<'_> {
     )?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
   }
+  /// The latest model assistant sequence strictly between `after` and `before`.
+  pub(crate) fn previous_model_assistant(
+    &self,
+    list: &ListId,
+    after: u64,
+    before: u64,
+  ) -> Result<Option<u64>, StorageError> {
+    use rusqlite::OptionalExtension;
+    let sequence: Option<i64> = self
+      .sql
+      .query_row(
+        "SELECT sequence FROM wish_history_index
+         WHERE list=(SELECT id FROM wish_list_keys WHERE name=?1)
+           AND sequence>?2 AND sequence<?3
+           AND message_type='assistant' AND origin='Model'
+         ORDER BY sequence DESC LIMIT 1",
+        params![list.0, to_integer(after)?, to_integer(before)?],
+        |row| row.get(0),
+      )
+      .optional()?;
+    Ok(sequence.map(|value| value as u64))
+  }
   /// Drop the index rows of `sequences` and return the bytes of metadata they held.
   pub(crate) fn prune_history_records(
     &self,

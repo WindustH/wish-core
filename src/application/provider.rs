@@ -28,7 +28,7 @@ pub type Providers = BTreeMap<String, Arc<Provider>>;
 // override either value without changing the request-body identity fields.
 /// How Wish names itself to a service that wants a client name.
 use super::identity::{WISH_USER_AGENT, read_secret};
-pub(crate) use crate::protocol::model_use::identity::CODEX_USER_AGENT;
+pub(crate) use crate::protocol::endpoint::codex::USER_AGENT as CODEX_USER_AGENT;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +36,8 @@ pub struct ProviderConfig {
   pub display_name: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub credential_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub credential_ids: Vec<String>,
   pub preset: Option<String>,
   #[serde(default = "crate::application::config::yes")]
   pub enabled: bool,
@@ -75,6 +77,16 @@ pub struct ProviderConfig {
   pub account_state_base_url: Option<String>,
 }
 impl ProviderConfig {
+  pub fn effective_credential_ids(&self) -> Vec<&str> {
+    if self.credential_ids.is_empty() {
+      self.credential_id.as_deref().into_iter().collect()
+    } else {
+      self.credential_ids.iter().map(String::as_str).collect()
+    }
+  }
+  pub fn uses_account(&self, id: &str) -> bool {
+    self.credential_id.as_deref() == Some(id) || self.credential_ids.iter().any(|a| a == id)
+  }
   /// How a subscription preset's bearer token renews; `None` for a key that never runs out.
   pub fn get_renewal(&self) -> Option<CredentialRenewal> {
     super::presets::renewal(self.preset.as_deref())
@@ -92,7 +104,18 @@ pub enum Auth {
 }
 
 #[derive(Clone)]
+pub struct ProviderAccount {
+  pub account_id: String,
+  pub name: String,
+  pub client: ModelClient,
+  pub(crate) credentials: Arc<RwLock<Credentials>>,
+  // Includes only credential scope, not renewable access/refresh tokens.
+  scope: serde_json::Value,
+}
+#[derive(Clone)]
 pub struct Provider {
+  pub accounts: Vec<ProviderAccount>,
+  pub(super) cooldowns: Arc<super::account_pool::CooldownTable>,
   /// The provider's key in the configuration.
   pub id: String,
   pub client: ModelClient,
@@ -128,6 +151,13 @@ impl Provider {
       WISH_USER_AGENT,
     );
     for (key, value) in &config.headers {
+      // Older Web clients copied this preset default into saved services.
+      if matches!(config.preset.as_deref(), Some("openai_codex" | "openai"))
+        && key.eq_ignore_ascii_case("user-agent")
+        && value == "codex_cli_rs/0.156.1"
+      {
+        continue;
+      }
       endpoint = endpoint.with_header(key, value);
     }
     let mut credentials = Credentials::default();
@@ -227,68 +257,133 @@ impl Provider {
           .map_err(|e| ApplicationError::invalid(e.to_string()))?,
       );
     }
-    Ok(Self { id, client, config, credentials: Arc::new(RwLock::new(credentials)) })
+    Ok(Self {
+      accounts: vec![],
+      cooldowns: Default::default(),
+      id,
+      client,
+      config,
+      credentials: Arc::new(RwLock::new(credentials)),
+    })
   }
   /// Carry token-only renewals to clients retained by active runs. A changed endpoint,
   /// account binding or credential scope starts a separate handle instead.
   pub(crate) fn inherit_credentials(&mut self, previous: &Self) {
-    if self.config.get_renewal().is_none() {
+    let renewable = self.config.get_renewal().is_some();
+    if !renewable && self.accounts.len() <= 1 && previous.accounts.len() <= 1 {
       return;
     }
-    let stable = |config: &ProviderConfig| {
-      let mut value = serde_json::json!(config);
-      value.as_object_mut().expect("provider config").retain(|key, _| {
-        matches!(
-          key.as_str(),
-          "credential_id"
-            | "preset"
-            | "enabled"
-            | "protocol"
-            | "base_url"
-            | "path"
-            | "auth"
-            | "api_key_env"
-            | "credentials"
-            | "credentials_env"
-            | "headers"
-        )
-      });
-      value
-    };
-    if stable(&self.config) == stable(&previous.config) {
-      let renewed = self.credentials.read().unwrap().clone();
-      self.credentials = previous.credentials.clone();
-      *self.credentials.write().unwrap() = renewed;
+    for slot in &mut self.accounts {
+      if let Some(old) = previous.accounts.iter().find(|old| {
+        old.account_id == slot.account_id
+          && old.scope == slot.scope
+          && (renewable || old.client.get_credentials() == slot.client.get_credentials())
+      }) {
+        let renewed = slot.credentials.read().unwrap().clone();
+        slot.credentials = old.credentials.clone();
+        *slot.credentials.write().unwrap() = renewed;
+      }
+    }
+    if let Some(first) = self.accounts.first() {
+      self.credentials = first.credentials.clone();
+    }
+  }
+  fn credential_scope(config: &ProviderConfig) -> serde_json::Value {
+    let mut value = serde_json::json!(config);
+    value.as_object_mut().expect("provider config").retain(|key, _| {
+      matches!(
+        key.as_str(),
+        "preset"
+          | "enabled"
+          | "protocol"
+          | "base_url"
+          | "path"
+          | "auth"
+          | "api_key_env"
+          | "credentials"
+          | "credentials_env"
+          | "headers"
+      )
+    });
+    value
+  }
+  pub(super) fn renew_account(
+    &mut self,
+    id: &str,
+    account: &super::accounts::AccountConfig,
+    renewed: &Credentials,
+  ) {
+    let mut scoped = self.config.clone();
+    account.apply(&mut scoped);
+    if let Some(slot) = self.accounts.iter_mut().find(|s| s.account_id == id) {
+      slot.client = slot.client.clone().with_credentials(renewed.clone());
+      slot.scope = Self::credential_scope(&scoped);
+    }
+    if let Some(first) = self.accounts.first().filter(|s| s.account_id == id) {
+      self.config = scoped;
+      self.client = first.client.clone();
     }
   }
   /// Public model-service metadata without credentials or secret headers.
   pub fn describe(&self) -> serde_json::Value {
     // Static headers may contain credentials too. Never serialize provider config to HTTP.
     let preset = self.config.preset.as_deref().and_then(presets::find_provider);
-    serde_json::json!({"id":self.id,"display_name":self.config.display_name,"preset":self.config.preset,"enabled":self.config.enabled,
+    serde_json::json!({"id":self.id,"credential_ids":self.config.effective_credential_ids(),"display_name":self.config.display_name,"preset":self.config.preset,"enabled":self.config.enabled,
       "brand":preset.map(|p|&p["provider"]),"reasoning_efforts":preset.map(|p|&p["reasoning_efforts"]),
       "max_output_tokens":preset.map(|p|&p["max_output_tokens"]),"protocol":self.config.protocol,"base_url":self.config.base_url,
       "resources":self.config.resources,"incremental":self.config.incremental,"token_count":self.config.token_count,"compaction":self.config.compaction,
       "model_list":self.config.model_list,"account_state":self.config.account_state,"models":self.config.models})
   }
 }
-/// Builds every configured provider, each client sampling its streams into the index.
+impl Provider {
+  pub(super) fn configured(
+    id: &str,
+    config: &ProviderConfig,
+    all: &super::config::Config,
+    cooldowns: Arc<super::account_pool::CooldownTable>,
+  ) -> Result<Self, ApplicationError> {
+    let mut primary = Self::build(id.into(), all.resolve_provider(config)?, &all.proxy)?;
+    primary.cooldowns = cooldowns;
+    for (i, key) in config.effective_credential_ids().into_iter().enumerate() {
+      let account = &all.accounts[key]; // validated by resolve_provider
+      let mut scoped = config.clone();
+      account.apply(&mut scoped);
+      let scope = Self::credential_scope(&scoped);
+      let (client, credentials) = if i == 0 {
+        (primary.client.clone(), primary.credentials.clone())
+      } else {
+        let p = Self::build(id.into(), scoped, &all.proxy)?;
+        (p.client, p.credentials)
+      };
+      primary.accounts.push(ProviderAccount {
+        account_id: key.into(),
+        name: if account.name.is_empty() { key.into() } else { account.name.clone() },
+        client,
+        credentials,
+        scope,
+      });
+    }
+    Ok(primary)
+  }
+}
+/// Build separate transports and caches for each configured account.
 pub fn build_all(
-  configs: &BTreeMap<String, ProviderConfig>,
-  proxy: &ProxyConfig,
+  config: &super::config::Config,
+  cooldowns: Arc<super::account_pool::CooldownTable>,
   management: &Arc<ManagementStore>,
   tasks: &TaskTracker,
 ) -> Result<Providers, ApplicationError> {
-  let mut providers = BTreeMap::new();
-  for (id, config) in configs {
-    let mut provider = Provider::build(id.clone(), config.clone(), proxy)?;
-    provider.client = sampling::with_stream_sampling(
-      &provider.client,
-      management.clone(),
-      tasks.clone(),
-      id.clone(),
-      None,
-    );
+  let mut providers = Providers::new();
+  for (id, p) in &config.providers {
+    let mut provider = Provider::configured(id, p, config, cooldowns.clone())?;
+    let sampled = |c: &ModelClient| {
+      sampling::with_stream_sampling(c, management.clone(), tasks.clone(), id.clone(), None)
+    };
+    for slot in &mut provider.accounts {
+      slot.client = sampled(&slot.client);
+    }
+    provider.client =
+      provider.accounts.first().map_or_else(|| sampled(&provider.client), |s| s.client.clone());
     providers.insert(id.clone(), Arc::new(provider));
   }
   Ok(providers)

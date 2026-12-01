@@ -62,7 +62,42 @@ pub enum Error {
   },
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountFailure {
+  RateLimited,
+  QuotaExhausted,
+  AuthFailed,
+  RenewalFailed,
+}
 impl Error {
+  pub fn account_failure(&self) -> Option<AccountFailure> {
+    match self {
+      Self::Renewal { .. } => Some(AccountFailure::RenewalFailed),
+      Self::Upstream { code, .. }
+        if matches!(
+          code.as_deref(),
+          Some(
+            "RESOURCE_EXHAUSTED" | "insufficient_quota" | "quota_exhausted" | "usage_limit_reached"
+          )
+        ) =>
+      {
+        Some(AccountFailure::QuotaExhausted)
+      }
+      Self::Upstream { code: Some(c), .. } if c == "rate_limit_exceeded" => {
+        Some(AccountFailure::RateLimited)
+      }
+      Self::Upstream { status: Some(429), .. } => Some(AccountFailure::RateLimited),
+      Self::Upstream { code, .. }
+        if matches!(code.as_deref(), Some("UNAUTHENTICATED" | "PERMISSION_DENIED")) =>
+      {
+        Some(AccountFailure::AuthFailed)
+      }
+      Self::Upstream { status: Some(401 | 403), .. } => Some(AccountFailure::AuthFailed),
+      _ => None,
+    }
+  }
+
   /// Explicit upstream context rejection, never inferred from a generic 400/413 response.
   pub fn is_context_length_exceeded(&self) -> bool {
     let Self::Upstream { status, code, message, .. } = self else {
@@ -144,7 +179,7 @@ impl Error {
   /// Attaches a reply's `retry-after` to an upstream error; a no-op for every other kind.
   pub(crate) fn with_retry_after(mut self, retry_after_ms: Option<u64>) -> Self {
     if let Error::Upstream { retry_after_ms: slot, .. } = &mut self {
-      *slot = retry_after_ms;
+      *slot = (*slot).max(retry_after_ms);
     }
     self
   }

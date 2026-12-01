@@ -21,10 +21,11 @@ impl MediaHub {
     }
     let _permit = self.permits.acquire().await.map_err(|e| e.to_string())?;
     let state = self.state.read().unwrap().clone();
-    execute(&state, request, &blob_id, directory, accounts, model).await
+    execute(&self.pools, &state, request, &blob_id, directory, accounts, model).await
   }
 }
 async fn execute(
+  pools: &super::account_pool::ExtensionPools,
   state: &State,
   request: Request,
   blob_id: &str,
@@ -63,9 +64,7 @@ async fn execute(
               && allowed(&p.preset)
               && presets().iter().find(|s| s.id == p.preset).is_some_and(|_| {
                 request.validate_audio(byte_len, mime).is_ok()
-                  && accounts
-                    .get(&format!("account:{}", p.credential_id))
-                    .is_some_and(|a| request.credentials_ready(a.client.get_credentials()))
+                  && p.ready_account(accounts, |c| request.credentials_ready(c))
               })
           })
         })
@@ -80,14 +79,6 @@ async fn execute(
     .ok_or("transcription provider is unknown or disabled")?;
   let spec =
     presets().iter().find(|p| p.id == service.preset).ok_or("unknown transcription preset")?;
-  let credentials = accounts
-    .get(&format!("account:{}", service.credential_id))
-    .ok_or("transcription account unavailable")?
-    .client
-    .get_credentials();
-  if !request.credentials_ready(credentials) {
-    return Err("transcription account has no API key".into());
-  }
   request.validate_audio(byte_len, mime).map_err(|e| e.to_string())?;
   file
     .take(LIMIT + 1 - bytes.len() as u64)
@@ -106,14 +97,37 @@ async fn execute(
   .map_err(|e| e.to_string())?;
   let (route, draft) = submission.map_err(|e| e.to_string())?;
   let base = service.base_url.as_deref().filter(|s| !s.is_empty()).unwrap_or(&spec.base_url);
-  let call = request.call(base, &route, credentials, draft).map_err(|e| e.to_string())?;
+  let model = model_override.unwrap_or(&service.model);
+  let call = pools
+    .route(
+      "media",
+      &format!("transcription:{selected}"),
+      format!("media:transcription:{}:{model}", service.preset),
+      service.effective_credential_ids(),
+      accounts,
+      |a| request.credentials_ready(a.client.get_credentials()),
+      |slot, _| {
+        std::future::ready((|| {
+          use crate::protocol::error::Error;
+          let (_, a) =
+            slot.ok_or_else(|| Error::Build("transcription account unavailable".into()))?;
+          let credentials = a.client.get_credentials();
+          if !request.credentials_ready(credentials) {
+            return Err(Error::Build("transcription account has no API key".into()));
+          }
+          request.call(base, &route, credentials, draft.clone())
+        })())
+      },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
   let transport = state.transport(service.proxy_enabled, TransferProfile::Transcription)?;
   use crate::tool::paid_operation::Failure;
   let reply =
     transport.execute(&call).await.map_err(|_| Failure::Unknown("ASR connection failed".into()))?;
   if !reply.is_success() {
     let message = format!("ASR HTTP {}; no other provider was tried", reply.status);
-    return Err(if reply.status >= 500 {
+    return Err(if reply.status == 429 || reply.status >= 500 {
       Failure::Unknown(message)
     } else {
       Failure::Rejected(message)

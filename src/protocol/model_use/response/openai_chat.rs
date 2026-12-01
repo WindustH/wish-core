@@ -85,7 +85,7 @@ pub fn decode(body: &Value, mode: ChatCompletionApiCompatMode) -> Result<Respons
     messages.push(reasoning);
   }
   if !content.is_empty() {
-    messages.push(Message::Assistant { metadata: Default::default(), content });
+    messages.push(Message::Assistant { phase: None, metadata: Default::default(), content });
   }
   messages.extend(tool_uses);
   Ok(Response { messages, stop_reason, usage: decode_usage(body), account_state: None })

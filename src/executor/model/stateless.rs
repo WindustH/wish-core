@@ -40,6 +40,7 @@ pub(crate) fn omit_unsupported_side_call_tools(caller: &impl ModelCaller, reques
     for message in &mut request.conversation {
       *message = match message {
         Message::ToolUse { metadata, call_id, name, arguments } => Message::Assistant {
+          phase: None,
           metadata: metadata.clone(),
           content: vec![ContentBlock::Text {
             text: format!("[Historical tool call {call_id}] {name} {arguments}"),

@@ -115,8 +115,10 @@ pub(crate) fn records(
       row(w, json!({"list":name,"position":pos}), value)
     })?;
   }
-  w.manifest["counts"]["entries"] = json!(entries);
-  w.manifest["bytes"]["storage"] = json!(w.original - storage_start);
+  w.manifest["counts"]["entries"] =
+    json!(w.manifest["counts"]["entries"].as_u64().unwrap_or(0) + entries);
+  w.manifest["bytes"]["storage"] =
+    json!(w.manifest["bytes"]["storage"].as_u64().unwrap_or(0) + w.original - storage_start);
   if include_transcript {
     w.entry("transcript.md", false)?;
     w.bytes(b"# Session transcript\n")?;
@@ -166,12 +168,22 @@ fn visit(
 pub(crate) fn pack(
   app: &App,
   id: &str,
-  mut record: Value,
+  record: Value,
   include: Include,
   export: bool,
 ) -> Result<Value, Error> {
   let name = record["session"]["name"].as_str().unwrap_or(id);
   let mut w = Writer::new(app, "session", Some(id), name, None, export)?;
+  write_session(app, id, record, include, &mut w)?;
+  w.finish()
+}
+pub(super) fn write_session(
+  app: &App,
+  id: &str,
+  mut record: Value,
+  include: Include,
+  w: &mut Writer,
+) -> Result<(), Error> {
   for shell in ["shell_command", "shell_override"] {
     if let Some(vars) = record["session"]
       .get_mut(shell)
@@ -187,19 +199,21 @@ pub(crate) fn pack(
   for field in ["folder", "pinned", "folder_path"] {
     record[field] = placement[field].clone();
   }
-  for k in ["provider", "created_at", "updated_at"] {
-    w.manifest[k] = record["session"][k].clone();
+  if w.manifest["kind"] == "session" {
+    for k in ["provider", "created_at", "updated_at"] {
+      w.manifest[k] = record["session"][k].clone();
+    }
+    w.manifest["folder_path"] = placement["folder_path"].clone();
+    w.manifest["model"] = record["status"]["config"]["model"].clone();
+    w.manifest["included"] = json!({"blobs":include.include_blobs,"shell":include.include_shell,"transcript":include.include_transcript});
   }
-  w.manifest["folder_path"] = placement["folder_path"].clone();
-  w.manifest["model"] = record["status"]["config"]["model"].clone();
-  w.manifest["included"] = json!({"blobs":include.include_blobs,"shell":include.include_shell,"transcript":include.include_transcript});
   w.json("management.json", &record)?;
-  records(app, id, &mut w, None, include.include_transcript)?;
+  records(app, id, w, None, include.include_transcript)?;
   if include.include_blobs {
     w.tree(&app.data_dir.blobs(id), Path::new(""), "blobs")?;
   }
   if include.include_shell {
     w.tree(&app.data_dir.shell(id), Path::new(""), "shell")?;
   }
-  w.finish()
+  Ok(())
 }

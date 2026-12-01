@@ -54,11 +54,13 @@ impl SseParser {
   /// An over-cap record returns [`SseError::EventTooLarge`], after which the parser must be
   /// abandoned.
   pub(super) fn feed(&mut self, chunk: &[u8]) -> Result<Vec<Record>, SseError> {
+    let previous_len = self.buffer.len();
     self.buffer.extend_from_slice(chunk);
     let mut out = Vec::new();
     let mut consumed = 0;
-    while let Some(relative_nl) = self.buffer[consumed..].iter().position(|&b| b == b'\n') {
-      let nl = consumed + relative_nl;
+    // The buffered prefix was already scanned by the preceding feed.
+    for (offset, _) in chunk.iter().enumerate().filter(|(_, byte)| **byte == b'\n') {
+      let nl = previous_len + offset;
       let line_end = if nl > consumed && self.buffer[nl - 1] == b'\r' { nl - 1 } else { nl };
       // Charge the line (including any CR) plus its LF terminator BEFORE allocating the string,
       // so an over-cap line is never materialized.

@@ -168,7 +168,10 @@ impl SessionTransaction<'_, '_> {
     let SessionState::CallingModel { turn } = self.record.state else {
       return Err(SessionError::UnexpectedPhase);
     };
-    if !matches!(response.stop_reason, StopReason::Stop | StopReason::ToolUse) {
+    if !matches!(
+      response.stop_reason,
+      StopReason::Stop | StopReason::Continue | StopReason::ToolUse
+    ) {
       self.finish_run(RunOutcome::ModelStopped(Box::new(response)))?;
       return Ok(false);
     }
@@ -194,7 +197,7 @@ impl SessionTransaction<'_, '_> {
       account_state: response.account_state,
     })?;
     if calls.is_empty() {
-      self.complete_turn(turn, false)
+      self.complete_turn(turn, response.stop_reason == StopReason::Continue)
     } else {
       self.start_tool_batch(turn, calls)
     }?;

@@ -42,6 +42,8 @@ Set `archive: true` on `POST /api/storage/prune`, `POST /api/sessions/{id}/libra
 
 ZIP format version 1 contains a manifest and the data selected for release. Full sessions include the management record, authoritative storage rows and their positions, owned files, and a Markdown transcript. Linked host files are represented by their descriptors. Scratch directories, derived search indexes and generated terminal login scripts are omitted. Configured shell environment values are redacted. Messages, attachments and command output retain their original contents.
 
+A folder archive uses `kind: "folder"`. Its `folders.json` contains the root ID, folder records with parent IDs and the session-to-folder mapping. Each `sessions/{id}/` directory uses the full-session layout. Folder names are stored as metadata, so duplicate names and names containing path separators are preserved.
+
 ### Configuration & Discovery
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -73,7 +75,8 @@ ZIP format version 1 contains a manifest and the data selected for release. Full
 | `GET`, `PATCH`, `DELETE` | `/api/sessions/{id}` | Read, update (`If-Match`), or delete a session |
 | `GET` | `/api/conversations` | Folder-scoped session/folder listing (or flat search) |
 | `POST` | `/api/conversations/move`, `/api/conversations/pin` | Move or pin sessions and folders |
-| `GET`, `POST`, `PATCH`, `DELETE` | `/api/folders`, `/api/folders/{id}` | Manage session folders |
+| `GET`, `POST`, `PATCH`, `DELETE` | `/api/folders`, `/api/folders/{id}` | Manage session folders. Deleting a folder permanently removes all nested folders and sessions |
+| `GET`, `POST` | `/api/folders/{id}/preview`, `/api/folders/{id}/archive` | Preview recursive counts or archive the whole tree in one ZIP. Pass the preview revision as `?revision=…` when archiving or deleting. A changed tree or busy member returns 409. Successful mutations return `subfolders`, `session_ids` and the optional `archive` record |
 | `POST` | `/api/sessions/{id}/fork`, `/generate-name` | Fork active context; suggest title (`first_message` or `context`) |
 | `GET` | `/api/sessions/{id}/environment` | Public `$WISH_*` aliases (`WISH_BLOB_ROOT`, `WISH_TMPDIR`, `WISH_BLOB_ID_*`, `WISH_SESSION_ID_*`) |
 | `PUT` | `/api/sessions/{id}/config`, `/metadata`, `/cwd`, `/shell`, `/tools` | Update session config, metadata, cwd, shell, or capability delivery |
@@ -187,7 +190,7 @@ Client binary frames contain raw input bytes (maximum 32 KiB). Text controls are
 
 Both `/api/events` and `/api/sessions/{id}/events` emit `event: wish` frames carrying JSON tagged by `type`. Streams carry live deltas only without replay buffers—on `snapshot` or `gap`, refetch REST state.
 
-- **Global**: `snapshot`, `session_changed`, `session_deleted`, `list_changed`, `configuration_changed`, `session_failed`, `session_retry`, `session_recovery`, `gap`. A live retry event carries the session ID, name and upstream retry status once per scheduled attempt. Stream recovery carries the attempt number. A failure carries the operation ending.
+- **Global**: `snapshot`, `session_changed`, `session_deleted`, `session_archived`, `folder_archived`, `list_changed`, `configuration_changed`, `session_failed`, `session_retry`, `session_recovery`, `gap`. A live retry event carries the session ID, name and upstream retry status once per scheduled attempt. Stream recovery carries the attempt number. A failure carries the operation ending.
 - **Session**: `snapshot` (current descriptor/status, `live_events`, `retries`, optional `stream_checkpoint`), `upstream_retry`, `session_event` (turns, text/reasoning/tool deltas, native `Checkpoint`/`Rewind`/`Recovering`), `history_changed`, `history_pruned`, `operation_finished`, `operation_failed`, `deleted`.
 
 ### Shell bridge commands

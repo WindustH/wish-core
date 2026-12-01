@@ -10,8 +10,14 @@ use crate::transport::ReqwestTransport;
 use serde_json::{Map, Value};
 use std::{future::Future, pin::Pin};
 pub type Parameters = Map<String, Value>;
-pub type Upload<'a> =
-  Pin<Box<dyn Future<Output = Result<Vec<ReferenceInput>, String>> + Send + 'a>>;
+pub type Upload<'a> = Pin<
+  Box<
+    dyn Future<
+        Output = Result<Vec<ReferenceInput>, crate::extensions::shared::operation::Preparation>,
+      > + Send
+      + 'a,
+  >,
+>;
 pub trait ImageDriver: Sync {
   fn id(&self) -> &'static str;
   fn subscription(&self) -> bool {

@@ -1,29 +1,10 @@
-//! Codex's catalog: `{models: [{slug, display_name, ...}]}`.
-//!
-//! Conversions:
-//! - `models[].slug` is the id and `display_name` is the name; the rest of an entry is what the
-//!   vendor's own client uses to steer a model, and none of it is a size or a date this shape holds.
-//!
-//! Constraints:
-//! - The body is only a list when `models` is an array, and an entry without a slug is dropped: a
-//!   model that cannot be called is not a model.
-//! - The catalog does not paginate, so `build_page_query` sends only the client version the
-//!   endpoint asks for and never a cursor.
-//!
-//! Trade-offs:
-//! - The client version sent is the one the vendor's own client last reported: the endpoint asks for
-//!   a caller it recognises, and this crate has no version of its own to claim.
-//! - `description`, `default_reasoning_level`, `supported_reasoning_levels`, `token_budget` and
-//!   `model_messages` are reported as one warning: they say how a model is asked, not what it is
-//!   called or how much it holds.
+//! The ChatGPT subscription catalog includes visible models even when `supported_in_api` is false.
 
 use serde_json::Value;
 
+use crate::protocol::endpoint::codex::CLIENT_VERSION;
 use crate::protocol::error::Error;
 use crate::protocol::model_list::{Model, ModelListPage, ModelListProtocol, read_entries};
-
-/// The client version the endpoint is asked as.
-const CLIENT_VERSION: &str = "0.154.0";
 
 /// Reads the list body.
 ///
@@ -31,28 +12,36 @@ const CLIENT_VERSION: &str = "0.154.0";
 ///
 /// Returns [`Error::Malformed`] when `models` is missing or is not an array.
 pub fn parse(body: &Value) -> Result<ModelListPage, Error> {
-  let (entries, mut warnings) = read_entries(body, "models", "slug", "codex")?;
-  let mut metadata = false;
-  let mut models = Vec::new();
+  let (mut entries, mut warnings) = read_entries(body, "models", "slug", "codex")?;
+  entries
+    .retain(|(_, entry)| entry.get("visibility").is_none_or(|visibility| visibility == "list"));
+  entries.sort_by_key(|(_, entry)| {
+    let priority = entry["priority"].as_i64();
+    (priority.is_none(), priority)
+  });
+  let mut models = Vec::with_capacity(entries.len());
+  let mut omitted_metadata = false;
   for (id, entry) in entries {
-    for field in [
-      "description",
-      "default_reasoning_level",
-      "supported_reasoning_levels",
-      "token_budget",
-      "model_messages",
-    ] {
-      metadata |= entry.get(field).is_some();
-    }
+    let efforts = entry["supported_reasoning_levels"].as_array().map(|levels| {
+      levels
+        .iter()
+        .filter_map(|level| level["effort"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>()
+    });
+    omitted_metadata |=
+      ["description", "token_budget", "model_messages"].iter().any(|key| entry.get(key).is_some());
     models.push(Model {
-      name: entry.get("display_name").and_then(Value::as_str).map(str::to_owned),
+      name: entry["display_name"].as_str().map(str::to_owned),
+      context_window: entry["context_window"].as_u64(),
+      supports_reasoning: efforts.as_ref().map(|levels| levels.iter().any(|level| level != "none")),
+      reasoning_efforts: efforts,
+      default_reasoning_effort: entry["default_reasoning_level"].as_str().map(str::to_owned),
       ..Model::new(id)
     });
   }
-  if metadata {
+  if omitted_metadata {
     warnings.push(
-      "model metadata (`description`, `default_reasoning_level`, ...) is not represented"
-        .to_owned(),
+      "additional Codex metadata (description, token_budget or model_messages) omitted".to_owned(),
     );
   }
   Ok(ModelListPage {

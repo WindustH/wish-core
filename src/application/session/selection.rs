@@ -161,21 +161,24 @@ impl SessionSlot {
   /// carrying the session's id.
   pub fn make_model(&self, provider: Arc<Provider>) -> SessionModel {
     let session_id = self.get_descriptor().id;
-    let client = sampling::with_stream_sampling(
-      &provider.client,
-      self.management.clone(),
-      self.tasks.clone(),
-      provider.id.clone(),
-      Some(session_id.clone()),
-    )
-    .with_session_id(session_id)
-    .with_retry_observer(self.retry_observer());
-    SessionModel::new(provider, self.blob_dir.clone(), client).with_history(
+    let decorate = |client: &super::super::provider::ModelClient| {
+      sampling::with_stream_sampling(
+        client,
+        self.management.clone(),
+        self.tasks.clone(),
+        provider.id.clone(),
+        Some(session_id.clone()),
+      )
+      .with_session_id(session_id.clone())
+      .with_retry_observer(self.retry_observer())
+    };
+    SessionModel::new(provider.clone(), self.blob_dir.clone(), decorate).with_history(
       self.sender.clone(),
       self.reader.clone(),
       self.events.clone(),
       self.instruction_state.clone(),
       self.incremental.clone(),
+      self.affinity.clone(),
     )
   }
   /// Stages a selection while an operation runs. Only the model, reasoning and output limit may

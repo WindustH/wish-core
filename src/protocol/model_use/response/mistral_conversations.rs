@@ -52,6 +52,7 @@ fn decode_message_output(entry: &Value, messages: &mut Vec<Message>) -> Result<(
     Some(Value::String(text)) => {
       if !text.is_empty() {
         messages.push(Message::Assistant {
+          phase: None,
           metadata: Default::default(),
           content: vec![ContentBlock::Text { text: text.clone() }],
         });
@@ -72,6 +73,7 @@ fn decode_message_output(entry: &Value, messages: &mut Vec<Message>) -> Result<(
   let text = join_text_chunks(chunks);
   if !text.is_empty() {
     messages.push(Message::Assistant {
+      phase: None,
       metadata: Default::default(),
       content: vec![ContentBlock::Text { text }],
     });

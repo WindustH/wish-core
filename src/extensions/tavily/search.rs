@@ -73,6 +73,15 @@ impl From<&SearchQuery> for Request {
   }
 }
 
+fn refusal(status: u16) -> Option<Error> {
+  matches!(status, 432 | 433).then(|| {
+    Error::from_http(
+      status,
+      Some("quota_exhausted".into()),
+      format!("HTTP {status}: request exceeds the plan's usage limit"),
+    )
+  })
+}
 pub static CODEC: crate::extensions::shared::read_codecs::SearchCodec =
   crate::extensions::shared::read_codecs::SearchCodec {
     id: "tavily_search",
@@ -80,7 +89,7 @@ pub static CODEC: crate::extensions::shared::read_codecs::SearchCodec =
     recency: true,
     build: |query, _, _| build_draft(&query.into()),
     parse: parse_body,
-    refusal: |_| None,
+    refusal,
   };
 
 pub static KEYLESS_CODEC: crate::extensions::shared::read_codecs::SearchCodec =
@@ -90,5 +99,5 @@ pub static KEYLESS_CODEC: crate::extensions::shared::read_codecs::SearchCodec =
     recency: true,
     build: |query, _, _| build_draft(&query.into()),
     parse: parse_body,
-    refusal: |_| None,
+    refusal,
   };

@@ -35,8 +35,11 @@ pub fn decode(body: &Value) -> Result<Response, Error> {
     if content.is_empty() {
       return;
     }
-    messages
-      .push(Message::Assistant { metadata: Default::default(), content: std::mem::take(content) });
+    messages.push(Message::Assistant {
+      phase: None,
+      metadata: Default::default(),
+      content: std::mem::take(content),
+    });
   };
   // A signature that arrives on its own (a bare `thoughtSignature` part, or a `thought` part
   // without text) belongs to the reasoning it concludes: fill the previous reasoning message
@@ -120,7 +123,13 @@ fn build_signature_only(proof: &str) -> Message {
 
 /// The failure an `error` object in a body or a stream chunk reports.
 pub(crate) fn decode_in_band_error(body: &Value) -> Error {
-  decode_in_band(body.get("error"), &["status"], "upstream reported an error without a message")
+  let error =
+    decode_in_band(body.get("error"), &["status"], "upstream reported an error without a message");
+  if body.pointer("/error/status").and_then(Value::as_str) == Some("RESOURCE_EXHAUSTED") {
+    error.with_retry_after(crate::protocol::http_error::google_reset_ms(body))
+  } else {
+    error
+  }
 }
 
 fn decode_function_call(function_call: &Value) -> Result<Message, Error> {

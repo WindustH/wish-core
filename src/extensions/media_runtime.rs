@@ -34,7 +34,13 @@ impl MediaKind {
   }
 }
 
-pub type Upload<'a> = Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>>;
+pub type Upload<'a> = Pin<
+  Box<
+    dyn Future<Output = Result<Option<String>, crate::extensions::shared::operation::Preparation>>
+      + Send
+      + 'a,
+  >,
+>;
 pub type ArtifactValidator = fn(&std::path::Path) -> Result<(), String>;
 pub trait MediaDriver: Sync {
   fn buffered_audio(&self, _p: &Parameters) -> bool {

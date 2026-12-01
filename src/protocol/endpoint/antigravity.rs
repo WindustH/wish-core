@@ -5,20 +5,50 @@ use crate::protocol::{attempt::Transport, error::Error, http_error};
 use crate::utils::time::unix_seconds;
 use serde_json::{Value, json};
 
-// Version defaults follow antigravity-claude-proxy; model-service headers can override them.
-pub const USER_AGENT: &str = "antigravity/hub/2.25.0";
-pub const API_HEADERS: &[super::SourceHeader] = &[
-  super::SourceHeader::Literal("user-agent", USER_AGENT),
-  super::SourceHeader::Literal("x-client-name", "antigravity"),
-  super::SourceHeader::Literal("x-client-version", "1.110.0"),
-];
+// Observed on agy 1.5.17 Cloud Code requests with telemetry disabled.
+macro_rules! client_user_agent {
+  ($os:literal, $arch:literal) => {
+    concat!(
+      "antigravity/cli/1.5.17 (aidev_client; os_type=",
+      $os,
+      "; arch=",
+      $arch,
+      "; cl=1029496841; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)"
+    )
+  };
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const USER_AGENT: &str = client_user_agent!("linux", "amd64");
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub const USER_AGENT: &str = client_user_agent!("linux", "arm64");
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const USER_AGENT: &str = client_user_agent!("darwin", "arm64");
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub const USER_AGENT: &str = client_user_agent!("darwin", "amd64");
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub const USER_AGENT: &str = client_user_agent!("windows", "amd64");
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+pub const USER_AGENT: &str = client_user_agent!("windows", "arm64");
+#[cfg(not(any(
+  all(target_os = "linux", target_arch = "x86_64"),
+  all(target_os = "linux", target_arch = "aarch64"),
+  all(target_os = "macos", target_arch = "aarch64"),
+  all(target_os = "macos", target_arch = "x86_64"),
+  all(target_os = "windows", target_arch = "x86_64"),
+  all(target_os = "windows", target_arch = "aarch64"),
+)))]
+pub const USER_AGENT: &str = "antigravity/cli/1.5.17 (aidev_client; cl=1029496841; auth_method=consumer; datacollection_opt_in=false; host_path=unknown/unknown)";
+
+pub(crate) const API_HEADERS: &[super::SourceHeader] =
+  &[super::SourceHeader::Literal("user-agent", USER_AGENT)];
 
 fn host() -> String {
   #[cfg(debug_assertions)]
   if let Ok(host) = std::env::var("WISH_TEST_GOOGLE_CLOUDCODE") {
     return host.trim_end_matches('/').to_owned();
   }
-  "https://cloudcode-pa.googleapis.com".to_owned()
+  "https://daily-cloudcode-pa.googleapis.com".to_owned()
 }
 
 pub fn project(body: &Value) -> Option<String> {
@@ -44,7 +74,6 @@ pub async fn load<T: Transport>(transport: &T, credentials: &Credentials) -> Res
   let mut body = json!({"metadata": metadata()});
   if let Some(project) = credentials.project.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
     body["cloudaicompanionProject"] = json!(project);
-    body["metadata"]["duetProject"] = json!(project);
   }
   send(transport, credentials, "/v1internal:loadCodeAssist", Draft::post_json(&body)?).await
 }
@@ -87,7 +116,7 @@ pub async fn operation<T: Transport>(
 }
 
 fn metadata() -> Value {
-  json!({"ideType": 9, "platform": 0, "pluginType": 2})
+  json!({"ideType": "ANTIGRAVITY"})
 }
 
 async fn send<T: Transport>(
@@ -96,12 +125,8 @@ async fn send<T: Transport>(
   path: &str,
   draft: Draft,
 ) -> Result<Value, Error> {
-  let mut endpoint = Endpoint::new(&host(), path, AuthScheme::Bearer(None))?;
-  for header in API_HEADERS {
-    if let super::SourceHeader::Literal(name, value) = header {
-      endpoint = endpoint.with_header(name, value);
-    }
-  }
+  let endpoint =
+    Endpoint::new(&host(), path, AuthScheme::Bearer(None))?.with_header("user-agent", USER_AGENT);
   let call = endpoint.build_call(draft, credentials, unix_seconds())?;
   let body = http_error::read_provider_json(transport.execute(&call).await?, "google_antigravity")?;
   // A completed long-running operation can carry an error even with HTTP 200.

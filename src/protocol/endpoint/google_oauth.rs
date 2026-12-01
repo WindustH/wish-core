@@ -9,7 +9,7 @@ use crate::utils::time::unix_seconds;
 // The public desktop client's registration, shared by the Antigravity login flow.
 const CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 const CLIENT_SECRET: &str = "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";
-const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
+const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode";
 
 fn token_host() -> String {
   #[cfg(debug_assertions)]
@@ -85,7 +85,8 @@ async fn exchange<T: Transport>(transport: &T, fields: &[(&str, &str)]) -> Resul
     .append_pair("client_id", CLIENT_ID)
     .append_pair("client_secret", CLIENT_SECRET)
     .extend_pairs(fields.iter().copied());
-  let endpoint = Endpoint::new(&token_host(), "/token", AuthScheme::None)?;
+  let endpoint = Endpoint::new(&token_host(), "/token", AuthScheme::None)?
+    .with_header("user-agent", super::antigravity::USER_AGENT);
   let call = endpoint.build_call(
     Draft::post_form(form.query().unwrap_or_default()),
     &Credentials::default(),

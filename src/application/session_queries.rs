@@ -394,9 +394,7 @@ fn generation_summary(generation: &Generation) -> Value {
 
 fn project_entry(entry: &Entry) -> Value {
   let mut value = json!(entry);
-  let mut image_view = json!({"conversation": [value["message"].clone()]});
-  crate::application::session_model::image_references(&mut image_view);
-  value["message"] = image_view["conversation"][0].take();
+  super::model_images::project_message_image_references(&mut value["message"]);
   value
 }
 

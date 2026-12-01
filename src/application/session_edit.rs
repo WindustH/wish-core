@@ -170,25 +170,28 @@ pub async fn delete(app: &Arc<App>, id: &str) -> Result<(), ApplicationError> {
     .map_err(ApplicationError::internal)?
 }
 
-pub(super) async fn release(
+use crate::storage::management::archives::PendingRelease;
+pub(super) struct ReleaseTarget {
+  pub id: String,
+  pub slot: Option<Arc<SessionSlot>>,
+  pub record: Value,
+  pub journal: PendingRelease,
+  pub idle: Option<OwnedMutexGuard<Session>>,
+  _publication: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+  _edit: Option<OwnedMutexGuard<()>>,
+  _opening: OwnedMutexGuard<()>,
+  _draft: OwnedMutexGuard<()>,
+}
+pub(super) async fn prepare_release(
   app: &Arc<App>,
   id: &str,
-  package: Option<(bool, super::archives::Include)>,
-) -> Result<Value, ApplicationError> {
+  protect_tools: bool,
+) -> Result<ReleaseTarget, ApplicationError> {
   let _draft = super::draft_uploads::lock_owner(app, id).await;
   let _opening = app.lock_session_open(id).await;
   let slot = app.cached_session(id).await;
   let _edit =
     if let Some(slot) = &slot { Some(slot.update_lock.clone().lock_owned().await) } else { None };
-  let db = app.management.clone();
-  let target = id.to_owned();
-  let record = blocking(move || Ok(db.read(&target)?)).await?;
-  let temp: Option<std::path::PathBuf> =
-    serde_json::from_value(record["session"]["temp_dir"].clone())
-      .map_err(ApplicationError::internal)?;
-  if let Some(path) = &temp {
-    super::session_temp::validate(id, path)?;
-  }
   let mut idle = None;
   let mut publication = None;
   if let Some(slot) = &slot {
@@ -203,7 +206,7 @@ pub(super) async fn release(
         .try_write_owned()
         .map_err(|_| ApplicationError::conflict("files are being added to this session"))?,
     );
-    if package.is_some_and(|(export, _)| !export)
+    if protect_tools
       && (slot.tools.background.is_active()
         || !slot.tools.browser.can_unload()
         || slot.tools.tasks().is_some_and(|tasks| tasks.has_live_processes()))
@@ -213,48 +216,84 @@ pub(super) async fn release(
       ));
     }
   }
+  let db = app.management.clone();
+  let target = id.to_owned();
+  let record = blocking(move || Ok(db.read(&target)?)).await?;
+  let temp: Option<std::path::PathBuf> =
+    serde_json::from_value(record["session"]["temp_dir"].clone())
+      .map_err(ApplicationError::internal)?;
+  if let Some(path) = &temp {
+    super::session_temp::validate(id, path)?;
+  }
+  Ok(ReleaseTarget {
+    id: id.to_owned(),
+    slot,
+    record,
+    journal: PendingRelease { temp_dir: temp, archive_id: None },
+    idle,
+    _publication: publication,
+    _edit,
+    _opening,
+    _draft,
+  })
+}
+
+pub(super) async fn release(
+  app: &Arc<App>,
+  id: &str,
+  package: Option<(bool, super::archives::Include)>,
+) -> Result<Value, ApplicationError> {
+  let mut target = prepare_release(app, id, package.is_some_and(|(export, _)| !export)).await?;
   let mut summary = Value::Null;
   if let Some((export, options)) = package {
-    let app = app.clone();
-    let owner = id.to_owned();
-    let journal = crate::storage::management::archives::PendingRelease { temp_dir: temp.clone() };
-    let hot = slot.clone();
-    let session = idle.take();
-    let packaged = crate::utils::blocking::cpu(move || {
-      let sender = session.as_ref().map(|session| session.create_sender());
+    let owner = app.clone();
+    (summary, target) = crate::application::error::package_work(true, move || {
+      let sender = target.idle.as_ref().map(|session| session.create_sender());
       let _frozen = sender.as_ref().map(|sender| sender.freeze_publication()).transpose()?;
-      let summary = super::archives::session::pack(&app, &owner, record, options, export)?;
-      let commit = || super::archives::persist(&app, &summary, (!export).then_some(&journal));
-      if !export && let Some(slot) = hot {
+      let manifest =
+        super::archives::session::pack(&owner, &target.id, target.record.take(), options, export)?;
+      let commit =
+        || super::archives::persist(&owner, &manifest, (!export).then_some(&target.journal));
+      if !export && let Some(slot) = &target.slot {
         slot.commit_archive(commit)?;
       } else {
         commit()?;
       }
-      Ok::<_, ApplicationError>((summary, session))
+      Ok((manifest, target))
     })
-    .await
-    .map_err(ApplicationError::internal)??;
-    idle = packaged.1;
-    summary = packaged.0;
+    .await?;
     if export {
       return Ok(summary);
     }
-  }
-  let target = id.to_owned();
-  let journal = crate::storage::management::archives::PendingRelease { temp_dir: temp.clone() };
-  if package.is_none() {
+  } else {
     let db = app.management.clone();
-    let owner = target.clone();
-    let hot = slot.clone();
-    blocking(move || {
-      let commit = || Ok(db.begin_delete(&owner, &journal)?);
-      if let Some(slot) = hot { slot.commit_archive(commit) } else { commit() }
+    target = blocking(move || {
+      let commit = || Ok(db.begin_delete(&target.id, &target.journal)?);
+      if let Some(slot) = &target.slot {
+        slot.commit_archive(commit)?;
+      } else {
+        commit()?;
+      }
+      Ok(target)
     })
     .await?;
   }
+  finish_target(app, target, summary.is_object().then_some(&summary)).await?;
+  Ok(summary)
+}
+
+pub(super) async fn finish_target(
+  app: &Arc<App>,
+  mut target: ReleaseTarget,
+  archive: Option<&Value>,
+) -> Result<(), ApplicationError> {
+  let id = target.id.as_str();
+  let slot = &target.slot;
+  let idle = target.idle.take();
+  let temp = target.journal.temp_dir.clone();
   // Active writers were refused before packaging. Retire the idle managers only once
   // the catalog has committed, so failed packages leave the live session usable.
-  let shutdown = if let Some(slot) = &slot {
+  let shutdown = if let Some(slot) = slot {
     let shell = slot.tools.tasks();
     let (_, _, result) = tokio::join!(
       slot.tools.background.shutdown(),
@@ -273,12 +312,13 @@ pub(super) async fn release(
   app.mcp.close_session(id);
   app.previews.revoke(id, None);
   let storage = app.storage.clone();
+  let owner = id.to_owned();
   let deletion = blocking(move || {
     shutdown?;
     if let Some(mut session) = idle {
       session.delete()?;
     } else {
-      Session::delete_closed(&storage, &target)?;
+      Session::delete_closed(&storage, &owner)?;
     }
     Ok::<_, ApplicationError>(())
   })
@@ -287,8 +327,7 @@ pub(super) async fn release(
   if let Some(slot) = slot {
     let _ = slot.events.send(json!({"type":"deleted"}));
   }
-  let archive = summary["archive_id"].as_str().map(str::to_owned);
-  if archive.is_some() {
+  if let Some(summary) = archive {
     let _ = app.events.send(json!({"type":"session_archived","id":id,"archive":summary}));
   }
   let _ = app.events.send(json!({"type":"session_deleted","id":id}));
@@ -296,8 +335,9 @@ pub(super) async fn release(
   detach_files(app, id, temp).await?;
   let db = app.management.clone();
   let owner = id.to_owned();
+  let pending_archive = archive.and_then(|m| m["archive_id"].as_str()).map(str::to_owned);
   blocking(move || {
-    if let Some(id) = archive {
+    if let Some(id) = pending_archive {
       db.finish_release(&id)?;
     } else {
       db.finish_delete(&owner)?;
@@ -306,8 +346,7 @@ pub(super) async fn release(
   })
   .await?;
   app.reclaim.notify_one();
-  drop(publication);
-  Ok(summary)
+  Ok(())
 }
 pub(super) async fn detach_files(
   app: &App,

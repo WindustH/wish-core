@@ -60,14 +60,12 @@ pub async fn rename(app: Arc<App>, id: String, input: Rename) -> Result<Value, A
   })
   .await
 }
-/// Deletes a folder; what it held goes to the folder it was in.
-pub async fn delete(app: Arc<App>, id: String) -> Result<(), ApplicationError> {
+/// Counts descendants from the index, independent of list pagination.
+pub async fn preview(app: Arc<App>, id: String) -> Result<Value, ApplicationError> {
   super::error::blocking(move || {
-    app.management.delete_folder(&id)?;
-    announce(&app);
-    Ok(())
-  })
-  .await
+    let tree = app.management.folder_tree(&id)?;
+    Ok(json!({"revision":tree.revision()?,"subfolders":tree.folders.len()-1,"sessions":tree.sessions.len()}))
+  }).await
 }
 
 #[derive(Deserialize)]

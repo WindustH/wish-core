@@ -36,6 +36,8 @@ struct CatalogFields<'a> {
 
 #[derive(Serialize, Deserialize)]
 pub struct PendingRelease {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub archive_id: Option<String>,
   pub temp_dir: Option<std::path::PathBuf>,
 }
 
@@ -49,6 +51,20 @@ pub fn insert(
     pending.map(serde_json::to_string).transpose().map_err(RepositoryError::internal)?;
   db.execute("INSERT INTO archives(id,kind,session_id,batch_id,name,archived_at,bytes,manifest,expires,pending) VALUES(?,?,?,?,?,?,?,?,?,?)",
     params![fields.archive_id,fields.kind,fields.session_id,fields.batch_id,fields.name,fields.archived_at,fields.archive_bytes,manifest.to_string(),fields.expires_at,journal])?;
+  Ok(())
+}
+pub(super) fn journal_delete(
+  tx: &Connection,
+  id: &str,
+  journal: &PendingRelease,
+) -> Result<(), RepositoryError> {
+  if tx.execute("DELETE FROM sessions WHERE id=?", [id])? != 1 {
+    return Err(RepositoryError::Missing);
+  }
+  tx.execute(
+    "INSERT INTO session_releases(id,pending) VALUES(?,?)",
+    params![id, serde_json::to_string(journal).map_err(RepositoryError::internal)?],
+  )?;
   Ok(())
 }
 impl ManagementStore {
@@ -177,7 +193,7 @@ impl ManagementStore {
     match self
       .lock()?
       .query_row(
-        "SELECT pending IS NULL FROM archives WHERE id=? AND (expires IS NOT NULL)=?",
+        "SELECT pending IS NULL AND NOT EXISTS (SELECT 1 FROM session_releases WHERE json_extract(pending,'$.archive_id')=archives.id) FROM archives WHERE id=? AND (expires IS NOT NULL)=?",
         params![id, export],
         |r| r.get::<_, bool>(0),
       )
@@ -190,7 +206,7 @@ impl ManagementStore {
   }
   pub fn remove_package(&self, id: &str, export: bool) -> Result<(), RepositoryError> {
     let changed = self.lock()?.execute(
-      "DELETE FROM archives WHERE id=? AND pending IS NULL AND (expires IS NOT NULL)=?",
+      "DELETE FROM archives WHERE id=? AND pending IS NULL AND (expires IS NOT NULL)=? AND NOT EXISTS (SELECT 1 FROM session_releases WHERE json_extract(pending,'$.archive_id')=archives.id)",
       params![id, export],
     )?;
     if changed == 0 {
@@ -221,13 +237,7 @@ impl ManagementStore {
   pub fn begin_delete(&self, id: &str, journal: &PendingRelease) -> Result<(), RepositoryError> {
     let mut db = self.lock()?;
     let tx = db.transaction()?;
-    if tx.execute("DELETE FROM sessions WHERE id=?", [id])? != 1 {
-      return Err(RepositoryError::Missing);
-    }
-    tx.execute(
-      "INSERT INTO session_releases(id,pending) VALUES(?,?)",
-      params![id, serde_json::to_string(journal).map_err(RepositoryError::internal)?],
-    )?;
+    journal_delete(&tx, id, journal)?;
     tx.commit()?;
     Ok(())
   }

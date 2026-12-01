@@ -56,6 +56,7 @@ fn append_ask_messages(
   for turn in input.history {
     conversation.push(question(turn.question));
     conversation.push(Message::Assistant {
+      phase: None,
       metadata: Default::default(),
       content: vec![ContentBlock::Text { text: turn.answer }],
     });

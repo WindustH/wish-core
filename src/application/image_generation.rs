@@ -26,7 +26,10 @@ pub struct ImageConfig {
 #[serde(deny_unknown_fields)]
 pub struct ImageProvider {
   pub preset: String,
-  pub credential_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub credential_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub credential_ids: Vec<String>,
   pub model: String,
   #[serde(default)]
   pub base_url: Option<String>,
@@ -37,6 +40,8 @@ pub struct ImageProvider {
   #[serde(default)]
   pub parameters: serde_json::Map<String, Value>,
 }
+crate::application::accounts::binding!(ImageProvider, "image provider");
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct ImagePreset {
   pub id: String,
@@ -102,18 +107,22 @@ impl ImageConfig {
     }
     for p in self.providers.values() {
       let spec = preset(&p.preset)?;
-      let account = accounts
-        .get(&p.credential_id)
-        .ok_or_else(|| ApplicationError::invalid("image service requires an account"))?;
-      if spec.protocol.subscription() && !account.is_codex() {
-        return Err(ApplicationError::invalid(
-          "subscription image generation requires a ChatGPT account",
-        ));
+      let ids = p.validate_binding(accounts)?;
+      if ids.is_empty() {
+        return Err(ApplicationError::invalid("image service requires an account"));
       }
-      if !spec.protocol.subscription() && account.is_codex() {
-        return Err(ApplicationError::invalid(
-          "ChatGPT subscription credentials cannot be used as an image API key",
-        ));
+      for id in ids {
+        let account = &accounts[id];
+        if spec.protocol.subscription() && !account.is_codex() {
+          return Err(ApplicationError::invalid(
+            "subscription image generation requires a ChatGPT account",
+          ));
+        }
+        if !spec.protocol.subscription() && account.is_codex() {
+          return Err(ApplicationError::invalid(
+            "ChatGPT subscription credentials cannot be used as an image API key",
+          ));
+        }
       }
       if p.model.is_empty()
         || p.model.len() > 200
@@ -193,12 +202,18 @@ struct State {
 }
 pub struct PreparedImages(State);
 pub struct ImageHub {
+  pub(super) pools: crate::application::account_pool::ExtensionPools,
   state: RwLock<Arc<State>>,
   permits: tokio::sync::Semaphore,
 }
 impl ImageHub {
-  pub fn new(config: &ImageConfig, proxy: &ProxyConfig) -> Result<Self, ApplicationError> {
+  pub fn new(
+    config: &ImageConfig,
+    proxy: &ProxyConfig,
+    pools: crate::application::account_pool::ExtensionPools,
+  ) -> Result<Self, ApplicationError> {
     Ok(Self {
+      pools,
       state: RwLock::new(Arc::new(Self::prepare(config, proxy)?.0)),
       permits: tokio::sync::Semaphore::new(2),
     })
@@ -228,6 +243,25 @@ impl ImageHub {
   pub fn apply(&self, prepared: PreparedImages) {
     *self.state.write().unwrap() = Arc::new(prepared.0);
   }
+  pub(super) fn describe(&self, accounts: &AccountRegistry) -> Value {
+    let state = self.state.read().unwrap();
+    let providers = state
+      .providers
+      .iter()
+      .map(|(id, b)| {
+        let p = &b.config;
+        let mut row = json!({"id":id,"preset":p.preset,"enabled":p.enabled,"model":p.model});
+        self.pools.describe(
+          &mut row,
+          p.effective_credential_ids(),
+          format!("image:{}:{}", p.preset, p.model),
+          accounts,
+        );
+        row
+      })
+      .collect::<Vec<_>>();
+    json!({"providers":providers})
+  }
   pub fn provider_catalog(&self, accounts: &AccountRegistry) -> crate::tool::providers::Catalog {
     let state = self.state.read().unwrap();
     crate::tool::providers::Catalog {
@@ -251,9 +285,7 @@ impl ImageHub {
           video: None,
           enabled: built.config.enabled,
           available: built.config.enabled
-            && accounts
-              .get(&format!("account:{}", built.config.credential_id))
-              .is_some_and(|a| built.spec.protocol.credentials_ready(a.client.get_credentials())),
+            && built.config.ready_account(accounts, |c| built.spec.protocol.credentials_ready(c)),
         })
         .collect(),
     }
@@ -325,9 +357,7 @@ impl ImageHub {
           .find(|id| {
             state.providers.get(*id).is_some_and(|p| {
               p.config.enabled
-                && accounts
-                  .get(&format!("account:{}", p.config.credential_id))
-                  .is_some_and(|a| p.spec.protocol.credentials_ready(a.client.get_credentials()))
+                && p.config.ready_account(accounts, |c| p.spec.protocol.credentials_ready(c))
                 && (mask.is_none()
                   || p.spec.protocol.mask_editing(model.as_deref().unwrap_or(&p.config.model)))
                 && (markup.is_none()
@@ -363,13 +393,6 @@ impl ImageHub {
     } else {
       service
     };
-    let account = accounts
-      .get(&format!("account:{}", service.config.credential_id))
-      .ok_or("image account is unavailable")?;
-    let credentials = account.client.get_credentials();
-    if !service.spec.protocol.credentials_ready(credentials) {
-      return Err("image account lacks required credentials".into());
-    }
     // Never retry/fail over a paid POST: a disconnected response does not prove generation failed.
     let submitted = std::sync::atomic::AtomicBool::new(false);
     let job = async {
@@ -453,50 +476,79 @@ impl ImageHub {
           .await
           .map_err(|e| e.to_string())??
       };
-      let images = spec
-        .protocol
-        .0
-        .upload(
-          images,
-          &service.transport,
-          service
-            .config
-            .base_url
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&spec.base_url),
-          credentials,
-        )
-        .await?;
-      let draft = spec
-        .protocol
-        .submission_with_images(
-          &service.config.model,
-          prompt,
-          &parameters,
-          &images,
-          &prepared,
-          overlay.as_ref(),
-        )
-        .map_err(|e| e.to_string())?;
       let path = spec.path.replace("{model}", &service.config.model);
-      let user_agent =
-        account.get_user_agent().unwrap_or_else(|| super::identity::WISH_USER_AGENT.into());
+      let base_url = service
+        .config
+        .base_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&spec.base_url);
+      let parameters = &parameters;
+      let prepared = &prepared;
+      let overlay = overlay.as_ref();
+      let bindings = service.config.effective_credential_ids();
+      let pooled = bindings.len() > 1;
+      let mut images = Some(images);
+      let (credentials, initial) = self
+        .pools
+        .route(
+          "image",
+          id,
+          format!("image:{}:{}", service.config.preset, service.config.model),
+          bindings,
+          accounts,
+          |a| spec.protocol.credentials_ready(a.client.get_credentials()),
+          |slot, _| {
+            let images =
+              if pooled { images.as_ref().unwrap().clone() } else { images.take().unwrap() };
+            let path = &path;
+            async move {
+              use crate::protocol::error::Error;
+              let (_, account) =
+                slot.ok_or_else(|| Error::Build("image account is unavailable".into()))?;
+              let credentials = account.client.get_credentials();
+              if !spec.protocol.credentials_ready(credentials) {
+                return Err(Error::Build("image account lacks required credentials".into()));
+              }
+              let images = spec
+                .protocol
+                .0
+                .upload(images, &service.transport, base_url, credentials)
+                .await
+                .map_err(|e| e.0)?;
+              let draft = spec.protocol.submission_with_images(
+                &service.config.model,
+                prompt,
+                parameters,
+                &images,
+                prepared,
+                overlay,
+              )?;
+              let mut initial = spec.protocol.call(base_url, path, credentials, draft)?;
+              if !initial.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("user-agent")) {
+                initial.headers.push((
+                  "user-agent".into(),
+                  account
+                    .get_user_agent()
+                    .unwrap_or_else(|| super::identity::WISH_USER_AGENT.into()),
+                ));
+              }
+              Ok((credentials, initial))
+            }
+          },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+      // Only a fully prepared call leaves the router. No paid network send can be replayed.
       let execution = wire::execution::Execution {
         protocol: spec.protocol,
         model: &service.config.model,
-        base_url: service
-          .config
-          .base_url
-          .as_deref()
-          .filter(|s| !s.trim().is_empty())
-          .unwrap_or(&spec.base_url),
+        base_url,
         path: &path,
         credentials,
-        parameters: &parameters,
-        user_agent: &user_agent,
+        parameters,
       };
-      let images = execution.run(&service.transport, draft, &submitted).await?;
+      let images = execution.run(&service.transport, initial, &submitted).await?;
       let mut decoded = Vec::new();
       let mut total = 0;
       for image in images {

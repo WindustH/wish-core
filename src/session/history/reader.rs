@@ -54,9 +54,24 @@ impl SessionReader {
           }
         };
         if complete {
-          let metadata: serde_json::Value = serde_json::from_str(&hit.metadata).map_err(StorageError::from)?;
-          links.push(serde_json::json!({"input":hit.input,"reply":reply,
-            "references": metadata["custom"]["reply_references"]}));
+          let mut candidate = Some(reply);
+          let mut visible_reply = None;
+          while let Some(seq) = candidate {
+            if reader.is_visible_assistant(tx, seq)? {
+              visible_reply = Some(seq);
+              break;
+            }
+            candidate = tx.previous_model_assistant(&reader.history, hit.input, seq)?;
+          }
+          if let Some(reply) = visible_reply {
+            let metadata: serde_json::Value =
+              serde_json::from_str(&hit.metadata).map_err(StorageError::from)?;
+            links.push(serde_json::json!({
+              "input": hit.input,
+              "reply": reply,
+              "references": metadata["custom"]["reply_references"],
+            }));
+          }
         }
       }
       Ok((links, next))
@@ -152,6 +167,29 @@ impl SessionReader {
       }
       Ok(items)
     })
+  }
+  /// Whether history `sequence` holds an Assistant message with visible body content
+  /// (non-whitespace text or image blocks), matching the chat grouping rules.
+  fn is_visible_assistant(
+    &self,
+    tx: &mut Transaction<'_>,
+    sequence: u64,
+  ) -> Result<bool, SessionError> {
+    use crate::protocol::{ContentBlock, Message};
+    let Some(record) = tx.get_item::<HistoryRecord>(&self.history, sequence)? else {
+      return Ok(false);
+    };
+    let HistoryItem::Message(entry_id) = record.item else {
+      return Ok(false);
+    };
+    let entry = load_entry(tx, &self.entries, entry_id)?;
+    let Message::Assistant { content, .. } = &entry.message else {
+      return Ok(false);
+    };
+    Ok(content.iter().any(|block| match block {
+      ContentBlock::Text { text } => !text.trim().is_empty(),
+      ContentBlock::Image { .. } | ContentBlock::ImageRef { .. } => true,
+    }))
   }
   /// `record` with what it records.
   fn expand(

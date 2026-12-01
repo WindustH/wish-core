@@ -17,6 +17,7 @@ struct Checkpoint {
 pub(super) struct Pending {
   provider: Weak<Provider>,
   credentials: Credentials,
+  slot: usize,
   generation: usize,
   controls: [u8; 32],
   messages: Vec<[u8; 32]>,
@@ -57,9 +58,10 @@ impl SessionModel {
     &self,
     original: &Request,
     generation: usize,
+    slot: usize,
+    mut client: ModelClient,
   ) -> Result<CallResponse<<Self as ModelCaller>::Stream>, Error> {
     self.pending.lock().unwrap().take();
-    let mut client = self.client();
     let config = &self.provider.config;
     let protocol = config.incremental.or_else(|| {
       (config.protocol == "codex_responses"
@@ -86,6 +88,7 @@ impl SessionModel {
     let previous = self.history.0.lock().unwrap().take().filter(|c| {
       let p = &c.pending;
       p.provider.ptr_eq(&Arc::downgrade(&self.provider))
+        && p.slot == slot
         && &p.credentials == client.get_credentials()
         && p.generation == generation
         && p.controls == controls
@@ -131,6 +134,7 @@ impl SessionModel {
         Ok(response) => {
           *self.pending.lock().unwrap() = Some(Pending {
             provider: Arc::downgrade(&self.provider),
+            slot,
             credentials: client.get_credentials().clone(),
             generation,
             controls,
@@ -154,6 +158,9 @@ impl SessionModel {
           if attempt.socket.is_some() {
             attempt.socket = Some(client.responses_socket());
           }
+        }
+        Err(e) if self.provider.accounts.len() > 1 && e.account_failure().is_some() => {
+          return Err(self.with_model_context(e, &request.model));
         }
         // A proxy can serve an ordinary HTTP page or forbid upgrades while
         // accepting POST. No model generation has started at the handshake.

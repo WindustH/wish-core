@@ -22,6 +22,13 @@ pub fn upload(bytes: &[u8], mime: &str) -> Result<Draft, Error> {
   ))
 }
 pub fn uploaded_url(value: &Value) -> Result<String, Error> {
+  if let Some(status @ (401 | 403 | 429)) = value["code"].as_u64() {
+    return Err(Error::from_http(
+      status as u16,
+      None,
+      "RunningHub resource upload refused before submission".into(),
+    ));
+  }
   if value["code"].as_u64() != Some(200) {
     return Err(Error::Build("RunningHub upload failed; generation was not submitted".into()));
   }
@@ -41,18 +48,16 @@ pub async fn send(
   base: &str,
   credentials: &crate::protocol::endpoint::Credentials,
   upload_transport: &(impl Transport + Sync),
-) -> Result<String, String> {
+) -> Result<String, crate::extensions::shared::operation::Preparation> {
   let mime = mime.to_owned();
   let draft = crate::utils::blocking::cpu(move || upload(&bytes, &mime))
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
-  let call = super::endpoint::call(base, "/openapi/v2/media/upload/binary", credentials, draft)
-    .map_err(|e| e.to_string())?;
-  let response = upload_transport.execute(&call).await.map_err(|e| e.to_string())?;
-  let value = crate::protocol::http_error::read_provider_json(response, "runninghub_upload")
-    .map_err(|e| e.to_string())?;
-  let url = uploaded_url(&value).map_err(|e| e.to_string())?;
+  let call = super::endpoint::call(base, "/openapi/v2/media/upload/binary", credentials, draft)?;
+  let response = upload_transport.execute(&call).await?;
+  let value = crate::protocol::http_error::read_provider_json(response, "runninghub_upload")?;
+  let url = uploaded_url(&value)?;
   crate::extensions::shared::urls::validate_asset_url(&url, None)?;
   Ok(url)
 }

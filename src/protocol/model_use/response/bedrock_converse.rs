@@ -37,8 +37,11 @@ pub fn decode(body: &Value) -> Result<Response, Error> {
       if blocks.is_empty() {
         return;
       }
-      messages
-        .push(Message::Assistant { metadata: Default::default(), content: std::mem::take(blocks) });
+      messages.push(Message::Assistant {
+        phase: None,
+        metadata: Default::default(),
+        content: std::mem::take(blocks),
+      });
     };
     for block in content {
       if let Some(reasoning) = decode_reasoning(block) {

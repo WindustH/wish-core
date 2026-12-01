@@ -260,3 +260,35 @@ pub async fn retain_input(blob_dir: &Path, message: &mut Message) -> Result<(), 
   *content = retained;
   Ok(())
 }
+
+/// Images remain inspectable by blob reference without duplicating base64 in the JSON response.
+pub(super) fn project_message_image_references(message: &mut Value) {
+  for role in ["System", "Developer", "User", "Assistant"] {
+    let Some(blocks) = message
+      .get_mut(role)
+      .and_then(|message| message.get_mut("content"))
+      .and_then(Value::as_array_mut)
+    else {
+      continue;
+    };
+    for block in blocks {
+      if let Some(image) = block.get("ImageRef") {
+        *block = serde_json::json!({"Image": {
+          "mime_type": image["mime_type"], "image_blob_id": image["blob_id"],
+          "byte_count": image["byte_count"], "data_base64": "[image bytes represented by blob reference]"
+        }});
+        continue;
+      }
+      let Some(image) = block.get_mut("Image").and_then(Value::as_object_mut) else { continue };
+      let Some(Value::String(encoded)) = image.remove("data_base64") else { continue };
+      if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&encoded) {
+        image.insert("image_blob_id".into(), Value::String(blobs::blob_id(&bytes)));
+        image.insert("byte_count".into(), serde_json::json!(bytes.len()));
+      }
+      image.insert(
+        "data_base64".into(),
+        Value::String("[image bytes represented by blob reference]".into()),
+      );
+    }
+  }
+}

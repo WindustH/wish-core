@@ -72,6 +72,8 @@ Here is a working starting point (`config.example.json` in the repo):
 
 Store credentials once under `accounts.<id>` so model providers, search, fetch, and media tools can share them via `credential_id`.
 
+For model services an explicit pool is primary/backup, not round-robin. An open session stays on the account that served it, even after an earlier account recovers. Before a reply is handed to the caller, a quota or credential failure can select another ready member. After streamed output starts, Wish never replays that generation under another account. Quota cooldowns are per model; credential failures are account-wide and a successful login/renewal clears that global cooldown. Cooldowns are shared across pools in the running server, not persisted across restarts. Single-account services retain their existing retry behavior. The account-status endpoint reports each pool member and its active cooldown deadlines (Unix milliseconds); `cooldown_until` is the maximum active deadline, not a claim that every model is unavailable.
+
 An account takes a human label (`name`), an optional `preset`, and credentials—either `api_key` / `api_key_env`, OAuth fields (`refresh_token`, `expires_at`), or multi-field `credentials` / `credentials_env` maps (used by AWS Bedrock, Jimeng, or Google Antigravity). `proxy_enabled` (default `true`) controls whether sign-in and token refresh use the configured proxy.
 
 Three presets support interactive subscription login without copying raw keys:
@@ -87,7 +89,8 @@ Each key under `providers.<id>` configures a model provider.
 | --- | --- |
 | `display_name` | Friendly label shown in model pickers. |
 | `preset` | Built-in preset ID (enables preset-specific token refresh and quota endpoints). |
-| `credential_id` | References a shared account under `accounts`. |
+| `credential_id` | References one shared account under `accounts`. |
+| `credential_ids` | Ordered model account pool, e.g. `["work-a", "work-b"]`. Mutually exclusive with `credential_id`; all members must share a preset and match the service preset when set. |
 | `enabled` / `proxy_enabled` | Booleans (both default to `true`). |
 | `protocol` | Wire dialect (see supported protocols below). |
 | `base_url` / `path` | Endpoint URL and path (e.g. `https://api.openai.com` + `/v1/responses`). |
@@ -99,6 +102,23 @@ Each key under `providers.<id>` configures a model provider.
 | `token_count` | Optional pre-flight count API (`openai_responses`, `anthropic_messages`, `google_generate_content`). |
 | `compaction` | Optional upstream compaction (`openai_responses`, `openai_responses_streamed`). |
 | `account_state`, `account_state_base_url` | Optional quota/balance protocol (`codex_usage`, `copilot_usage`, `google_antigravity_quota`, `zai_quota`, `minimax_coding_plan_quota`, `deepseek_balance`, `openrouter_credits`, `siliconflow_user`, `moonshot_balance`). |
+
+### Extension service account pools
+
+Search, fetch, image generation, video generation, audio generation and transcription
+support the same ordered `credential_ids` binding. Omit `credential_id` entirely when
+using a pool. Use one account preset throughout the pool and keep the service's existing
+credential requirements. Each of `/api/{search,fetch,image,media}-presets` advertises
+`extension_account_pools: true`; clients should leave these bindings alone on older Cores.
+
+Read-only calls can switch accounts. Once a backup succeeds it remains preferred for
+that service, even after the first account recovers. Global authentication cooldowns
+are shared with model services; quota cooldowns are scoped to the service preset (and
+model for generation). When a read pool is cooling, a default extension call can advance
+to the next service of the same extension. Explicit service selections never cross services.
+Images, media jobs and transcription choose an account **before** the paid request.
+A lost submission response is never permission to resubmit. Durable media jobs retain
+the selected account for status and recovery, regardless of subsequent pool edits.
 
 ### Protocols and presets
 

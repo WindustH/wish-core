@@ -74,7 +74,7 @@ pub(super) enum EventStreamError {
 /// One parser instance belongs to exactly one response body.
 #[derive(Debug)]
 pub(super) struct EventStreamParser {
-  buffer: Vec<u8>,
+  buffer: bytes::BytesMut,
   max_frame: usize,
 }
 
@@ -84,7 +84,7 @@ const MIN_FRAME: usize = PRELUDE_LEN + 4;
 impl EventStreamParser {
   /// New parser with an explicit per-frame byte cap.
   pub(super) fn with_max_frame(max_frame: usize) -> Self {
-    Self { buffer: Vec::new(), max_frame }
+    Self { buffer: bytes::BytesMut::new(), max_frame }
   }
 
   /// Feeds raw bytes; returns every complete frame, in arrival order. The parser must be
@@ -108,8 +108,7 @@ impl EventStreamParser {
       if self.buffer.len() < total {
         return Ok(out);
       }
-      let frame = parse_frame(&self.buffer[..total])?;
-      self.buffer.drain(..total);
+      let frame = parse_frame(&self.buffer.split_to(total))?;
       out.push(frame);
     }
   }

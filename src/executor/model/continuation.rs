@@ -86,6 +86,7 @@ impl SegmentObservation {
       StreamEvent::Stop(StopReason::MaxOutputLengthExceeded) => return Ok(None),
       StreamEvent::Usage(usage) => *usage = combine_usage(self.previous_usage, *usage),
       StreamEvent::BlockStart { index, .. }
+      | StreamEvent::AssistantPhase { index, .. }
       | StreamEvent::TextDelta { index, .. }
       | StreamEvent::ReasoningDelta { index, .. }
       | StreamEvent::ReasoningDisplayDelta { index, .. }

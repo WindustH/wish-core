@@ -27,12 +27,29 @@ pub async fn rename(
 ) -> Result<Json<Value>, ApiError> {
   Ok(Json(folder_access::rename(app, id, input).await?))
 }
+pub async fn preview(
+  State(app): State<Arc<App>>,
+  Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+  Ok(Json(folder_access::preview(app, id).await?))
+}
+#[derive(serde::Deserialize)]
+pub struct Condition {
+  revision: Option<String>,
+}
 pub async fn delete(
   State(app): State<Arc<App>>,
   Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-  folder_access::delete(app, id).await?;
-  Ok(StatusCode::NO_CONTENT)
+  axum::extract::Query(check): axum::extract::Query<Condition>,
+) -> Result<Json<Value>, ApiError> {
+  Ok(Json(crate::application::archives::folder::release(app, id, check.revision, false).await?))
+}
+pub async fn archive(
+  State(app): State<Arc<App>>,
+  Path(id): Path<String>,
+  axum::extract::Query(check): axum::extract::Query<Condition>,
+) -> Result<Json<Value>, ApiError> {
+  Ok(Json(crate::application::archives::folder::release(app, id, check.revision, true).await?))
 }
 pub async fn move_entries(
   State(app): State<Arc<App>>,

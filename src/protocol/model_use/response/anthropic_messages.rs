@@ -39,8 +39,11 @@ pub fn decode(body: &Value) -> Result<Response, Error> {
     if content.is_empty() {
       return;
     }
-    messages
-      .push(Message::Assistant { metadata: Default::default(), content: std::mem::take(content) });
+    messages.push(Message::Assistant {
+      phase: None,
+      metadata: Default::default(),
+      content: std::mem::take(content),
+    });
   };
   if let Some(blocks) = body.get("content").and_then(Value::as_array) {
     for block in blocks {

@@ -9,7 +9,7 @@ pub mod sampling;
 mod sessions;
 mod usage;
 
-pub use folders::FolderRecord;
+pub use folders::{FolderRecord, FolderTree};
 pub use sessions::{ConversationEntry, ConversationRow, RecordPage, SessionFilter};
 pub use usage::{IndexedModelCall, StreamAggregate, StreamSample, Usage, UsageBucket};
 

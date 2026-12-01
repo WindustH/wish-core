@@ -46,6 +46,8 @@ pub struct SearchProviderConfig {
   pub preset: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub credential_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub credential_ids: Vec<String>,
   #[serde(default = "crate::application::config::yes")]
   pub enabled: bool,
   /// Where the service is, for a self-hosted one or another region; absent, the preset's.
@@ -65,6 +67,7 @@ pub struct SearchProviderConfig {
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   pub headers: BTreeMap<String, String>,
 }
+crate::application::accounts::binding!(SearchProviderConfig, "search provider");
 
 impl SearchConfig {
   /// Refuses what could never search: an unknown preset, a borrowed account that does not exist
@@ -174,12 +177,17 @@ use crate::tool::web_search::Answer;
 
 /// The configured search providers, rebuilt whole on every configuration save.
 pub struct SearchHub {
+  pub(super) pools: crate::application::account_pool::ExtensionPools,
   state: RwLock<Arc<State>>,
 }
 
 impl SearchHub {
-  pub fn new(config: &SearchConfig, proxy: &ProxyConfig) -> Result<Self, ApplicationError> {
-    Ok(Self { state: RwLock::new(Arc::new(build(config, proxy)?)) })
+  pub fn new(
+    config: &SearchConfig,
+    proxy: &ProxyConfig,
+    pools: crate::application::account_pool::ExtensionPools,
+  ) -> Result<Self, ApplicationError> {
+    Ok(Self { pools, state: RwLock::new(Arc::new(build(config, proxy)?)) })
   }
 
   /// Builds the next configuration's providers without putting them in place, so a save can be
@@ -214,7 +222,7 @@ impl SearchHub {
       .filter_map(|id| {
         let built = state.providers.get(id)?;
         let problem = usable(built, accounts).err();
-        Some(json!({
+        let mut row = json!({
           "id": id,
           "preset": built.config.preset,
           "name": built.preset["name"],
@@ -225,11 +233,29 @@ impl SearchHub {
           "ordered": state.order.contains(id),
           "available": problem.is_none(),
           "problem": problem,
-        }))
+        });
+        self.pools.describe(
+          &mut row,
+          built.config.effective_credential_ids(),
+          format!("search:{}", built.config.preset),
+          accounts,
+        );
+        Some(row)
       })
       .collect()
   }
 
+  pub(super) fn pool_cooling(&self, id: &str, accounts: &AccountRegistry) -> bool {
+    let state = self.state.read().unwrap();
+    state.providers.get(id).is_some_and(|built| {
+      self.pools.all_cooling(
+        built.config.effective_credential_ids(),
+        format!("search:{}", built.config.preset),
+        accounts,
+        |a| ready(built, a),
+      )
+    })
+  }
   pub fn provider_catalog(&self, accounts: &AccountRegistry) -> crate::tool::providers::Catalog {
     let state = self.get_state();
     crate::tool::providers::Catalog {
@@ -294,7 +320,7 @@ impl SearchHub {
       if !built.config.enabled {
         continue;
       }
-      match search_with(built, accounts, query, observer.clone()).await {
+      match self.search_with(id, built, accounts, query, observer.clone()).await {
         Ok(results) => {
           return Ok(Answer {
             provider: id.clone(),
@@ -321,8 +347,10 @@ impl SearchHub {
     let built = state.providers.get(id).ok_or_else(ApplicationError::not_found)?;
     let query = SearchQuery { query: "Wish".to_owned(), limit: 5, ..Default::default() };
     let started = Instant::now();
-    let results =
-      search_with(built, accounts, &query, None).await.map_err(ApplicationError::invalid)?;
+    let results = self
+      .search_with(id, built, accounts, &query, None)
+      .await
+      .map_err(|e| ApplicationError::invalid(e.to_string()))?;
     Ok(json!({
       "results": results.results,
       "warnings": results.warnings,
@@ -399,6 +427,16 @@ fn usable(built: &Built, accounts: &AccountRegistry) -> Result<(), String> {
   if !built.config.enabled {
     return Err("switched off".to_owned());
   }
+  if !built.config.credential_ids.is_empty() {
+    return if built.config.ready_account(accounts, |c| {
+      built.preset["key"] != "required" && built.config.auth_provider.is_none()
+        || !c.api_key.is_empty()
+    }) {
+      Ok(())
+    } else {
+      Err("no available search account".into())
+    };
+  }
   match &built.account {
     Account::Borrowed(lender, _) => match accounts.get(lender) {
       None => Err(format!("its account {lender} no longer exists")),
@@ -418,63 +456,80 @@ fn usable(built: &Built, accounts: &AccountRegistry) -> Result<(), String> {
   }
 }
 
-async fn search_with(
-  built: &Built,
-  accounts: &AccountRegistry,
-  query: &SearchQuery,
-  observer: Option<RetryObserver>,
-) -> Result<SearchResults, String> {
-  usable(built, accounts)?;
-  let mut headers: Vec<(String, String)> =
-    built.config.headers.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
-  match &built.account {
-    Account::Borrowed(lender, transport) => {
-      let account = accounts.get(lender).ok_or("its account is gone")?;
-      // A service beside the model API shares its base URL; one on a regional host follows the
-      // region of the lending provider's preset.
-      let base_url = built.config.base_url.clone().filter(|url| !url.is_empty()).or_else(|| {
-        account
-          .config
-          .preset
-          .as_deref()
-          .and_then(|preset| built.preset["base_url_by_lender"][preset].as_str())
-          .map(str::to_owned)
-          .or_else(|| {
-            (built.preset["base_url_from_provider"] == true)
-              .then(|| account.service_base_url.clone())
-              .flatten()
-          })
-      });
-      if let Some(agent) = account.get_user_agent() {
-        headers.push(("user-agent".to_owned(), agent));
-      }
-      let client = ReadClient::new(
-        transport.clone(),
-        account.client.get_credentials().clone(),
-        crate::utils::retry::RetryPolicy::auxiliary(),
-        observer,
-      );
-      client
-        .search(built.protocol, query, base_url.as_deref(), &headers)
-        .await
-        .map_err(|error| error.to_string())
-    }
-    Account::Own(own) => {
-      let OwnAccount { transport, credentials } = own.as_ref();
-      let base_url = built.config.base_url.as_deref().filter(|url| !url.is_empty());
-      if crate::protocol::attempt::find_header(&headers, "user-agent").is_none() {
-        headers.push(("user-agent".to_owned(), WISH_USER_AGENT.to_owned()));
-      }
-      let client = ReadClient::new(
-        transport.clone(),
-        credentials.clone(),
-        crate::utils::retry::RetryPolicy::auxiliary(),
-        observer,
-      );
-      client
-        .search(built.protocol, query, base_url, &headers)
-        .await
-        .map_err(|error| error.to_string())
-    }
+fn ready(built: &Built, a: &super::accounts::AccountRuntime) -> bool {
+  a.enabled
+    && (built.preset["key"] != "required" && built.config.auth_provider.is_none()
+      || !a.client.get_api_key().is_empty())
+}
+impl SearchHub {
+  async fn search_with(
+    &self,
+    id: &str,
+    built: &Built,
+    accounts: &AccountRegistry,
+    query: &SearchQuery,
+    observer: Option<RetryObserver>,
+  ) -> Result<SearchResults, crate::protocol::error::Error> {
+    use crate::protocol::error::Error;
+    usable(built, accounts).map_err(Error::Build)?;
+    self
+      .pools
+      .route(
+        "search",
+        id,
+        format!("search:{}", built.config.preset),
+        built.config.effective_credential_ids(),
+        accounts,
+        |a| ready(built, a),
+        |slot, pooled| {
+          let observer = observer.clone();
+          async move {
+            let mut headers: Vec<_> =
+              built.config.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let mut base = built.config.base_url.clone().filter(|url| !url.is_empty());
+            let (transport, credentials) = match &built.account {
+              Account::Borrowed(lender, t) => {
+                let a = slot
+                  .map(|s| s.1)
+                  .or_else(|| accounts.get(lender).map(Arc::as_ref))
+                  .ok_or_else(|| Error::Build("its account is gone".into()))?;
+                if base.is_none() {
+                  base = a
+                    .config
+                    .preset
+                    .as_deref()
+                    .and_then(|p| built.preset["base_url_by_lender"][p].as_str())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                      (built.preset["base_url_from_provider"] == true)
+                        .then(|| a.service_base_url.clone())
+                        .flatten()
+                    });
+                }
+                if let Some(agent) = a.get_user_agent() {
+                  headers.push(("user-agent".into(), agent));
+                }
+                (t, a.client.get_credentials())
+              }
+              Account::Own(own) => {
+                if crate::protocol::attempt::find_header(&headers, "user-agent").is_none() {
+                  headers.push(("user-agent".into(), WISH_USER_AGENT.into()));
+                }
+                (&own.transport, slot.map_or(&own.credentials, |(_, a)| a.client.get_credentials()))
+              }
+            };
+            ReadClient::new(
+              transport.clone(),
+              credentials.clone(),
+              crate::utils::retry::RetryPolicy::auxiliary(),
+              observer,
+            )
+            .pooled(pooled)
+            .search(built.protocol, query, base.as_deref(), &headers)
+            .await
+          }
+        },
+      )
+      .await
   }
 }

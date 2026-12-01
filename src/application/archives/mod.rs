@@ -1,4 +1,5 @@
 //! Verified packages for temporary exports and durable cleanup snapshots.
+pub(crate) mod folder;
 pub(super) mod session;
 mod writer;
 use super::{
@@ -165,23 +166,36 @@ pub async fn recover(app: &Arc<App>) -> Result<(), Error> {
     .into_iter()
     .map(|(aid, owner, journal)| (Some(aid), owner, journal))
     .chain(deleted.into_iter().map(|(id, journal)| (None, id, journal)));
+  let mut verified = std::collections::HashMap::<String, Result<(), String>>::new();
   for (archive, owner, journal) in pending {
     let result: Result<(), Error> = async {
       let pending: PendingRelease = serde_json::from_str(&journal).map_err(Error::internal)?;
       if let Some(path) = &pending.temp_dir {
         super::session_temp::validate(&owner, path)?;
       }
-      if let Some(id) = &archive {
-        let expected = detail(app, id, false).await?;
-        let file = app.data_dir.packages(false).join(format!("{id}.zip"));
-        blocking(move || {
-          let (hash, size) = writer::digest(&file)?;
-          if expected["sha256"] != hash || expected["archive_bytes"] != size {
-            return Err(Error::internal("pending archive checksum mismatch"));
+      if let Some(id) = archive.as_ref().or(pending.archive_id.as_ref()) {
+        // Many sessions can share one folder ZIP. Verify it once before replaying its journals.
+        let validation = match verified.entry(id.clone()) {
+          std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+          std::collections::hash_map::Entry::Vacant(entry) => {
+            let expected = detail(app, id, false).await?;
+            let file = app.data_dir.packages(false).join(format!("{id}.zip"));
+            entry.insert(
+              blocking(move || {
+                let (hash, size) = writer::digest(&file)?;
+                if expected["sha256"] != hash || expected["archive_bytes"] != size {
+                  return Err(Error::internal("pending archive checksum mismatch"));
+                }
+                Ok(())
+              })
+              .await
+              .map_err(|error| error.to_string()),
+            )
           }
-          Ok(())
-        })
-        .await?;
+        };
+        if let Err(message) = validation {
+          return Err(Error::internal(message));
+        }
       }
       let storage = app.storage.clone();
       let target = owner.clone();

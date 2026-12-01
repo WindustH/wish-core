@@ -22,14 +22,51 @@ impl Adapter<'_> {
       Err("extension facility not authorized".into())
     }
   }
-  fn select(&self, requested: Option<&str>) -> Result<String, Failure> {
-    self
+  // Extension defaults may advance only within the registration's ordered services. Never use
+  // the unrestricted chain here: a search query or private URL belongs to this extension.
+  async fn read_chain<'b, T, F: std::future::Future<Output = Result<T, String>>>(
+    &'b self,
+    requested: Option<&'b str>,
+    cursor: bool,
+    mut run: impl FnMut(Option<&'b str>) -> F,
+  ) -> Result<T, Failure> {
+    let ids = self
       .services
       .iter()
-      .find(|s| requested.is_none_or(|id| s["id"] == id))
-      .and_then(|s| s["id"].as_str())
-      .map(str::to_owned)
-      .ok_or_else(|| "no enabled service for this extension tool".into())
+      .filter_map(|s| s["id"].as_str())
+      .filter(|id| requested.is_none_or(|s| s == *id))
+      .collect::<Vec<_>>();
+    if ids.is_empty() {
+      return Err("no enabled service for this extension tool".into());
+    }
+    if cursor {
+      return Ok(run(requested).await?);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+      let mut errors = Vec::new();
+      for id in ids {
+        match run(Some(id)).await {
+          Ok(v) => return Ok(v),
+          Err(e) => {
+            let owner = self.tools.slot.upgrade().ok_or("session is closed")?;
+            let app = owner.app.upgrade().ok_or("server is closed")?;
+            let accounts = app.get_service_accounts();
+            let cooling = match self.registration.permission {
+              Permission::WebFetch => app.fetch.pool_cooling(id, &accounts),
+              Permission::WebSearch => app.search.pool_cooling(id, &accounts),
+              _ => false,
+            };
+            errors.push(e);
+            if !cooling {
+              break;
+            }
+          }
+        }
+      }
+      Err(Failure::Rejected(errors.join("; ")))
+    })
+    .await
+    .map_err(|_| Failure::Rejected("web request exceeded the 120 second total budget".into()))?
   }
 }
 fn paid(error: crate::tool::paid_operation::Failure) -> Failure {
@@ -139,24 +176,20 @@ impl Host for Adapter<'_> {
     Box::pin(async move {
       self.require(Permission::WebFetch)?;
       let allowed: Vec<_> = self.services.iter().filter_map(|s| s["id"].as_str()).collect();
-      let provider = if request.cursor.as_deref().is_some_and(|v| !v.trim().is_empty()) {
-        request.service.as_deref()
-      } else {
-        request.service.as_deref().or_else(|| allowed.first().copied())
-      };
-      if allowed.is_empty() || provider.is_some_and(|p| !allowed.contains(&p)) {
-        return Err("no enabled service for this extension reader".into());
-      }
       let page = self
-        .tools
-        .web_fetch
-        .read(
-          request.url.as_deref(),
-          request.cursor.as_deref(),
-          request.refresh,
-          provider,
-          &allowed,
-          self.registration.extension,
+        .read_chain(
+          request.service.as_deref(),
+          request.cursor.as_deref().is_some_and(|s| !s.trim().is_empty()),
+          |provider| {
+            self.tools.web_fetch.read(
+              request.url.as_deref(),
+              request.cursor.as_deref(),
+              request.refresh,
+              provider,
+              &allowed,
+              self.registration.extension,
+            )
+          },
         )
         .await?;
       Ok(Report {
@@ -170,8 +203,11 @@ impl Host for Adapter<'_> {
     Box::pin(async move {
       self.require(Permission::WebSearch)?;
       query.model = self.model.map(str::to_owned);
-      let provider = self.select(service.as_deref())?;
-      Ok(self.tools.web_search.run(query, Some(provider)).await?)
+      self
+        .read_chain(service.as_deref(), false, |id| {
+          self.tools.web_search.run(query.clone(), id.map(str::to_owned))
+        })
+        .await
     })
   }
 }

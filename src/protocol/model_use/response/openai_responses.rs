@@ -30,7 +30,7 @@ pub fn decode(body: &Value) -> Result<Response, Error> {
     return Err(decode_in_band_error(body));
   }
   // The calls of a capped reply may be cut short, so they are not read at all.
-  let capped = decode_stop_reason(body, false) == StopReason::MaxOutputLengthExceeded;
+  let capped = decode_stop_reason(body, false, None) == StopReason::MaxOutputLengthExceeded;
   let mut messages: Vec<Message> = Vec::new();
   if let Some(output) = body.get("output").and_then(Value::as_array) {
     for item in output {
@@ -42,8 +42,9 @@ pub fn decode(body: &Value) -> Result<Response, Error> {
         }
         Some("message") => {
           let content = decode_message_content(item);
-          if !content.is_empty() {
-            messages.push(Message::Assistant { metadata: Default::default(), content });
+          let phase = item["phase"].as_str().map(str::to_owned);
+          if phase.is_some() || !content.is_empty() {
+            messages.push(Message::Assistant { phase, metadata: Default::default(), content });
           }
         }
         Some("function_call") if !capped => messages.push(decode_function_call(item)?),
@@ -54,7 +55,7 @@ pub fn decode(body: &Value) -> Result<Response, Error> {
   let has_tool_uses = messages.iter().any(|message| matches!(message, Message::ToolUse { .. }));
   Ok(Response {
     messages,
-    stop_reason: decode_stop_reason(body, has_tool_uses),
+    stop_reason: decode_stop_reason(body, has_tool_uses, None),
     usage: decode_usage(body),
     account_state: None,
   })
@@ -153,11 +154,17 @@ pub(crate) fn decode_compaction_payload(item: &Value) -> Result<(Option<String>,
 /// Maps a response's `status` (and, when it is `incomplete`, its reason); shared with the stream
 /// decoder, whose terminal event carries the same response. A completed response that made calls
 /// stopped for them.
-pub(crate) fn decode_stop_reason(body: &Value, has_tool_uses: bool) -> StopReason {
-  match body.get("status").and_then(Value::as_str) {
+pub(crate) fn decode_stop_reason(
+  body: &Value,
+  has_tool_uses: bool,
+  event_status: Option<&str>,
+) -> StopReason {
+  match body["status"].as_str().or(event_status) {
     Some("completed") => {
       if has_tool_uses {
         StopReason::ToolUse
+      } else if body["end_turn"].as_bool() == Some(false) {
+        StopReason::Continue
       } else {
         StopReason::Stop
       }

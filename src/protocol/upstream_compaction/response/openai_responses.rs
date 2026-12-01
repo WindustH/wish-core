@@ -70,15 +70,6 @@ pub fn decode(body: &Value) -> Result<UpstreamCompaction, Error> {
 /// One message item, or why it cannot become one of our messages.
 fn decode_message(item: &Value) -> Result<Message, String> {
   let role = item.get("role").and_then(Value::as_str).unwrap_or("");
-  let build: fn(Vec<ContentBlock>) -> Message = match role {
-    "user" => |content| Message::User { metadata: Default::default(), content },
-    "assistant" => |content| Message::Assistant { metadata: Default::default(), content },
-    "system" => |content| Message::System { metadata: Default::default(), content },
-    "developer" => {
-      |content| Message::Developer { metadata: Default::default(), fixed: Some(false), content }
-    }
-    other => return Err(format!("a `message` item with role `{other}` was dropped")),
-  };
   let content: Vec<ContentBlock> = item
     .get("content")
     .and_then(Value::as_array)
@@ -91,10 +82,20 @@ fn decode_message(item: &Value) -> Result<Message, String> {
       _ => None,
     })
     .collect();
-  if content.is_empty() {
+  if content.is_empty() && !(role == "assistant" && item["phase"].is_string()) {
     return Err(format!("a `message` item with role `{role}` carries no text and was dropped"));
   }
-  Ok(build(content))
+  Ok(match role {
+    "user" => Message::User { metadata: Default::default(), content },
+    "assistant" => Message::Assistant {
+      phase: item["phase"].as_str().map(str::to_owned),
+      metadata: Default::default(),
+      content,
+    },
+    "system" => Message::System { metadata: Default::default(), content },
+    "developer" => Message::Developer { metadata: Default::default(), fixed: Some(false), content },
+    other => return Err(format!("a `message` item with role `{other}` was dropped")),
+  })
 }
 
 /// One tool result: the call it answers, and its payload as it came.

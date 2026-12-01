@@ -137,6 +137,9 @@ impl Config {
         ));
       }
     }
+    for provider in self.providers.values() {
+      self.validate_provider_accounts(provider)?;
+    }
     self.proxy.validate()?;
     self.mcp.validate(&self.providers)?;
     let providers = self

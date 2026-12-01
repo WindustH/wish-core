@@ -1,4 +1,5 @@
 //! Application configuration and use cases. Server adapters call this layer.
+pub(crate) mod account_pool;
 pub(crate) mod accounts;
 pub(crate) mod app;
 pub(crate) mod archives;

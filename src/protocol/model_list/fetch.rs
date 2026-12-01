@@ -73,10 +73,11 @@ pub async fn fetch<T: Transport>(
   } else {
     Draft::get(build_page_query(protocol, query.cursor.as_deref(), query.page_size))
   };
-  let call = source
-    .to_endpoint(Some(&query.base_url), Some(&query.path))?
-    .beneath(headers)
-    .build_call(draft, credentials, now)?;
+  let mut endpoint = source.to_endpoint(Some(&query.base_url), Some(&query.path))?.beneath(headers);
+  if protocol == ModelListProtocol::OpenAiCodexModels {
+    endpoint = endpoint.without_headers(&crate::protocol::endpoint::codex::CONVERSATION_HEADERS);
+  }
+  let call = endpoint.build_call(draft, credentials, now)?;
   let reply = transport.execute(&call).await?;
   parse_page(protocol, &http_error::read_provider_json(reply, protocol.get_id())?)
 }

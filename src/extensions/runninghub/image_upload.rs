@@ -8,7 +8,7 @@ pub(crate) async fn references(
   transport: &(impl Transport + Sync),
   base: &str,
   credentials: &Credentials,
-) -> Result<Vec<ReferenceInput>, String> {
+) -> Result<Vec<ReferenceInput>, crate::extensions::shared::operation::Preparation> {
   let prepared = crate::utils::blocking::cpu(move || {
     let mut total = 0usize;
     images

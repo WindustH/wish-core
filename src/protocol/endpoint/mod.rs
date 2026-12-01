@@ -31,6 +31,7 @@ mod multipart;
 pub(crate) use multipart::multipart_file;
 
 pub mod antigravity;
+pub(crate) mod codex;
 pub mod codex_oauth;
 pub mod copilot_oauth;
 pub mod google_oauth;
@@ -198,6 +199,11 @@ impl Endpoint {
   /// Adds one static header. A repeated name replaces the earlier value, case-insensitively.
   pub fn with_header(mut self, name: &str, value: &str) -> Self {
     insert_header(&mut self.headers, name, value);
+    self
+  }
+
+  pub(crate) fn without_headers(mut self, names: &[&str]) -> Self {
+    self.headers.retain(|(key, _)| !names.iter().any(|name| key.eq_ignore_ascii_case(name)));
     self
   }
 

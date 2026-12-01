@@ -26,3 +26,23 @@ impl From<&str> for Failure {
     Self::Rejected(v.into())
   }
 }
+
+/// Typed pre-submission failures; never infer account errors from user/provider text.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Preparation(pub crate::protocol::error::Error);
+impl From<String> for Preparation {
+  fn from(s: String) -> Self {
+    Self(crate::protocol::error::Error::Build(s))
+  }
+}
+impl From<&str> for Preparation {
+  fn from(s: &str) -> Self {
+    s.to_owned().into()
+  }
+}
+impl From<crate::protocol::error::Error> for Preparation {
+  fn from(e: crate::protocol::error::Error) -> Self {
+    Self(e)
+  }
+}

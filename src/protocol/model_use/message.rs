@@ -70,6 +70,9 @@ pub enum Message {
   },
   /// A message the model produced.
   Assistant {
+    /// OpenAI Responses message phase, replayed verbatim on that wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<String>,
     /// Application-owned data; never sent to the model.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     metadata: Value,

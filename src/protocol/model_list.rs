@@ -65,9 +65,11 @@ pub struct Model {
   pub max_output_tokens: Option<u64>,
   /// Whether the service declares thinking support.
   pub supports_reasoning: Option<bool>,
+  /// Accepted reasoning levels in catalog order, including an explicitly empty list.
+  pub reasoning_efforts: Option<Vec<String>>,
   /// Callable deployments for one model's reasoning modes, when the service splits them.
   pub reasoning_variants: std::collections::BTreeMap<String, String>,
-  /// Default mode among those deployments.
+  /// Default reasoning level reported by the service.
   pub default_reasoning_effort: Option<String>,
 }
 
@@ -82,6 +84,7 @@ impl Model {
       context_window: None,
       max_output_tokens: None,
       supports_reasoning: None,
+      reasoning_efforts: None,
       reasoning_variants: Default::default(),
       default_reasoning_effort: None,
     }

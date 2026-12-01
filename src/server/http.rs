@@ -83,12 +83,18 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route(
       "/image-presets",
       get(|| async {
-        Json(serde_json::json!({"presets": crate::application::image_generation::presets()}))
+        Json(serde_json::json!({"extension_account_pools":true,"presets": crate::application::image_generation::presets()}))
       }),
     )
     .route("/fetch-presets", get(|| async { Json(crate::application::fetch::presets()) }))
     .route("/fetch/providers", get(search::fetch_list))
     .route("/fetch/providers/{id}/check", post(search::fetch_check))
+    .route("/image-generation", get(search::images))
+    .route("/video-generation", get(search::videos))
+    .route("/audio-generation", get(search::audio))
+    .route("/audio-transcription", get(search::asr))
+    .route("/search", get(search::list))
+    .route("/fetch", get(search::fetch_list))
     .route("/search/providers", get(search::list))
     .route("/search/providers/{id}/check", post(search::check))
     .route("/providers", get(providers::list))
@@ -121,6 +127,8 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route("/conversations/move", post(folders::move_entries))
     .route("/conversations/pin", post(folders::pin))
     .route("/folders", get(folders::list).post(folders::create))
+    .route("/folders/{id}/preview", get(folders::preview))
+    .route("/folders/{id}/archive", post(folders::archive))
     .route("/folders/{id}", patch(folders::rename).delete(folders::delete))
     .route("/sessions/{id}/generate-name", post(naming::generate))
     .route("/sessions/{id}/fork", post(manage::fork))
@@ -158,7 +166,7 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route(
       "/media-presets",
       get(|| async {
-        Json(serde_json::json!({"presets": crate::application::media_generation::presets()}))
+        Json(serde_json::json!({"extension_account_pools":true,"presets": crate::application::media_generation::presets()}))
       }),
     )
     .route("/sessions/{id}/blobs/{blob}", get(content::download).delete(content::delete))

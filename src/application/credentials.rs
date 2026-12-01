@@ -41,7 +41,12 @@ async fn save_credentials_if_current(
     let account_id = id
       .strip_prefix("account:")
       .map(str::to_owned)
-      .or_else(|| next.providers.get(id).and_then(|p| p.credential_id.clone()))
+      .or_else(|| {
+        next
+          .providers
+          .get(id)
+          .and_then(|p| p.effective_credential_ids().first().map(|id| (*id).to_owned()))
+      })
       .ok_or_else(ApplicationError::not_found)?;
     let account = next.accounts.get_mut(&account_id).ok_or_else(ApplicationError::not_found)?;
     if account.get_renewal().is_none() {

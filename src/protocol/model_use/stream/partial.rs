@@ -301,6 +301,7 @@ fn classify_block(
   match block.kind {
     BlockKind::Text => (
       PartialContent::Message(Message::Assistant {
+        phase: block.phase,
         metadata: Default::default(),
         content: vec![ContentBlock::Text { text: block.text }],
       }),

@@ -214,10 +214,13 @@ impl ManagementStore {
   /// samples keep their detail longest. Returns how many samples merged away.
   pub fn merge_stream_samples(&self) -> Result<u64, RepositoryError> {
     let limit = self.sample_limit.load(Ordering::Relaxed);
+    if limit == 0 {
+      return Ok(0);
+    }
     let mut db = self.lock()?;
     let count =
       db.query_row("SELECT count(*) FROM stream_samples", [], |row| row.get::<_, i64>(0))?;
-    if limit == 0 || count as u64 <= limit {
+    if count as u64 <= limit {
       return Ok(0);
     }
     let target = limit - limit / 10;

@@ -47,16 +47,22 @@ pub(super) struct State {
 }
 pub struct PreparedMedia(State);
 pub struct MediaHub {
+  pub(super) pools: crate::application::account_pool::ExtensionPools,
   pub(super) state: RwLock<Arc<State>>,
   pub(super) permits: tokio::sync::Semaphore,
   pub(super) status_permits: tokio::sync::Semaphore,
   pub(super) download_permits: tokio::sync::Semaphore,
-  // Only live requests retain a per-job lock; unrelated jobs never share a lock.
+  // Job paths serialize recovery. A session directory lock serializes new job reservations.
   locks: crate::extensions::shared::jobs::JobLocks,
 }
 impl MediaHub {
-  pub fn new(config: &MediaConfig, proxy: &ProxyConfig) -> Self {
+  pub fn new(
+    config: &MediaConfig,
+    proxy: &ProxyConfig,
+    pools: crate::application::account_pool::ExtensionPools,
+  ) -> Self {
     Self {
+      pools,
       state: RwLock::new(Arc::new(State {
         config: config.clone(),
         proxy: proxy.clone(),
@@ -77,6 +83,25 @@ impl MediaHub {
   }
   pub fn apply(&self, prepared: PreparedMedia) {
     *self.state.write().unwrap() = Arc::new(prepared.0);
+  }
+  pub(super) fn describe(&self, category: &str, accounts: &AccountRegistry) -> Value {
+    let state = self.state.read().unwrap();
+    let providers = state
+      .config
+      .providers
+      .iter()
+      .map(|(id, p)| {
+        let mut row = json!({"id":id,"preset":p.preset,"enabled":p.enabled,"model":p.model});
+        self.pools.describe(
+          &mut row,
+          p.effective_credential_ids(),
+          format!("media:{category}:{}:{}", p.preset, p.model),
+          accounts,
+        );
+        row
+      })
+      .collect::<Vec<_>>();
+    json!({"providers":providers})
   }
   pub fn provider_catalog(&self, accounts: &AccountRegistry) -> Catalog {
     let state = self.state.read().unwrap();
@@ -104,9 +129,7 @@ impl MediaHub {
             video: spec.protocol.video_capabilities(&p.model),
             enabled: p.enabled,
             available: p.enabled
-              && accounts
-                .get(&format!("account:{}", p.credential_id))
-                .is_some_and(|a| spec.protocol.credentials_ready(a.client.get_credentials())),
+              && p.ready_account(accounts, |c| spec.protocol.credentials_ready(c)),
           })
         })
         .collect(),

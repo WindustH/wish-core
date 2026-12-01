@@ -129,7 +129,7 @@ impl StreamDecoder {
 fn append_block_completions(events: Vec<StreamEvent>) -> Vec<StreamEvent> {
   let normal = !events.iter().any(|event| {
     matches!(event,
-    StreamEvent::Stop(reason) if !matches!(reason, StopReason::Stop | StopReason::ToolUse))
+    StreamEvent::Stop(reason) if !matches!(reason, StopReason::Stop | StopReason::Continue | StopReason::ToolUse))
   });
   let mut out = Vec::with_capacity(events.len());
   for event in events {
@@ -166,6 +166,8 @@ pub enum StreamEvent {
   InputTokens { tokens: u64 },
   /// A block opened at `index`; deltas for it may follow.
   BlockStart { index: u32, kind: BlockKind },
+  /// Phase of a Responses assistant item. Its final snapshot may supply this after block end.
+  AssistantPhase { index: u32, phase: String },
   /// Text appended to a text block.
   TextDelta { index: u32, delta: String },
   /// Replayable reasoning text appended to a reasoning block.
@@ -219,6 +221,7 @@ struct Block {
   closed: bool,
   complete: bool,
   text: String,
+  phase: Option<String>,
   plaintext: String,
   display: Option<String>,
   signature: String,
@@ -236,6 +239,7 @@ impl Block {
       closed: false,
       complete: false,
       text: String::new(),
+      phase: None,
       plaintext: String::new(),
       display: None,
       signature: String::new(),
@@ -314,6 +318,15 @@ impl StreamAccumulator {
       }
       StreamEvent::Recovering { .. } | StreamEvent::InputTokens { .. } => Ok(()),
       StreamEvent::BlockStart { index, kind } => self.open(index, kind),
+      StreamEvent::AssistantPhase { index, phase } => {
+        let block = self
+          .blocks
+          .get_mut(&index)
+          .filter(|block| block.kind == BlockKind::Text)
+          .ok_or_else(|| build_violation_error("assistant phase without a text block"))?;
+        block.phase = Some(phase);
+        Ok(())
+      }
       StreamEvent::TextDelta { index, delta } => {
         self.get_block_mut(index, BlockKind::Text)?.text.push_str(&delta);
         Ok(())
@@ -408,10 +421,11 @@ impl StreamAccumulator {
       }
       match block.kind {
         BlockKind::Text => match messages.last_mut() {
-          Some(Message::Assistant { content, .. }) => {
+          Some(Message::Assistant { content, phase: None, .. }) if block.phase.is_none() => {
             content.push(ContentBlock::Text { text: block.text });
           }
           _ => messages.push(Message::Assistant {
+            phase: block.phase,
             metadata: Default::default(),
             content: vec![ContentBlock::Text { text: block.text }],
           }),

@@ -41,10 +41,15 @@ pub async fn search<T: Transport>(
     find_source(protocol).to_endpoint(base_url, None)?.build_call(draft, credentials, now)?;
   let reply = transport.execute(&call).await?;
   if let Some(error) = protocol.explain_refusal(reply.status) {
-    return Err(error);
+    return Err(error.with_retry_after(reply.get_retry_after_ms()));
   }
+  let delay = reply.get_retry_after_ms();
   let body = http_error::read_provider_json(reply, protocol.get_id())?;
-  Ok(apply_local_filters(protocol, query, protocol.parse_body(&body)?))
+  Ok(apply_local_filters(
+    protocol,
+    query,
+    protocol.parse_body(&body).map_err(|e| e.with_retry_after(delay))?,
+  ))
 }
 
 /// Applies what the service could not be trusted with: the domain filters, the limit, and one

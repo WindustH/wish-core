@@ -134,12 +134,6 @@ impl MediaHub {
       self.advance(&mut job, &path, directory, accounts, &state).await?;
       return Ok(job.view());
     }
-    if action != "run" {
-      return Err("action must be run, status, list_jobs or list_providers".into());
-    }
-    if request.job_id.is_some() {
-      return Err("run does not accept job_id; use status to resume a job".into());
-    }
     if video && request.kind.is_some_and(|kind| kind != MediaKind::Video) {
       return Err("video_generate requires video kind".into());
     }
@@ -193,18 +187,16 @@ impl MediaHub {
                 && preset(&p.preset).is_ok_and(|s| {
                   s.kind == kind
                     && super::preflight::prepare(&request, p, s.protocol, kind, mode).is_ok()
-                    && accounts
-                      .get(&format!("account:{}", p.credential_id))
-                      .is_some_and(|a| s.protocol.credentials_ready(a.client.get_credentials()))
+                    && p.ready_account(accounts, |c| s.protocol.credentials_ready(c))
                     && (!video
                       || (s.protocol.video_capabilities(&p.model).is_some_and(|caps| {
                         request.inputs.iter().all(|input| {
                           input.blob_id.as_ref().is_none_or(|id| {
                             caps.blob_inputs.iter().any(|kind| kind == input.role.media_type())
-                              || sources
-                                .get(*service_id)
-                                .and_then(|urls| urls.get(id))
-                                .is_some_and(|url| url.starts_with("https://"))
+                              || sources.iter().any(|((svc, _), urls)| {
+                                svc == *service_id
+                                  && urls.get(id).is_some_and(|url| url.starts_with("https://"))
+                              })
                           })
                         })
                       })))
@@ -228,63 +220,90 @@ impl MediaHub {
     if spec.kind != kind {
       return Err("selected provider does not support this media kind".into());
     }
-    let (options, mut route, mut draft) =
-      super::preflight::prepare(&request, &service, spec.protocol, kind, mode)?;
-    let prompt = request.prompt.as_deref().unwrap_or("");
-    let account = accounts
-      .get(&format!("account:{}", service.credential_id))
-      .ok_or("media account unavailable")?;
-    let credentials = account.client.get_credentials();
-    if !spec.protocol.credentials_ready(credentials) {
-      return Err("media account lacks required credentials".into());
-    }
     let _permit = self.permits.acquire().await.map_err(|e| e.to_string())?;
-    let timed_audio = spec.protocol.0.buffered_audio(&options);
-    let buffered_audio =
-      timed_audio || request.plan.as_ref().is_some_and(|plan| plan.buffered_audio());
-    if video && !request.inputs.is_empty() {
-      let inputs = super::inputs::resolve(
-        &request.inputs,
-        directory,
-        sources.get(selected),
-        &service,
-        spec,
-        credentials,
-        &state,
+    let category = if video { "video" } else { "audio" };
+    let service = &service;
+    let sources = &sources;
+    let request_ref = &request;
+    let state_ref = &state;
+    let (service, call, timed_audio, buffered_audio) = self
+      .pools
+      .route(
+        "media",
+        &format!("{category}:{selected}"),
+        format!("media:{category}:{}:{}", service.preset, service.model),
+        service.effective_credential_ids(),
+        accounts,
+        |a| spec.protocol.credentials_ready(a.client.get_credentials()),
+        |slot, _| async move {
+          use crate::protocol::error::Error;
+          let (account_id, account) =
+            slot.ok_or_else(|| Error::Build("media account unavailable".into()))?;
+          let credentials = account.client.get_credentials();
+          let mut service = service.clone();
+          service.credential_id = Some(account_id.into());
+          service.credential_ids.clear();
+          let request = request_ref;
+          let state = state_ref;
+          let (options, mut route, mut draft) =
+            super::preflight::prepare(&request, &service, spec.protocol, kind, mode)
+              .map_err(Error::Build)?;
+          let prompt = request.prompt.as_deref().unwrap_or("");
+          if !spec.protocol.credentials_ready(credentials) {
+            return Err(Error::Build("media account lacks required credentials".into()));
+          }
+          let timed_audio = spec.protocol.0.buffered_audio(&options);
+          let buffered_audio =
+            timed_audio || request.plan.as_ref().is_some_and(|plan| plan.buffered_audio());
+          if video && !request.inputs.is_empty() {
+            let inputs = super::inputs::resolve(
+              &request.inputs,
+              directory,
+              sources.get(&(selected.into(), account_id.into())),
+              &service,
+              spec,
+              credentials,
+              &state,
+            )
+            .await
+            .map_err(|e| e.0)?;
+            let protocol = spec.protocol;
+            let model = service.model.clone();
+            let prompt = prompt.to_owned();
+            let modify_mode = request.modify_mode.clone();
+            let plan = request.plan.clone();
+            let defaults = service.parameters.clone();
+            (route, draft) = crate::utils::blocking::cpu(move || {
+              if let Some(plan) = plan {
+                plan.build(&crate::extensions::media_runtime::PlanContext {
+                  model: &model,
+                  prompt: &prompt,
+                  defaults: &defaults,
+                  parameters: &options,
+                  inputs: &inputs,
+                })
+              } else {
+                protocol.video_submission(
+                  &model,
+                  &prompt,
+                  mode,
+                  &options,
+                  &inputs,
+                  modify_mode.as_deref(),
+                )
+              }
+            })
+            .await
+            .map_err(|e| Error::Build(e.to_string()))??;
+          }
+          let base =
+            service.base_url.as_deref().filter(|v| !v.is_empty()).unwrap_or(&spec.base_url);
+          let call = spec.protocol.call(base, &route, credentials, draft)?;
+          Ok((service, call, timed_audio, buffered_audio))
+        },
       )
-      .await?;
-      let protocol = spec.protocol;
-      let model = service.model.clone();
-      let prompt = prompt.to_owned();
-      let modify_mode = request.modify_mode.clone();
-      let plan = request.plan.clone();
-      let defaults = service.parameters.clone();
-      (route, draft) = crate::utils::blocking::cpu(move || {
-        if let Some(plan) = plan {
-          plan.build(&crate::extensions::media_runtime::PlanContext {
-            model: &model,
-            prompt: &prompt,
-            defaults: &defaults,
-            parameters: &options,
-            inputs: &inputs,
-          })
-        } else {
-          protocol.video_submission(
-            &model,
-            &prompt,
-            mode,
-            &options,
-            &inputs,
-            modify_mode.as_deref(),
-          )
-        }
-      })
       .await
-      .map_err(|e| e.to_string())?
       .map_err(|e| e.to_string())?;
-    }
-    let base = service.base_url.as_deref().filter(|v| !v.is_empty()).unwrap_or(&spec.base_url);
-    let call = spec.protocol.call(base, &route, credentials, draft).map_err(|e| e.to_string())?;
     let transport = state.transport(service.proxy_enabled, TransferProfile::Artifact)?;
     let now = crate::utils::time::unix_seconds();
     let mut job = Job {
@@ -305,23 +324,7 @@ impl MediaHub {
       error: None,
       next_poll_at: 0,
     };
-    tokio::fs::create_dir_all(&jobs).await.map_err(|e| e.to_string())?;
-    let mut entries = tokio::fs::read_dir(&jobs).await.map_err(|e| e.to_string())?;
-    let mut count = 0;
-    while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
-      if entry.path().extension().is_some_and(|s| s == "json") {
-        let Ok(old) = read_job::<Job>(&entry.path()).await else {
-          continue;
-        };
-        if matches!(old.phase, Phase::Submitting | Phase::Running | Phase::Downloading) {
-          count += 1;
-        }
-      }
-    }
-    if count >= 256 {
-      return Err("session active media job limit (256) reached".into());
-    }
-    save_job(&path, &mut job).await?;
+    self.reserve_job(&jobs, &path, &mut job).await?;
     // Once recorded as submitting, cancellation/restart cannot cause automatic resubmission.
     let result = async {
       if video {
@@ -403,6 +406,29 @@ impl MediaHub {
     }
     Ok(job.view())
   }
+
+  async fn reserve_job(&self, directory: &Path, path: &Path, job: &mut Job) -> Result<(), String> {
+    // Count and register under one session lock. Network calls only start after it is released.
+    let _admission = self.locks.lock(directory).await;
+    tokio::fs::create_dir_all(directory).await.map_err(|e| e.to_string())?;
+    let mut entries = tokio::fs::read_dir(directory).await.map_err(|e| e.to_string())?;
+    let mut active = 0;
+    while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
+      let path = entry.path();
+      if path.extension().is_none_or(|ext| ext != "json") {
+        continue;
+      }
+      let Ok(existing) = read_job::<Job>(&path).await else { continue };
+      if matches!(existing.phase, Phase::Submitting | Phase::Running | Phase::Downloading) {
+        active += 1;
+        if active >= 256 {
+          return Err("session active media job limit (256) reached".into());
+        }
+      }
+    }
+    save_job(path, job).await
+  }
+
   async fn advance(
     &self,
     job: &mut Job,
@@ -431,8 +457,10 @@ impl MediaHub {
     {
       let _status = self.status_permits.acquire().await.map_err(|e| e.to_string())?;
       let spec = preset(&job.service.preset).map_err(|e| e.to_string())?;
+      let account_id =
+        job.service.credential_id.as_deref().ok_or("media job has no bound account")?;
       let credentials = accounts
-        .get(&format!("account:{}", job.service.credential_id))
+        .get(&format!("account:{account_id}"))
         .ok_or("media account unavailable; restore it to continue the existing job")?
         .client
         .get_credentials();
@@ -591,8 +619,8 @@ async fn source_urls(
   request: &Request,
   scope: &Scope,
   config: &MediaConfig,
-) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
-  let mut sources = BTreeMap::<String, BTreeMap<String, String>>::new();
+) -> Result<BTreeMap<(String, String), BTreeMap<String, String>>, String> {
+  let mut sources = BTreeMap::<(String, String), BTreeMap<String, String>>::new();
   if !request.inputs.iter().any(|input| input.blob_id.is_some()) {
     return Ok(sources);
   }
@@ -634,9 +662,10 @@ async fn source_urls(
     }
     let Ok(job) = read_job::<Job>(&entry.path()).await else { continue };
     let Some(url) = job.asset_url.filter(|_| job.phase == Phase::Succeeded) else { continue };
+    let Some(account_id) = job.service.credential_id.as_deref() else { continue };
     for &(id, service, model, ref blobs) in &wanted {
       if job.service.preset != service.preset
-        || job.service.credential_id != service.credential_id
+        || !service.uses_account(account_id)
         || job.service.base_url != service.base_url
         || &job.service.model != model
       {
@@ -645,7 +674,7 @@ async fn source_urls(
       for artifact in &job.artifacts {
         if blobs.contains(artifact.id.as_str()) {
           sources
-            .entry(id.clone())
+            .entry((id.clone(), account_id.into()))
             .or_default()
             .entry(artifact.id.clone())
             .or_insert_with(|| url.clone());

@@ -10,7 +10,10 @@ pub struct MediaConfig {
 #[serde(deny_unknown_fields)]
 pub struct MediaProvider {
   pub preset: String,
-  pub credential_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub credential_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub credential_ids: Vec<String>,
   pub model: String,
   #[serde(default)]
   pub base_url: Option<String>,
@@ -21,6 +24,8 @@ pub struct MediaProvider {
   #[serde(default)]
   pub parameters: Parameters,
 }
+crate::application::accounts::binding!(MediaProvider, "media provider");
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MediaPreset {
   pub id: String,
@@ -94,17 +99,21 @@ impl MediaConfig {
       {
         return Err(ApplicationError::invalid("provider belongs to a different media category"));
       }
-      let account = accounts
-        .get(&p.credential_id)
-        .ok_or_else(|| ApplicationError::invalid("media service requires an account"))?;
-      if account
-        .preset
-        .as_deref()
-        .is_some_and(|p| !spec.account_presets.iter().any(|allowed| allowed == p))
-      {
-        return Err(ApplicationError::invalid(
-          "account type is incompatible with this media provider",
-        ));
+      let ids = p.validate_binding(accounts)?;
+      if ids.is_empty() {
+        return Err(ApplicationError::invalid("media service requires an account"));
+      }
+      for id in ids {
+        let account = &accounts[id];
+        if account
+          .preset
+          .as_deref()
+          .is_some_and(|p| !spec.account_presets.iter().any(|allowed| allowed == p))
+        {
+          return Err(ApplicationError::invalid(
+            "account type is incompatible with this media provider",
+          ));
+        }
       }
       let base = p.base_url.as_deref().filter(|v| !v.is_empty()).unwrap_or(&spec.base_url);
       crate::extensions::shared::urls::validate_base_url(base)?;

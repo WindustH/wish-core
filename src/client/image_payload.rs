@@ -71,9 +71,11 @@ impl<'a> Images<'a> {
           Message::User { content: blocks, metadata } => {
             Message::User { content: content(blocks)?, metadata: metadata.clone() }
           }
-          Message::Assistant { content: blocks, metadata } => {
-            Message::Assistant { content: content(blocks)?, metadata: metadata.clone() }
-          }
+          Message::Assistant { content: blocks, phase, metadata } => Message::Assistant {
+            content: content(blocks)?,
+            phase: phase.clone(),
+            metadata: metadata.clone(),
+          },
           Message::System { content: blocks, metadata } => {
             Message::System { content: content(blocks)?, metadata: metadata.clone() }
           }
