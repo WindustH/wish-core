@@ -69,7 +69,8 @@ pub struct ClientConnection {
 }
 impl ClientConnection {
   pub async fn attach(slot: Arc<SessionSlot>) -> Result<Self> {
-    let _publication = slot.blob_publication.clone().read_owned().await;
+    let _publication = slot.publication().await?;
+    let _admission = slot.admit()?;
     let Room { client, enabled, .. } = &slot.tools.browser;
     let mut guard = client.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     slot.require_live()?;

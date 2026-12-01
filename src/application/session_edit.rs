@@ -176,11 +176,41 @@ pub(super) struct ReleaseTarget {
   pub parent_id: Option<String>,
   pub journal: PendingRelease,
   pub idle: Option<OwnedMutexGuard<Session>>,
+  _admission: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
   _publication: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
   _edit: Option<OwnedMutexGuard<()>>,
   _opening: OwnedMutexGuard<()>,
   _draft: OwnedMutexGuard<()>,
 }
+fn busy_tools() -> ApplicationError {
+  ApplicationError::conflict(
+    "close the terminal or browser and wait for running tools before archiving",
+  )
+}
+fn check_tools_idle(slot: &SessionSlot) -> Result<(), ApplicationError> {
+  if slot.tools.background.is_active()
+    || !slot.tools.browser.can_unload()
+    || slot.tools.tasks().is_some_and(|tasks| tasks.has_live_processes())
+  {
+    Err(busy_tools())
+  } else {
+    Ok(())
+  }
+}
+
+/// All members are prepared in ID order with their opening/edit/idle/publication locks.
+/// Close admission without waiting for a tool, then recheck anything started since prepare.
+/// Each target owns the guard through commit and cleanup, including error unwinding.
+pub(super) fn seal_release(targets: &mut [ReleaseTarget]) -> Result<(), ApplicationError> {
+  for target in targets {
+    if let Some(slot) = &target.slot {
+      target._admission = Some(slot.admission.clone().try_write_owned().map_err(|_| busy_tools())?);
+      check_tools_idle(slot)?;
+    }
+  }
+  Ok(())
+}
+
 pub(super) async fn prepare_release(
   app: &Arc<App>,
   id: &str,
@@ -205,14 +235,8 @@ pub(super) async fn prepare_release(
         .try_write_owned()
         .map_err(|_| ApplicationError::conflict("files are being added to this session"))?,
     );
-    if protect_tools
-      && (slot.tools.background.is_active()
-        || !slot.tools.browser.can_unload()
-        || slot.tools.tasks().is_some_and(|tasks| tasks.has_live_processes()))
-    {
-      return Err(ApplicationError::conflict(
-        "close the terminal or browser and wait for running tools before archiving",
-      ));
+    if protect_tools {
+      check_tools_idle(slot)?;
     }
   }
   let db = app.management.clone();
@@ -233,6 +257,7 @@ pub(super) async fn prepare_release(
     record,
     journal: PendingRelease { temp_dir: temp, archive_id: None },
     idle,
+    _admission: None,
     _publication: publication,
     _edit,
     _opening,

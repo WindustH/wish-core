@@ -73,6 +73,7 @@ impl TaskManager {
     &self,
     request: super::TerminalRequest,
     settings: super::TerminalSettings,
+    admission: impl Send + 'static,
   ) -> Result<Value, TaskError> {
     use super::TerminalRequest;
     let gate = if matches!(
@@ -84,33 +85,35 @@ impl TaskManager {
       None
     };
     if let TerminalRequest::Start { cols, rows } = request {
-      let manager = self.clone();
-      return crate::utils::blocking::io(move || {
-        let _gate = gate;
-        {
-          let registry = manager.lock_registry()?;
-          if registry.closed {
-            return Err(TaskError::Closed);
-          }
-          if let Some(terminal) = &registry.terminal
-            && terminal.running()
-          {
-            return Ok(json!({"terminal":terminal.snapshot()}));
-          }
-        }
-        let terminal =
-          super::terminal::Terminal::start(&manager.inner.config, &settings, cols, rows)?;
-        let mut registry = manager.lock_registry()?;
+      {
+        let registry = self.lock_registry()?;
         if registry.closed {
-          terminal.kill();
           return Err(TaskError::Closed);
         }
-        let snapshot = terminal.snapshot();
-        registry.terminal = Some(terminal);
-        Ok(json!({"terminal": snapshot}))
+        if let Some(terminal) = &registry.terminal
+          && terminal.running()
+        {
+          return Ok(json!({"terminal": terminal.snapshot()}));
+        }
+      }
+      let manager = self.clone();
+      // A blocking spawn can outlive its caller. Return the new PTY and both leases as
+      // one handoff. Only a still-live caller can install it; if abandoned, Terminal's
+      // drop closes the unpublished PTY before the leases are released.
+      let (terminal, _gates) = crate::utils::blocking::io(move || {
+        let terminal =
+          super::terminal::Terminal::start(&manager.inner.config, &settings, cols, rows)?;
+        Ok::<_, TaskError>((terminal, (gate, admission)))
       })
       .await
-      .map_err(|error| io::Error::other(error.to_string()))?;
+      .map_err(|error| io::Error::other(error.to_string()))??;
+      let mut registry = self.lock_registry()?;
+      if registry.closed {
+        return Err(TaskError::Closed);
+      }
+      let snapshot = terminal.snapshot();
+      registry.terminal = Some(terminal);
+      return Ok(json!({"terminal": snapshot}));
     }
     let terminal = self.lock_registry()?.terminal.clone();
     if matches!(request, TerminalRequest::State) {

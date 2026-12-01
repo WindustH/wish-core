@@ -18,6 +18,24 @@ pub enum TaskRequest {
   Remove { task_id: String },
   Execute { operation: TaskOperation },
 }
+impl TaskRequest {
+  fn launches(&self) -> bool {
+    matches!(self, Self::Execute { operation: TaskOperation::Start { .. } })
+  }
+  async fn admit_start(
+    &self,
+    slot: &Arc<SessionSlot>,
+  ) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>, ApplicationError> {
+    if !self.launches() {
+      return Ok(None);
+    }
+    slot.check_admission()?;
+    if slot.get_descriptor().tools.shell {
+      slot.ensure_working_directory().await?;
+    }
+    Ok(Some(slot.admit()?))
+  }
+}
 /// The same safe defaults and actionable errors apply to tools and HTTP/CLI calls.
 pub fn parse_request(arguments: &Value) -> Result<TaskRequest, ApplicationError> {
   let invalid = |reason: String| {
@@ -53,13 +71,14 @@ pub async fn as_session(
   request: TaskRequest,
 ) -> Result<Value, ApplicationError> {
   let slot = bridge_access::authenticate_session(&app, &id, token).await?;
+  let _admission = request.admit_start(&slot).await?;
   let call = crate::session::ToolCall {
     call_id: uuid::Uuid::new_v4().to_string(),
     name: "task".into(),
     arguments: serde_json::to_value(&request).map_err(ApplicationError::internal)?,
   };
   let trace = super::command_trace::CommandTrace::start(&app, slot.clone(), call).await?;
-  let result = execute(&app, slot, request, false).await;
+  let result = execute_admitted(&app, slot, request, false).await;
   let outcome = match &result {
     Ok(output) => ToolOutcome::Success(output.clone()),
     Err(error) => ToolOutcome::Failed(error.to_string()),
@@ -81,15 +100,19 @@ pub(crate) async fn execute(
   request: TaskRequest,
   user_request: bool,
 ) -> Result<Value, ApplicationError> {
+  let _admission = request.admit_start(&slot).await?;
+  execute_admitted(app, slot, request, user_request).await
+}
+async fn execute_admitted(
+  app: &Arc<App>,
+  slot: Arc<SessionSlot>,
+  request: TaskRequest,
+  user_request: bool,
+) -> Result<Value, ApplicationError> {
   app.lifecycle.require_open()?;
   slot.require_live()?;
-  let launches =
-    matches!(&request, TaskRequest::Execute { operation: TaskOperation::Start { .. } });
-  if !slot.get_descriptor().tools.shell && (!user_request || launches) {
+  if !slot.get_descriptor().tools.shell && (!user_request || request.launches()) {
     return Err(ApplicationError::conflict("shell is disabled for this session"));
-  }
-  if launches {
-    slot.ensure_working_directory().await?;
   }
   let shell = slot.tools.task_manager().await?;
   let epoch = slot.get_schedule_epoch();

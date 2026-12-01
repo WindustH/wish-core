@@ -66,6 +66,12 @@ pub async fn execute(
   };
   let call =
     ToolCall { call_id: uuid::Uuid::new_v4().to_string(), name: specification.name, arguments };
+  slot.check_admission()?;
+  // Independent extension commands can write media or fetch captures without a model run.
+  // Browser launches take their lease at the instance registry; blob commands use publication.
+  let _admission = (!matches!(capability, Capability::Browser | Capability::Blob))
+    .then(|| slot.admit())
+    .transpose()?;
   let trace = super::command_trace::CommandTrace::start(&app, slot.clone(), call.clone()).await?;
   let control = ExecutionControl::new();
   let _cancel = control.cancel_on_drop();

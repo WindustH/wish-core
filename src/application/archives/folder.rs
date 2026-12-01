@@ -4,7 +4,7 @@ use super::{App, Error, Include, Writer, blocking};
 use crate::application::{
   error::package_work,
   session::SessionSlot,
-  session_edit::{ReleaseTarget, finish_target, prepare_release},
+  session_edit::{ReleaseTarget, finish_target, prepare_release, seal_release},
 };
 use crate::storage::management::FolderTree;
 use serde_json::{Value, json};
@@ -56,6 +56,7 @@ async fn release_tree(
     })?;
     targets.push(target);
   }
+  seal_release(&mut targets)?;
   let worker = app.clone();
   let (result, targets) = package_work(archive, move || {
     let result = commit_tree(&worker, &tree, &mut targets, archive)?;

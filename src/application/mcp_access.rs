@@ -12,11 +12,16 @@ use std::sync::Arc;
 
 /// The session a bridge request speaks for, when its MCP switch is on, and the providers as they
 /// stand.
+struct AdmittedCaller {
+  caller: Caller,
+  providers: Providers,
+  _admission: tokio::sync::OwnedRwLockReadGuard<()>,
+}
 async fn authenticate_bridge_caller(
   app: &Arc<App>,
   id: &str,
   token: Option<&str>,
-) -> Result<(Caller, Providers), ApplicationError> {
+) -> Result<AdmittedCaller, ApplicationError> {
   let slot = bridge::authenticate_session(app, id, token).await?;
   // Said to the model through the command's output, so it knows why and who can change it.
   let descriptor = slot.get_descriptor();
@@ -25,7 +30,11 @@ async fn authenticate_bridge_caller(
       "MCP is disabled for this session. The user can enable it in the session's settings.",
     ));
   }
-  Ok((Caller { session: descriptor.id, cwd: descriptor.cwd }, app.get_providers()))
+  Ok(AdmittedCaller {
+    caller: Caller { session: descriptor.id, cwd: descriptor.cwd },
+    providers: app.get_providers(),
+    _admission: slot.admit()?,
+  })
 }
 
 #[derive(Deserialize)]
@@ -38,8 +47,8 @@ pub async fn servers(
   query: ServersQuery,
   token: Option<&str>,
 ) -> Result<Value, ApplicationError> {
-  let (caller, providers) = authenticate_bridge_caller(&app, &id, token).await?;
-  Ok(json!(app.mcp.list(&caller, &providers, query.server.as_deref()).await?))
+  let admitted = authenticate_bridge_caller(&app, &id, token).await?;
+  Ok(json!(app.mcp.list(&admitted.caller, &admitted.providers, query.server.as_deref()).await?))
 }
 
 #[derive(Deserialize)]
@@ -53,8 +62,13 @@ pub async fn tool(
   query: ToolQuery,
   token: Option<&str>,
 ) -> Result<Value, ApplicationError> {
-  let (caller, providers) = authenticate_bridge_caller(&app, &id, token).await?;
-  Ok(app.mcp.describe_tool(&query.server, &query.name, &caller, &providers).await?)
+  let admitted = authenticate_bridge_caller(&app, &id, token).await?;
+  Ok(
+    app
+      .mcp
+      .describe_tool(&query.server, &query.name, &admitted.caller, &admitted.providers)
+      .await?,
+  )
 }
 
 #[derive(Deserialize)]
@@ -75,12 +89,19 @@ pub async fn call(
   input: CallInput,
 ) -> Result<Value, ApplicationError> {
   app.lifecycle.require_open()?;
-  let (caller, providers) = authenticate_bridge_caller(&app, &id, token).await?;
-  let call = app.mcp.call(&input.server, &input.tool, input.arguments, &caller, &providers);
+  let admitted = authenticate_bridge_caller(&app, &id, token).await?;
+  let call = app.mcp.call(
+    &input.server,
+    &input.tool,
+    input.arguments,
+    &admitted.caller,
+    &admitted.providers,
+  );
   let mut result = app.lifecycle.until_shutdown(call).await??;
   let directory =
     std::path::absolute(app.data_dir.mcp_files(&id)).map_err(ApplicationError::internal)?;
   super::error::blocking(move || {
+    let _admitted = admitted;
     crate::storage::mcp_files::store_binary_content(&mut result, &directory).map_err(|error| {
       ApplicationError::unknown(format!(
         "MCP call completed but its binary result could not be saved: {error}"

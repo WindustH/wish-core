@@ -175,12 +175,13 @@ the whole request is refused. A live operation or writer on any member makes the
 can grant permissions, and a session credential does not open other operator routes such as
 `DELETE` or export.
 
-**Known archive limitation:** Solo, folder, and session-group archives refuse sessions with
-active shell processes, terminals, browsers, or background work. Terminal start and client
-browser attachment also share a publication lock with packaging. Independent task starts do
-not yet share that admission check: avoid starting new tasks on members until the archive
-finishes. Release shuts down the member's tools; a concurrent task may be interrupted or the
-session may no longer be found. A shared per-session admission gate is planned.
+Solo, folder, and session-group archives refuse members with active tools. After all members
+are prepared, packaging holds each open member's exclusive admission gate and rechecks its
+tools. New inputs, runs, shell tasks, terminal starts/writes, browser connections, and session
+extension/MCP calls on those members are refused (`409 session is being archived`). Terminal
+start and client browser attachment also retain their file publication guard. A failed archive releases admission;
+a successfully removed session returns `404`. Export and ordinary file cleanup do not take
+this exclusive gate.
 
 ### Answering `ask_user` and side questions (`BTW`)
 

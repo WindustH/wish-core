@@ -145,6 +145,8 @@ pub struct SessionSlot {
   pub(super) aliases: Arc<super::env_aliases::Aliases>,
   /// Upload/link publication (including visible membership) must finish before reclamation.
   pub(super) blob_publication: Arc<tokio::sync::RwLock<()>>,
+  /// Separate from file publication: cleanup and export do not close tool admission.
+  pub(super) admission: Arc<tokio::sync::RwLock<()>>,
   /// This session's live events, for `GET /sessions/{id}/events`.
   pub(super) events: broadcast::Sender<Value>,
   live: Arc<Mutex<live::LivePreview>>,
@@ -220,6 +222,7 @@ impl SessionSlot {
       blob_dir,
       aliases,
       blob_publication: Default::default(),
+      admission: Default::default(),
       bridge_token,
       tasks: app.lifecycle.tasks.clone(),
       app: Arc::downgrade(app),
@@ -252,6 +255,7 @@ impl SessionSlot {
   /// Live streams, runs, schedulers and background completion workers keep their resources pinned.
   pub(super) fn can_unload(&self) -> bool {
     Arc::strong_count(&self.session) == 1
+      && Arc::strong_count(&self.admission) == 1
       && self.events.receiver_count() == 0
       && self.control.lock().unwrap().is_none()
       && !self.tools.background.is_active()
@@ -384,7 +388,7 @@ impl SessionSlot {
   }
   /// Queues a message for the session's next run.
   pub async fn enqueue(&self, message: Message) -> Result<EntryId, ApplicationError> {
-    let publication = self.blob_publication.clone().read_owned().await;
+    let publication = self.publication().await?;
     self.enqueue_published(message, publication).await
   }
   /// Keep the caller's publication guard through durable enqueue. Reacquiring a read
@@ -402,14 +406,37 @@ impl SessionSlot {
     request: Option<(uuid::Uuid, String)>,
     publication: tokio::sync::OwnedRwLockReadGuard<()>,
   ) -> Result<(EntryId, bool), ApplicationError> {
-    self.require_live()?;
+    let admission = self.admit()?;
     let sender = self.sender.clone();
     super::model_images::retain_input(&self.blob_dir, &mut message).await?;
     blocking(move || {
-      let _publication = publication;
+      let _guards = (admission, publication);
       Ok(sender.enqueue_input(message, request)?)
     })
     .await
+  }
+  /// Destructive packaging is the only writer. Never queue a new launch behind it.
+  pub(super) fn admit(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, ApplicationError> {
+    let guard = self
+      .admission
+      .clone()
+      .try_read_owned()
+      .map_err(|_| ApplicationError::conflict("session is being archived"))?;
+    self.require_live()?;
+    Ok(guard)
+  }
+  pub fn check_admission(&self) -> Result<(), ApplicationError> {
+    self.admit().map(drop)
+  }
+  /// Fail fast during archive, but preserve ordinary file writers' wait semantics.
+  /// Once acquired, publication itself excludes archive preparation until dropped.
+  pub(super) async fn publication(
+    &self,
+  ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, ApplicationError> {
+    self.check_admission()?;
+    let publication = self.blob_publication.clone().read_owned().await;
+    self.require_live()?;
+    Ok(publication)
   }
   pub fn require_live(&self) -> Result<(), ApplicationError> {
     if self.deleted.load(Ordering::Acquire) { Err(ApplicationError::not_found()) } else { Ok(()) }

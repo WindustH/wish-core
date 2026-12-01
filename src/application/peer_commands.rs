@@ -416,7 +416,7 @@ pub(super) async fn send_inner(
   let sender_id = mine.id.clone();
   let source_aliases = slot.aliases.clone();
   let text = input.text;
-  let publication = recipient.blob_publication.clone().read_owned().await;
+  let publication = recipient.publication().await?;
   recipient.require_live()?;
   let (sender_alias, text, publication) = blocking(move || {
     Ok((aliases.session(&sender_id)?, aliases.receive(&source_aliases, &text)?, publication))

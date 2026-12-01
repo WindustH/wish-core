@@ -67,7 +67,7 @@ where
   let slot = app.get_session(owner).await?;
   let publication = match publication {
     Some(guard) => guard,
-    None => Arc::new(slot.blob_publication.clone().read_owned().await),
+    None => Arc::new(slot.publication().await?),
   };
   slot.require_live()?;
   let blob = blobs::save_upload_stream(&directory, stream, blobs::MAX_UPLOAD_BYTES).await?;
@@ -95,7 +95,7 @@ pub async fn link(
   let path =
     super::error::blocking(move || super::env_aliases::Aliases::open(&dir)?.expand(&input)).await?;
   let slot = app.get_session(owner).await?;
-  let publication = slot.blob_publication.clone().read_owned().await;
+  let publication = slot.publication().await?;
   slot.require_live()?;
   let blob = blobs::linked::register(&directory, &path).await?;
   let id = blob.id.clone();
@@ -214,6 +214,7 @@ pub async fn delete(app: &Arc<App>, owner: &str, blob: &str) -> Result<(), Appli
   let blob = blob.to_owned();
   let slot = app.get_session(owner).await?;
   let owner = owner.to_owned();
+  slot.check_admission()?;
   let publication = slot
     .blob_publication
     .clone()
@@ -267,6 +268,7 @@ pub async fn batch_library(
   if input.action == LibraryBatchAction::Delete {
     let slot = app.get_session(owner).await?;
     let owner = owner.to_owned();
+    slot.check_admission()?;
     let publication = slot
       .blob_publication
       .clone()

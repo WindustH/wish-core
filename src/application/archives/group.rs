@@ -4,7 +4,7 @@ use crate::application::{
   error::{ErrorKind, package_work},
   peer_commands::may_manage_id,
   session::{Descriptor, SessionSlot},
-  session_edit::{ReleaseTarget, finish_target, prepare_release},
+  session_edit::{ReleaseTarget, finish_target, prepare_release, seal_release},
 };
 use crate::storage::management::archives::{SessionMember, SessionTree};
 use serde_json::{Value, json};
@@ -35,6 +35,7 @@ pub(super) async fn archive(
       })?;
     targets.push(target);
   }
+  seal_release(&mut targets)?;
   let worker = app.clone();
   let (manifest, targets) = package_work(true, move || {
     let manifest = commit(&worker, &tree, &mut targets, options)?;

@@ -43,7 +43,7 @@ pub async fn ticket(
 ) -> Result<Json<Value>, ApiError> {
   app.lifecycle.require_open()?;
   let slot = app.get_session(&session).await?;
-  slot.require_live()?;
+  slot.check_admission()?;
   if !slot.get_descriptor().tools.browser {
     return Err(ApiError::conflict("browser is disabled for this session"));
   }
@@ -81,7 +81,7 @@ pub async fn upgrade(
     .ok_or_else(ApiError::unauthorized)?;
   app.lifecycle.require_open()?;
   let slot = app.get_session(&session).await?;
-  slot.require_live()?;
+  slot.check_admission()?;
   if !slot.get_descriptor().tools.browser {
     return Err(ApiError::conflict("browser is disabled for this session"));
   }

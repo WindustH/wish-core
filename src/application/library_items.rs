@@ -47,7 +47,7 @@ pub async fn link_path(
     return Err(ApplicationError::invalid("path must be 1–4096 bytes"));
   }
   let slot = owner(app, id).await?;
-  let publication = slot.blob_publication.clone().read_owned().await;
+  let publication = slot.publication().await?;
   slot.require_live()?;
   let resolve_slot = slot.clone();
   let parent = input.parent;
@@ -99,7 +99,7 @@ pub async fn link_folder(
   mut input: linked_folders::Link,
 ) -> Result<library::Folder, ApplicationError> {
   let slot = owner(app, id).await?;
-  let publication = slot.blob_publication.clone().read_owned().await;
+  let publication = slot.publication().await?;
   blocking(move || {
     let _publication = publication;
     slot.require_live()?;
@@ -152,7 +152,7 @@ pub async fn rename_child(
   input: ChildName,
 ) -> Result<(), ApplicationError> {
   let slot = owner(app, id).await?;
-  let publication = slot.blob_publication.clone().read_owned().await;
+  let publication = slot.publication().await?;
   blocking(move || {
     let _publication = publication;
     slot.require_live()?;
@@ -172,7 +172,7 @@ pub async fn open_child(
   input: ChildPath,
 ) -> Result<blobs::Blob, ApplicationError> {
   let slot = owner(app, id).await?;
-  let publication = slot.blob_publication.clone().read_owned().await;
+  let publication = slot.publication().await?;
   slot.require_live()?;
   let directory = slot.blob_dir.clone();
   let (path, display_name) =
@@ -204,7 +204,7 @@ pub async fn add_bookmark(
   input: BookmarkInput,
 ) -> Result<Bookmark, ApplicationError> {
   let slot = owner(app, id).await?;
-  let publication = slot.blob_publication.clone().read_owned().await;
+  let publication = slot.publication().await?;
   blocking(move || {
     let _publication = publication;
     slot.require_live()?;
@@ -269,7 +269,7 @@ pub async fn edit_bookmark(
   name: Option<String>,
 ) -> Result<(), ApplicationError> {
   let slot = owner(app, id).await?;
-  let publication = slot.blob_publication.clone().read_owned().await;
+  let publication = slot.publication().await?;
   blocking(move || {
     let _publication = publication;
     slot.require_live()?;

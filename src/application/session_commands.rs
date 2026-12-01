@@ -420,7 +420,7 @@ pub async fn submit_input(
 ) -> Result<Value, ApplicationError> {
   app.lifecycle.require_open()?;
   let slot = app.get_session(&id).await?;
-  let publication = slot.blob_publication.clone().read_owned().await;
+  let publication = slot.publication().await?;
   slot.require_live()?;
   let request_id = input.request_id.clone();
   let request = if let Some(raw) = &request_id {

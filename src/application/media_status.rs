@@ -14,7 +14,7 @@ pub async fn status(
     "audio" => (&app.audio, false),
     _ => return Err(ApplicationError::not_found()),
   };
-  let _publication = slot.blob_publication.clone().read_owned().await;
+  let _publication = slot.publication().await?;
   slot.require_live()?;
   let directory = app.data_dir.blobs(&session);
   let accounts = app.get_service_accounts();

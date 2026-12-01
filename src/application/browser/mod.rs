@@ -255,6 +255,7 @@ impl Room {
     &self,
     slot: &SessionSlot,
   ) -> Result<tokio::sync::OwnedMappedMutexGuard<Option<Instance>, Instance>> {
+    let _admission = slot.admit()?;
     let mut guard = self.instance.clone().lock_owned().await;
     slot.require_live()?;
     if !self.enabled.load(Ordering::Acquire) {

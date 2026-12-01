@@ -11,24 +11,26 @@ pub async fn execute(
 ) -> Result<Value, ApplicationError> {
   app.lifecycle.require_open()?;
   let slot = app.get_session(&id).await?;
-  let _publication = if matches!(request, TerminalRequest::Start { .. }) {
-    Some(slot.blob_publication.clone().read_owned().await)
-  } else {
-    None
-  };
-  slot.require_live()?;
-  if matches!(request, TerminalRequest::Start { .. } | TerminalRequest::Write { .. })
-    && !slot.get_descriptor().tools.shell
-  {
-    return Err(ApplicationError::conflict("shell is disabled for this session"));
+  let launch = matches!(request, TerminalRequest::Start { .. });
+  let writes = launch || matches!(request, TerminalRequest::Write { .. });
+  if launch {
+    slot.check_admission()?;
+    if slot.get_descriptor().tools.shell {
+      slot.ensure_working_directory().await?;
+    }
   }
-  if matches!(request, TerminalRequest::Start { .. }) {
-    slot.ensure_working_directory().await?;
+  let publication = if launch { Some(slot.publication().await?) } else { None };
+  let admission = writes.then(|| slot.admit()).transpose()?;
+  slot.require_live()?;
+  if writes && !slot.get_descriptor().tools.shell {
+    return Err(ApplicationError::conflict("shell is disabled for this session"));
   }
   let manager = slot.tools.task_manager().await?;
   let settings = app.config_file.lock().await.config.terminal.clone();
-  let mut result =
-    app.lifecycle.until_shutdown(manager.terminal(request, settings.clone())).await??;
+  let mut result = app
+    .lifecycle
+    .until_shutdown(manager.terminal(request, settings.clone(), (admission, publication)))
+    .await??;
   result["settings"] = serde_json::to_value(settings).map_err(ApplicationError::internal)?;
   Ok(result)
 }

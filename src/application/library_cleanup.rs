@@ -85,6 +85,7 @@ pub async fn cleanup(
     return Err(ApplicationError::invalid("invalid blob id"));
   }
   let slot = app.get_session(owner).await?;
+  slot.check_admission()?;
   let session =
     slot.lock_idle().await.ok_or_else(|| ApplicationError::conflict("session is running"))?;
   let publication = slot
