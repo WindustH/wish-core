@@ -51,7 +51,6 @@ use std::sync::Arc;
 pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
   let preview_proxy = website::Proxy::new(app.clone());
   let api = Router::new()
-    .route("/sessions/{id}/archive", post(archives::archive))
     .route("/sessions/{id}/export", post(archives::export))
     .route("/exports/{id}", get(archives::download_export))
     .route("/archives", get(archives::list))
@@ -210,6 +209,9 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route("/skills/{name}", get(skills::show))
     .route("/mcp/servers/{id}/check", post(mcp::check))
     .route_layer(middleware::from_fn_with_state(app.clone(), authorize))
+    // These two mutations verify an operator or a live shell bearer in the handler.
+    .route("/sessions/{id}/parent", post(manage::set_parent))
+    .route("/sessions/{id}/archive", post(archives::archive))
     .route("/sessions/{id}/terminal/socket", get(terminal::upgrade))
     .route("/sessions/{id}/browser/socket", get(browser::upgrade))
     // The bridge a session's shell reaches its MCP servers through checks that session's own token
@@ -230,6 +232,8 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
       get(peers::show).patch(peers::configure).delete(peers::delete),
     )
     .route("/sessions/{id}/peers/{target}/send", post(peers::send))
+    .route("/sessions/{id}/peers/{target}/parent", post(peers::set_parent))
+    .route("/sessions/{id}/peers/{target}/archive", post(peers::archive))
     .layer(middleware::from_fn(compress_json))
     .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024));
   Router::new()

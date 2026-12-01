@@ -4,7 +4,7 @@ Everything [Wish Web](https://github.com/WindustH/wish-web) does runs over Wish'
 
 ## Basics
 
-- **Authentication**: When `bearer_token_env` is configured, `/api/*` requires `Authorization: Bearer <token>` (`401` otherwise). The exception is the per-session shell bridge (`commands`, `task`, `mcp`, `skills`, `peers`), which accepts only the session's ephemeral `$WISH_SESSION_TOKEN`. Because browser `EventSource` cannot send headers, read SSE using `fetch` (or inject the header in a proxy).
+- **Authentication**: When `bearer_token_env` is configured, `/api/*` requires `Authorization: Bearer <token>` (`401` otherwise). Per-session shell bridge routes (`commands`, `task`, `mcp`, `skills`, `peers`) accept only the caller's ephemeral `$WISH_SESSION_TOKEN`. The two session mutations below, `POST .../parent` and `POST .../archive`, also accept a verified session bearer with narrower permissions. Because browser `EventSource` cannot send headers, read SSE using `fetch` (or inject the header in a proxy).
 - **CORS & Host checks**: Token-protected servers send `Access-Control-Allow-Origin: *` for cross-origin clients. Servers without a token omit CORS, restrict `Host` to loopback / `listen` / `allowed_hosts` (`421`), and block cross-origin state mutations (`403`).
 - **Payload limits**: JSON bodies reject unknown fields on validated payloads and cap at **32 MiB** (`413`). Raw blob uploads (`/api/sessions/{id}/blobs` and `/api/session-drafts/{id}/blobs`) stream to disk up to **1 GiB**.
 - **Engine JSON & timestamps**: Messages use externally tagged enums (`{"User": {"content": [{"Text": {"text": "Hello"}}]}}`). Timestamps are Unix milliseconds; unreported token counts are `null`.
@@ -30,7 +30,7 @@ Everything [Wish Web](https://github.com/WindustH/wish-web) does runs over Wish'
 | `POST` | `/api/sessions/{id}/export` | Copy an idle session into a temporary ZIP. Returns `export_id`, `filename`, `bytes`, `expires_at` and `download_url`. |
 | `GET` | `/api/exports/{id}` | Download via bearer authentication or the scoped URL returned by export. |
 | `GET` | `/api/storage/sessions/{id}/preview` | Read excerpts from the six latest user or assistant messages without opening the session. |
-| `POST` | `/api/sessions/{id}/archive` | Verify and retain the full ZIP, then remove the active session. `DELETE /api/sessions/{id}?archive=true` does the same. |
+| `POST` | `/api/sessions/{id}/archive` | Verify and retain the full ZIP, then remove the session (or its session subtree). `DELETE /api/sessions/{id}?archive=true` is the operator-only shorthand. |
 | `GET` | `/api/archives` | Page through durable packages with `kind`, `session_id`, `batch_id`, `q`, `limit` `order=time` or `order=size` and the opaque `cursor` from `next`. |
 | `GET` | `/api/archives/{id}`, `/api/archives/{id}/download` | Read the manifest metadata or download the ZIP. Downloads support byte ranges and ETags. |
 | `POST` | `/api/archives/{id}/download-grant` | Issue a download URL valid for this ZIP for 15 minutes. |
@@ -41,6 +41,11 @@ Exports accept an optional JSON object with `include_blobs`, `include_shell` and
 Set `archive: true` on `POST /api/storage/prune`, `POST /api/sessions/{id}/library/cleanup` or `POST /api/storage/prune-usage` to retain the selected data before removal. History cleanup returns `batch_id` and `archives` with one package per affected session. Library and usage cleanup return `archive` when there is data to retain. Dry runs leave the archive list untouched. Plain history cleanup compacts the database before returning. With archival enabled, database page reclamation runs in the background and the reported sizes are snapshots at response time. Disk usage includes durable packages in `bytes.archives`.
 
 ZIP format version 1 contains a manifest and the data selected for release. Full sessions include the management record, authoritative storage rows and their positions, owned files, and a Markdown transcript. Linked host files are represented by their descriptors. Scratch directories, derived search indexes and generated terminal login scripts are omitted. Configured shell environment values are redacted. Messages, attachments and command output retain their original contents.
+
+A session subtree archive uses `kind: "session_group"` when it contains descendants.
+`sessions.json` records its root and member relationships, and each `sessions/{id}/` contains an
+individual full-session package layout. A solo archive retains `kind: "session"`. Export always
+copies only the named session.
 
 A folder archive uses `kind: "folder"`. Its `folders.json` contains the root ID, folder records with parent IDs and the session-to-folder mapping. Each `sessions/{id}/` directory uses the full-session layout. Folder names are stored as metadata, so duplicate names and names containing path separators are preserved.
 
@@ -73,6 +78,7 @@ A folder archive uses `kind: "folder"`. Its `folders.json` contains the root ID,
 | --- | --- | --- |
 | `GET`, `POST` | `/api/sessions` | List or create sessions (`first_input` supports atomic creation + run) |
 | `GET`, `PATCH`, `DELETE` | `/api/sessions/{id}` | Read, update (`If-Match`), or delete a session |
+| `POST` | `/api/sessions/{id}/parent` | Set a display parent (`{"parent":"<id>"}`) or make the session top-level (`{"parent":null}`) |
 | `GET` | `/api/conversations` | Folder-scoped session/folder listing (or flat search) |
 | `POST` | `/api/conversations/move`, `/api/conversations/pin` | Move or pin sessions and folders |
 | `GET`, `POST`, `PATCH`, `DELETE` | `/api/folders`, `/api/folders/{id}` | Manage session folders. Deleting a folder permanently removes all nested folders and sessions |
@@ -131,6 +137,35 @@ Retrying with the same `request_id` is idempotent (`409` if reused with differen
 For subsequent turns, `POST /api/sessions/{id}/input` queues input and starts execution when idle (`202 {"entry", "first_user_message"}`). Include `"background_shell": true` to move any blocking foreground shell commands to the background so the model handles your new message right away.
 
 While a session runs, `PATCH /api/sessions/{id}` (with `If-Match: <revision>`) still accepts renames or model/reasoning/output-cap changes, queuing model updates as `pending_selection` for the next model turn.
+
+### Parent sessions and subagents
+
+A session's display parent (`parent_id`) is separate from folder placement and from creator
+ownership (`created_by`). Operator-created and forked sessions start at the top level. Public
+create does not accept a parent or creator identity. `GET /api/sessions/{id}` includes `parent_id`,
+`parent_name` (both nullable) and a `children` summary. Its `total`, `running`, and `attention`
+count only direct children. The detail's `children.descendants` counts the entire subtree
+excluding this session; the archive group size is `1 + children.descendants`. List rows include
+only the direct counts.
+
+`GET /api/sessions` and `GET /api/conversations` default to `scope=root` (only top-level sessions).
+Use `scope=all` to include descendants, or `parent=<id>` to select only the direct children of that
+session. Session listings report the matching `total` before paging. Parent and folder links do
+not share a namespace.
+
+`POST /api/sessions/{id}/parent` requires the `parent` key; `null` removes the parent link. The
+parent must be a live session ID and cannot be the session itself or one of its descendants.
+The ordinary operator credential retains its usual authority. A verified session bearer may
+only move itself or a session it created. Changing a parent never changes `created_by`.
+
+`POST /api/sessions/{id}/archive` also accepts a verified session bearer. The caller must be
+the target itself or its creator. A subtree archive may follow creator links from that authorized
+root: a child created by its authorized parent is included, but an unrelated session simply
+mounted beneath it does not become authorized. If any member is outside the caller's authority,
+the whole request is refused. A live operation or writer on any member makes the archive busy
+(`409`), including when a running session requests its own archive. No client-supplied actor ID
+can grant permissions, and a session credential does not open other operator routes such as
+`DELETE` or export.
 
 ### Answering `ask_user` and side questions (`BTW`)
 
@@ -196,3 +231,18 @@ Both `/api/events` and `/api/sessions/{id}/events` emit `event: wish` frames car
 ### Shell bridge commands
 
 Inside a session shell, `WISH_URL`, `WISH_SESSION`, and `WISH_SESSION_TOKEN` authorize CLI tools (`wish askuser`, `wish blob`, `wish history`, `wish extension`, `wish task`, `wish mcp`, `wish skill`, `wish session`). `/api/sessions/{id}/commands/{name}` accepts `askuser`/`ask_user`, `blob`, `history_search`, `history_read`, `history_query`, `extension_tools`, and registered extension tool names (such as `tavily_search` or `openai_image`).
+
+Session operations through the bridge use `Authorization: Bearer <WISH_SESSION_TOKEN>`;
+`{id}` is the calling session and must match that token. Both `shell` and `sessions` must
+be enabled. `{target}` and peer `parent` inputs accept a full session ID, a session alias, or an
+unambiguous name. Projected identifiers may use stable `$WISH_SESSION_ID_*` aliases.
+
+| Method | Path under `/api/sessions/{id}/peers` | Request / result |
+| --- | --- | --- |
+| `GET` | base path | All sessions by default; `?scope=root` returns top-level sessions, and `?parent=<target>` selects direct children and takes precedence over scope. |
+| `POST` | base path | Create a child of the caller; `top_level: true` opts out. Optional `name`, `instructions`, `model`, `provider`, `cwd`, and `shell` override defaults. The response includes `id`, `created_by`, and nullable `parent_id`. |
+| `GET` | `/{target}` | Summary including `parent_id` and `created_by`. |
+| `POST` | `/{target}/parent` | `{"parent":"<target>"}` or `{"parent":null}`. Only the caller or a session it created may be moved. |
+| `POST` | `/{target}/archive` | Archive a session the caller created, subject to the same subtree checks as `POST .../archive`. This command route refuses self-archive. |
+
+See the [session management commands](configuration.md#session-management-commands) for CLI examples.

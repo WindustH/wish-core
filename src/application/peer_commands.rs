@@ -2,10 +2,15 @@
 use crate::application::error::{ApplicationError, blocking};
 use crate::application::{
   app::App,
+  archives,
   config::Defaults,
   session::{CreateSession, Descriptor, SessionSlot, ToolChanges},
+  session_commands,
 };
-use crate::protocol::{ContentBlock, Message};
+use crate::{
+  protocol::{ContentBlock, Message},
+  storage::management::SessionScope,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -27,27 +32,37 @@ fn forbidden(message: &str) -> ApplicationError {
     details: None,
   }
 }
-/// Whether `me` may configure or delete `target`: itself, or a session it made.
-fn may_manage(me: &Descriptor, target: &Descriptor) -> bool {
-  target.id == me.id || target.created_by.as_deref() == Some(&me.id)
+/// Placement in the session tree does not confer ownership, even for direct children.
+pub(crate) fn may_manage(me: &Descriptor, target: &Descriptor) -> bool {
+  may_manage_id(me, &target.id, target.created_by.as_deref())
 }
 
-/// Resolve a session by ID or an unambiguous name.
+pub(crate) fn may_manage_id(me: &Descriptor, target_id: &str, created_by: Option<&str>) -> bool {
+  target_id == me.id || created_by == Some(me.id.as_str())
+}
+
+/// Resolve an exact ID or an unambiguous name, including sessions hidden from root views.
+async fn resolve_session_id(app: &App, target: String) -> Result<String, ApplicationError> {
+  let store = app.management.clone();
+  blocking(move || {
+    if store.exists(&target)? {
+      return Ok(target);
+    }
+    let mut matches = store.named_sessions(&target, SessionScope::All, None)?;
+    match matches.len() {
+      0 => Err(ApplicationError::not_found()),
+      1 => Ok(matches.remove(0)),
+      _ => Err(ApplicationError::invalid(format!("several are named `{target}`; use an id"))),
+    }
+  })
+  .await
+}
 async fn resolve_session(
   app: &Arc<App>,
-  target: &str,
+  target: String,
 ) -> Result<Arc<SessionSlot>, ApplicationError> {
-  if let Ok(slot) = app.get_session(target).await {
-    return Ok(slot);
-  }
-  let owner = app.clone();
-  let name = target.to_owned();
-  let matches = blocking(move || Ok(owner.management.named_sessions(&name)?)).await?;
-  match matches.as_slice() {
-    [id] => app.get_session(id).await,
-    [] => Err(ApplicationError::not_found()),
-    _ => Err(ApplicationError::invalid(format!("several are named `{target}`; use an id"))),
-  }
+  let id = resolve_session_id(app, target).await?;
+  app.get_session(&id).await
 }
 fn display_name(descriptor: &Descriptor) -> String {
   if descriptor.name.is_empty() {
@@ -57,12 +72,16 @@ fn display_name(descriptor: &Descriptor) -> String {
   }
 }
 
-/// Every session's descriptor and status, newest first.
-fn sessions(app: &App) -> Result<Vec<(Descriptor, Value)>, ApplicationError> {
+/// The selected sessions' descriptors and statuses, newest first.
+fn sessions(
+  app: &App,
+  scope: SessionScope,
+  parent: Option<&str>,
+) -> Result<Vec<(Descriptor, Value)>, ApplicationError> {
   Ok(
     app
       .management
-      .list_all()?
+      .list_all(scope, parent)?
       .into_iter()
       .filter_map(|record| {
         let descriptor = serde_json::from_value(record["session"].clone()).ok()?;
@@ -88,20 +107,41 @@ fn session_summary(me: &str, descriptor: &Descriptor, status: &Value) -> Value {
     "running": status["running"],
     "queue": status["queue_count"].as_u64().unwrap_or(0),
     "created_by": descriptor.created_by,
+    "parent_id": descriptor.parent_id,
     "instructions": status["metadata"]["agent_custom"],
   })
 }
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct List {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(super) scope: Option<SessionScope>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(super) parent: Option<String>,
+}
+impl List {
+  pub(super) fn is_empty(&self) -> bool {
+    self.scope.is_none() && self.parent.is_none()
+  }
+}
+
 pub(super) async fn list_inner(
   app: Arc<App>,
   id: String,
   slot: Arc<SessionSlot>,
+  filter: List,
 ) -> Result<Value, ApplicationError> {
   authorized(&slot)?;
+  let parent = match filter.parent {
+    Some(target) => Some(resolve_session_id(&app, target).await?),
+    None => None,
+  };
   blocking(move || {
-    let summaries: Vec<_> = sessions(&app)?
-      .iter()
-      .map(|(descriptor, status)| session_summary(&id, descriptor, status))
-      .collect();
+    let summaries: Vec<_> =
+      sessions(&app, filter.scope.unwrap_or(SessionScope::All), parent.as_deref())?
+        .iter()
+        .map(|(descriptor, status)| session_summary(&id, descriptor, status))
+        .collect();
     Ok(json!({"me": id, "sessions": summaries}))
   })
   .await
@@ -112,7 +152,7 @@ pub(super) async fn show_inner(
   slot: Arc<SessionSlot>,
 ) -> Result<Value, ApplicationError> {
   authorized(&slot)?;
-  let target = resolve_session(&app, &target).await?;
+  let target = resolve_session(&app, target).await?;
   let status = serde_json::to_value(target.get_status()).map_err(ApplicationError::internal)?;
   Ok(session_summary(&id, &target.get_descriptor(), &status))
 }
@@ -132,12 +172,13 @@ pub struct NewSession {
   cwd: Option<String>,
   #[serde(default)]
   shell: Option<bool>,
+  #[serde(default)]
+  top_level: bool,
 }
 /// Makes a session for the one asking: on the configured defaults, in the asking session's
 /// directory unless another is given, with the instructions it gives.
 pub(super) async fn create_inner(
   app: Arc<App>,
-  _id: String,
   slot: Arc<SessionSlot>,
   input: NewSession,
 ) -> Result<Value, ApplicationError> {
@@ -176,7 +217,8 @@ pub(super) async fn create_inner(
     .create_session(CreateSession {
       first_input: None,
       created_by: Some(mine.id.clone()),
-      // Beside the session that makes it, as a file is made in the directory one works in.
+      parent_id: (!input.top_level).then(|| mine.id.clone()),
+      // Keep the creator's folder placement independently of the session parent.
       folder: {
         let store = app.management.clone();
         let id = mine.id.clone();
@@ -219,7 +261,7 @@ pub(super) async fn configure_inner(
   changes: Changes,
 ) -> Result<Value, ApplicationError> {
   let me = authorized(&slot)?;
-  let slot = resolve_session(&app, &target).await?;
+  let slot = resolve_session(&app, target).await?;
   if !may_manage(&me.get_descriptor(), &slot.get_descriptor()) {
     return Err(forbidden("only a session you made, or yourself, can be configured"));
   }
@@ -297,7 +339,7 @@ pub(super) async fn delete_inner(
   slot: Arc<SessionSlot>,
 ) -> Result<(), ApplicationError> {
   let me = authorized(&slot)?;
-  let slot = resolve_session(&app, &target).await?;
+  let slot = resolve_session(&app, target).await?;
   let descriptor = slot.get_descriptor();
   if descriptor.id == id {
     return Err(forbidden("a session cannot delete itself"));
@@ -307,6 +349,43 @@ pub(super) async fn delete_inner(
   }
   crate::application::session_edit::delete(&app, &descriptor.id).await?;
   Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParentChange {
+  // The key must be present: only an explicit null promotes the session to top-level.
+  #[serde(deserialize_with = "Option::deserialize")]
+  pub(super) parent: Option<String>,
+}
+
+pub(super) async fn set_parent_inner(
+  app: Arc<App>,
+  target: String,
+  slot: Arc<SessionSlot>,
+  input: ParentChange,
+) -> Result<Value, ApplicationError> {
+  let me = authorized(&slot)?.get_descriptor();
+  let id = resolve_session_id(&app, target).await?;
+  let parent = match input.parent {
+    Some(target) => Some(resolve_session_id(&app, target).await?),
+    None => None,
+  };
+  session_commands::set_parent(app, id, parent, Some(me)).await
+}
+
+pub(super) async fn archive_inner(
+  app: Arc<App>,
+  target: String,
+  slot: Arc<SessionSlot>,
+) -> Result<Value, ApplicationError> {
+  let me = authorized(&slot)?.get_descriptor();
+  let id = resolve_session_id(&app, target).await?;
+  if id == me.id {
+    return Err(forbidden("a session cannot archive itself through the session command"));
+  }
+  // The packaging operation checks ownership of the entire release set under its locks.
+  archives::package_as(&app, id, false, archives::Include::default(), Some(me)).await
 }
 
 #[derive(Deserialize, Serialize)]
@@ -326,7 +405,7 @@ pub(super) async fn send_inner(
   if input.text.trim().is_empty() {
     return Err(ApplicationError::invalid("nothing to send"));
   }
-  let recipient = resolve_session(&app, &target).await?;
+  let recipient = resolve_session(&app, target).await?;
   recipient.require_live()?;
   let to = recipient.get_descriptor();
   if to.id == mine.id {

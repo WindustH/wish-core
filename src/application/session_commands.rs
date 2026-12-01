@@ -31,6 +31,32 @@ pub async fn update_session(
   let slot = app.get_session(&id).await?;
   session_edit::update(app, slot, revision, input).await
 }
+/// Change only the display hierarchy. Peer management rights follow immutable `created_by`.
+/// The privileged operator is represented by None; peer actors are supplied only by authentication.
+pub async fn set_parent(
+  app: Arc<App>,
+  id: String,
+  parent: Option<String>,
+  actor: Option<super::session::Descriptor>,
+) -> Result<Value, ApplicationError> {
+  app.lifecycle.require_open()?;
+  let slot = app.get_session(&id).await?;
+  let _edit = slot.update_lock.clone().lock_owned().await;
+  blocking(move || {
+    if let Some(actor) = actor
+      && !super::peer_commands::may_manage(&actor, &slot.get_descriptor())
+    {
+      return Err(ApplicationError {
+        kind: super::error::ErrorKind::Forbidden,
+        message: "only a session you made, or yourself, can be configured".into(),
+        details: None,
+      });
+    }
+    slot.set_parent(parent.as_deref())?;
+    slot.describe_relationships()
+  })
+  .await
+}
 pub async fn delete_session(app: Arc<App>, id: String) -> Result<(), ApplicationError> {
   session_edit::delete(&app, &id).await?;
   Ok(())
@@ -164,6 +190,7 @@ pub async fn fork(app: Arc<App>, id: String) -> Result<Value, ApplicationError> 
   let input = CreateSession {
     first_input: None,
     created_by: None,
+    parent_id: None,
     folder: {
       let store = app.management.clone();
       let id = descriptor.id.clone();

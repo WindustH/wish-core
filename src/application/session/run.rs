@@ -14,7 +14,6 @@ use crate::application::{app::App, error::ApplicationError, provider::Provider};
 use crate::{
   executor::{self, BoundaryResult, ExecutionControl},
   session::{EntryId, RunOutcome, Session, SessionError},
-  utils::time::Timestamp,
 };
 use serde_json::json;
 use std::sync::{Arc, atomic::Ordering};
@@ -254,7 +253,7 @@ impl SessionSlot {
   fn announce_failure(&self, ending: &serde_json::Value) {
     let descriptor = self.get_descriptor();
     let _ = self.global_events.send(json!({
-      "type":"session_failed","id":descriptor.id,"name":descriptor.name,"ending":ending
+      "type":"session_failed","id":descriptor.id,"parent_id":descriptor.parent_id,"name":descriptor.name,"ending":ending
     }));
   }
   /// Ends an operation: settles a session a failure left mid-step, reports the ending in the status
@@ -274,7 +273,7 @@ impl SessionSlot {
       self.announce_failure(&ending);
     }
     *self.status.lock().unwrap() = SessionStatus::after_operation(session, ending.clone());
-    self.descriptor.write().unwrap().updated_at = Timestamp::now().0;
+    self.descriptor.write().unwrap().stamp();
     let (descriptor, calls) = (self.get_descriptor(), self.reader.get_model_calls());
     if let Err(error) = crate::application::sampling::persist_model_calls(
       &self.management,

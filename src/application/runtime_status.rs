@@ -2,6 +2,7 @@
 use crate::application::app::App;
 use crate::application::error::{ApplicationError, blocking};
 use crate::session::SessionPhase;
+use crate::storage::management::SessionScope;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ pub async fn status(app: Arc<App>) -> Result<Value, ApplicationError> {
     pending += status.queue_count;
   }
   let management = app.management.clone();
-  let sessions = blocking(move || Ok(management.count()?)).await?;
+  let sessions = blocking(move || Ok(management.count(SessionScope::All)?)).await?;
   Ok(json!({
     "counts": {"sessions": sessions, "runs": null},
     "queue": {

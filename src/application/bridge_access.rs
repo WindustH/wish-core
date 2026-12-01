@@ -16,3 +16,44 @@ pub async fn authenticate_session(
   slot.require_live()?;
   Ok(slot)
 }
+
+/// The two session-management HTTP mutations accept either the operator credential or a live
+/// shell bridge. Never accept a body/header claim about which session the bearer belongs to.
+pub async fn management_actor(
+  app: &App,
+  bearer: Option<&str>,
+) -> Result<Option<super::session::Descriptor>, ApplicationError> {
+  let Some(bearer) = bearer else {
+    return if app.bearer_token.is_none() {
+      Ok(None)
+    } else {
+      Err(ApplicationError::unauthorized())
+    };
+  };
+  if app.bearer_token.as_deref().is_some_and(|key| crate::utils::token::matches(key, bearer)) {
+    return Ok(None);
+  }
+  // Issued shell credentials have a fixed length. Never enumerate stored/cold sessions.
+  if bearer.len() != 64 {
+    return Err(ApplicationError::unauthorized());
+  }
+  let actor = app
+    .sessions
+    .lock()
+    .await
+    .values()
+    .find(|slot| crate::utils::token::matches(&slot.bridge_token, bearer))
+    .cloned()
+    .ok_or_else(ApplicationError::unauthorized)?;
+  actor.require_live()?;
+  let descriptor = actor.get_descriptor();
+  if !descriptor.tools.shell {
+    return Err(ApplicationError::conflict("shell is disabled for this session"));
+  }
+  if !descriptor.tools.sessions {
+    return Err(ApplicationError::conflict(
+      "Session management is disabled for this session. The user can enable it in the session's settings.",
+    ));
+  }
+  Ok(Some(descriptor))
+}

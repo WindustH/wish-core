@@ -31,14 +31,33 @@ pub async fn update_session(
     .await?,
   ))
 }
+pub async fn set_parent(
+  State(app): State<Arc<App>>,
+  Path(id): Path<String>,
+  headers: HeaderMap,
+  Json(input): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+  let actor = super::bridge::management_actor(&app, &headers).await?;
+  let object = input
+    .as_object()
+    .filter(|o| o.len() == 1)
+    .ok_or_else(|| ApiError::invalid("expected {parent: string or null}"))?;
+  let parent = match object.get("parent") {
+    Some(Value::String(id)) => Some(id.clone()),
+    Some(Value::Null) => None,
+    _ => return Err(ApiError::invalid("expected {parent: string or null}")),
+  };
+  Ok(Json(session_commands::set_parent(app, id, parent, actor).await?))
+}
 pub async fn delete_session(
   State(app): State<Arc<App>>,
   Path(id): Path<String>,
   axum::extract::Query(options): axum::extract::Query<super::storage::UsageOptions>,
+  headers: HeaderMap,
 ) -> Result<axum::response::Response, ApiError> {
   use axum::response::IntoResponse;
   if options.archive {
-    return Ok(super::archives::archive(State(app), Path(id)).await?.into_response());
+    return Ok(super::archives::archive(State(app), Path(id), headers).await?.into_response());
   }
   session_commands::delete_session(app, id).await?;
   Ok(StatusCode::NO_CONTENT.into_response())

@@ -359,7 +359,7 @@ impl App {
       Ok((descriptor, session))
     })
     .await?;
-    let slot = self.open_slot(descriptor, session).await?;
+    let slot = self.open_slot(descriptor, session, None).await?;
     self.sessions.lock().await.insert(slot.get_descriptor().id.clone(), slot.clone());
     Ok(slot)
   }
@@ -395,6 +395,7 @@ impl App {
     self: &Arc<Self>,
     descriptor: Descriptor,
     session: Session,
+    initial_folder: Option<&str>,
   ) -> Result<Arc<SessionSlot>, ApplicationError> {
     let slot = SessionSlot::open(self, descriptor, session).await?;
     {
@@ -410,7 +411,7 @@ impl App {
         slot.refresh_status(&session);
       }
     }
-    slot.persist_index()?;
+    slot.persist_index_in(initial_folder)?;
     Ok(slot)
   }
 

@@ -7,10 +7,13 @@ use super::client::{BridgeClient, Failure};
 use serde_json::{Map, Value, json};
 
 const USAGE: &str = "usage:
-  wish session list
+  wish session list [--root | --parent <session>]
   wish session show <session>
-  wish session create <name> [--instructions TEXT] [--model MODEL] [--provider PROVIDER] [--cwd DIR] [--no-shell]
+  wish session create <name> [--top-level] [--instructions TEXT] [--model MODEL] [--provider PROVIDER] [--cwd DIR] [--no-shell]
+  wish session spawn <name> [same options as create]
   wish session config <session> [--name NAME] [--model MODEL] [--provider PROVIDER] [--instructions TEXT]
+  wish session parent <session> <parent | --top-level>
+  wish session archive <session>
   wish session delete <session>
   wish session send <session> <text>
 
@@ -22,7 +25,12 @@ Examples:
 send puts the message directly into the target's queue
 and wakes it. Reply with send; ordinary conversation replies are not forwarded.
 Messages live in session histories only, with no separate conversation object.
-Only configure yourself or sessions you created; only delete sessions you created.
+list includes child sessions by default. --root selects top-level sessions;
+--parent selects direct children of the named session. create (also spawn)
+places the new session under yours unless --top-level is given.
+Only configure or move yourself or sessions you created. A parent link does not
+grant ownership. Only delete or archive sessions you created; archiving a
+session with descendants also requires authority over every descendant.
 Commands use the identity supplied by the shell bridge. Help works outside a session.
 Exit status: 0 done, 1 refused or not found, 2 invalid arguments.";
 
@@ -42,10 +50,12 @@ async fn execute(args: Vec<String>) -> Result<i32, Failure> {
   let command = args.next().unwrap_or_default();
   let rest: Vec<String> = args.collect();
   match (command.as_str(), rest.as_slice()) {
-    ("list", []) => list().await,
+    ("list", _) => list(&rest).await,
     ("show", [target]) => show(target).await,
-    ("create", [name, options @ ..]) => create(name, options).await,
+    ("create" | "spawn", [name, options @ ..]) => create(name, options).await,
     ("config", [target, options @ ..]) if !options.is_empty() => config(target, options).await,
+    ("parent", [target, parent]) => set_parent(target, parent).await,
+    ("archive", [target]) => archive(target).await,
     ("delete", [target]) => delete(target).await,
     ("send", [target, rest @ ..]) if !rest.is_empty() => send(target, rest).await,
     ("help" | "--help" | "-h" | "", _) => {
@@ -94,9 +104,23 @@ fn name_of(entry: &Value) -> &str {
   entry["name"].as_str().filter(|name| !name.is_empty()).unwrap_or("?")
 }
 
-async fn list() -> Result<i32, Failure> {
+fn parent_of(entry: &Value) -> &str {
+  entry["parent_id"].as_str().unwrap_or("top-level")
+}
+
+async fn list(args: &[String]) -> Result<i32, Failure> {
+  let query: &[(&str, &str)] = match args {
+    [] => &[],
+    [flag] if flag == "--root" => &[("scope", "root")],
+    [flag, parent]
+      if flag == "--parent" && !parent.trim().is_empty() && !parent.starts_with("--") =>
+    {
+      &[("parent", parent)]
+    }
+    _ => return Err((2, "usage: wish session list [--root | --parent <session>]".into())),
+  };
   let bridge = BridgeClient::from_environment("session")?;
-  let peers = bridge.send(bridge.client.get(bridge.url("peers", &[])?)).await?;
+  let peers = bridge.send(bridge.client.get(bridge.url("peers", query)?)).await?;
   let me = peers["me"].as_str().unwrap_or_default();
   println!("Sessions:");
   for session in peers["sessions"].as_array().into_iter().flatten() {
@@ -113,20 +137,20 @@ async fn list() -> Result<i32, Failure> {
     if session["created_by"].as_str() == Some(me) {
       facts.push("made by you".into());
     }
+    facts.push(match parent_of(session) {
+      "top-level" => "top-level".into(),
+      parent => format!("parent {parent}"),
+    });
     let me_mark = if id == me { " (you)" } else { "" };
-    println!("  {}{me_mark} [{}] - {}", name_of(session), short(id), facts.join(", "));
+    println!("  {}{me_mark} [{id}] - {}", name_of(session), facts.join(", "));
   }
-  println!("\n`wish session show <name>` tells more.");
+  println!("\n`wish session show <session>` tells more.");
   Ok(0)
-}
-
-fn short(id: &str) -> &str {
-  &id[..id.len().min(8)]
 }
 
 async fn show(target: &str) -> Result<i32, Failure> {
   let bridge = BridgeClient::from_environment("session")?;
-  let path = format!("peers/{}", encode(target));
+  let path = format!("peers/{}", encode(target)?);
   let peer = bridge.send(bridge.client.get(bridge.url(&path, &[])?)).await.map_err(refused)?;
   println!("Session {} [{}]", name_of(&peer), peer["id"].as_str().unwrap_or("?"));
   println!(
@@ -135,6 +159,7 @@ async fn show(target: &str) -> Result<i32, Failure> {
     peer["model"].as_str().unwrap_or("?")
   );
   println!("Directory: {}", peer["cwd"].as_str().unwrap_or("?"));
+  println!("Parent: {}", parent_of(&peer));
   println!(
     "State: {}{}",
     peer["phase"].as_str().unwrap_or("?").to_lowercase(),
@@ -154,12 +179,15 @@ async fn show(target: &str) -> Result<i32, Failure> {
 
 async fn create(name: &str, args: &[String]) -> Result<i32, Failure> {
   let (mut body, rest) =
-    options(args, &["instructions", "model", "provider", "cwd"], &["no-shell"])?;
+    options(args, &["instructions", "model", "provider", "cwd"], &["no-shell", "top-level"])?;
   if !rest.is_empty() {
     return Err((2, format!("unexpected arguments: {}", rest.join(" "))));
   }
   if body.remove("no-shell").is_some() {
     body.insert("shell".into(), Value::Bool(false));
+  }
+  if let Some(top_level) = body.remove("top-level") {
+    body.insert("top_level".into(), top_level);
   }
   body.insert("name".into(), Value::String(name.to_owned()));
   let bridge = BridgeClient::from_environment("session")?;
@@ -175,6 +203,7 @@ async fn create(name: &str, args: &[String]) -> Result<i32, Failure> {
     session["model"].as_str().unwrap_or("?"),
     name_of(&session)
   );
+  println!("Parent: {}", parent_of(&session));
   Ok(0)
 }
 
@@ -184,7 +213,7 @@ async fn config(target: &str, args: &[String]) -> Result<i32, Failure> {
     return Err((2, format!("unexpected arguments: {}", rest.join(" "))));
   }
   let bridge = BridgeClient::from_environment("session")?;
-  let path = format!("peers/{}", encode(target));
+  let path = format!("peers/{}", encode(target)?);
   let changed = bridge
     .send(with_json(bridge.client.patch(bridge.url(&path, &[])?), Value::Object(body)))
     .await
@@ -194,9 +223,33 @@ async fn config(target: &str, args: &[String]) -> Result<i32, Failure> {
   Ok(0)
 }
 
+async fn set_parent(target: &str, parent: &str) -> Result<i32, Failure> {
+  let parent = match parent {
+    "--top-level" => None,
+    name if !name.trim().is_empty() && !name.starts_with("--") => Some(name),
+    _ => return Err((2, "usage: wish session parent <session> <parent | --top-level>".into())),
+  };
+  let bridge = BridgeClient::from_environment("session")?;
+  let path = format!("peers/{}/parent", encode(target)?);
+  bridge
+    .send(with_json(bridge.client.post(bridge.url(&path, &[])?), json!({"parent": parent})))
+    .await
+    .map_err(refused)?;
+  println!("Changed parent.");
+  Ok(0)
+}
+
+async fn archive(target: &str) -> Result<i32, Failure> {
+  let bridge = BridgeClient::from_environment("session")?;
+  let path = format!("peers/{}/archive", encode(target)?);
+  let summary = bridge.send(bridge.client.post(bridge.url(&path, &[])?)).await.map_err(refused)?;
+  println!("Archived session [{}].", summary["session_id"].as_str().unwrap_or(target));
+  Ok(0)
+}
+
 async fn delete(target: &str) -> Result<i32, Failure> {
   let bridge = BridgeClient::from_environment("session")?;
-  let path = format!("peers/{}", encode(target));
+  let path = format!("peers/{}", encode(target)?);
   bridge.send(bridge.client.delete(bridge.url(&path, &[])?)).await.map_err(refused)?;
   println!("Deleted.");
   Ok(0)
@@ -208,7 +261,7 @@ async fn send(target: &str, args: &[String]) -> Result<i32, Failure> {
     return Err((2, "nothing to send".into()));
   }
   let bridge = BridgeClient::from_environment("session")?;
-  let path = format!("peers/{}/send", encode(target));
+  let path = format!("peers/{}/send", encode(target)?);
   let posted = bridge
     .send(with_json(bridge.client.post(bridge.url(&path, &[])?), json!({"text": text})))
     .await
@@ -227,7 +280,10 @@ fn with_json(request: reqwest::RequestBuilder, value: Value) -> reqwest::Request
 }
 
 /// A path segment, with what is not allowed there escaped.
-fn encode(name: &str) -> String {
+fn encode(name: &str) -> Result<String, Failure> {
+  if matches!(name, "" | "." | "..") {
+    return Err((2, "use a session ID or alias for this target".into()));
+  }
   let mut out = String::new();
   for byte in name.bytes() {
     match byte {
@@ -235,5 +291,5 @@ fn encode(name: &str) -> String {
       _ => out.push_str(&format!("%{byte:02X}")),
     }
   }
-  out
+  Ok(out)
 }

@@ -5,7 +5,9 @@ use crate::protocol::{
   ContentBlock, Message,
   model_use::tool::{tool_result_is_error, tool_result_text},
 };
-use crate::storage::management::{ConversationEntry, ConversationRow, RecordPage, SessionFilter};
+use crate::storage::management::{
+  ConversationEntry, ConversationRow, RecordPage, SessionFilter, SessionScope,
+};
 use crate::{
   session::{Entry, EntryId, Generation, GenerationStatus, SessionConfig, SessionReader},
   storage::{ReadList, StoredValue},
@@ -27,6 +29,8 @@ pub struct SessionQuery {
   pub folder: Option<String>,
   /// Every session, wherever it is, instead of a folder's listing.
   pub flat: bool,
+  pub scope: SessionScope,
+  pub parent: Option<String>,
 }
 impl Default for SessionQuery {
   fn default() -> Self {
@@ -39,6 +43,8 @@ impl Default for SessionQuery {
       order: "desc".into(),
       folder: None,
       flat: false,
+      scope: SessionScope::Root,
+      parent: None,
     }
   }
 }
@@ -60,6 +66,8 @@ impl SessionQuery {
       order: self.order,
       folder: self.folder,
       flat: self.flat,
+      scope: self.scope,
+      parent: self.parent,
     })
   }
 }
@@ -99,13 +107,15 @@ pub async fn conversations(app: Arc<App>, query: SessionQuery) -> Result<Value, 
     Ok(project_list(RecordPage {
       items: page.items.into_iter().map(project_conversation).collect(),
       next: page.next,
+      total: page.total,
     }))
   })
   .await
 }
 
 pub async fn get(app: Arc<App>, id: String) -> Result<Value, ApplicationError> {
-  Ok(app.get_session(&id).await?.describe())
+  let slot = app.get_session(&id).await?;
+  blocking(move || slot.describe_relationships()).await
 }
 pub async fn environment(app: Arc<App>, id: String) -> Result<Value, ApplicationError> {
   Ok(json!(app.get_session(&id).await?.aliases.snapshot()))
@@ -671,7 +681,7 @@ fn project_list(mut page: RecordPage<Value>) -> Value {
   for record in &mut page.items {
     crate::application::session::project_record(record);
   }
-  json!({"items":page.items,"next":page.next})
+  json!({"items":page.items,"next":page.next,"total":page.total})
 }
 fn project_conversation(row: ConversationRow) -> Value {
   let mut value = match row.entry {

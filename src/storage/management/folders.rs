@@ -112,7 +112,7 @@ impl ManagementStore {
     archive: Option<&serde_json::Value>,
   ) -> Result<(), RepositoryError> {
     let mut db = self.lock()?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if &read_tree(&tx, &tree.root)? != tree
       || !tree
         .sessions
@@ -124,6 +124,7 @@ impl ManagementStore {
         "folder contents changed; review and try again".into(),
       ));
     }
+    super::archives::require_no_external_children(&tx, releases.iter().map(|(id, _)| *id))?;
     if let Some(manifest) = archive {
       super::archives::insert(&tx, manifest, None)?;
     }
@@ -188,17 +189,15 @@ impl ManagementStore {
   }
 }
 
-/// How many entries a folder holds directly, each counted along its table's index.
+/// How many entries a folder shows by default. Child sessions are reached through their parent,
+/// not counted in the folder listing, even when they have separate folder placements.
 pub(super) fn folder_size(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<u64> {
-  let mut size = 0;
-  for (table, column) in ENTRIES {
-    let count: i64 =
-      db.query_row(&format!("SELECT count(*) FROM {table} WHERE {column}=?1"), [id], |row| {
-        row.get(0)
-      })?;
-    size += count as u64;
-  }
-  Ok(size)
+  db.query_row(
+    "SELECT (SELECT count(*) FROM folders WHERE parent=?1) + \
+     (SELECT count(*) FROM sessions WHERE folder=?1 AND parent_id IS NULL)",
+    [id],
+    |row| row.get::<_, i64>(0).map(|count| count as u64),
+  )
 }
 
 pub(super) fn folder_row(row: &Row) -> rusqlite::Result<FolderRecord> {

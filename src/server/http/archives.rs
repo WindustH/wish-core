@@ -26,8 +26,10 @@ pub(super) fn optional_body<T: serde::de::DeserializeOwned + Default>(
 pub async fn archive(
   State(app): State<Arc<App>>,
   Path(id): Path<String>,
+  headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-  Ok(Json(archives::package(&app, id, false, Include::default()).await?))
+  let actor = super::bridge::management_actor(&app, &headers).await?;
+  Ok(Json(archives::package_as(&app, id, false, Include::default(), actor).await?))
 }
 pub async fn export(
   State(app): State<Arc<App>>,

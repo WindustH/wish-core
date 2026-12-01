@@ -4,7 +4,7 @@ use super::{
   bridge_access,
   command_trace::CommandTrace,
   error::ApplicationError,
-  peer_commands::{self as peers, Changes, NewSession, Send},
+  peer_commands::{self as peers, Changes, List, NewSession, ParentChange, Send},
   session::SessionSlot,
 };
 use crate::{
@@ -18,23 +18,48 @@ use std::sync::Arc;
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionRequest {
-  List,
-  Show { target: String },
-  Create { input: NewSession },
-  Configure { target: String, input: Changes },
-  Delete { target: String },
-  Send { target: String, input: Send },
+  List {
+    #[serde(default, skip_serializing_if = "List::is_empty")]
+    input: List,
+  },
+  Show {
+    target: String,
+  },
+  #[serde(alias = "spawn")]
+  Create {
+    input: NewSession,
+  },
+  Configure {
+    target: String,
+    input: Changes,
+  },
+  Parent {
+    target: String,
+    input: ParentChange,
+  },
+  Archive {
+    target: String,
+  },
+  Delete {
+    target: String,
+  },
+  Send {
+    target: String,
+    input: Send,
+  },
 }
 pub fn specification() -> Tool {
   Tool {
     name: "session".into(),
-    description: "Manage sessions: list, show, create, configure, delete, send. Targets are session names, IDs, or environment aliases such as $WISH_SESSION_ID_1; $WISH_SESSION_ID_0 is yourself. Only configure yourself or sessions you created; only delete sessions you created. send delivers text directly to the target session's input queue and wakes it; no group or separate transcript is created. Replies are not forwarded automatically: use send to reply. Use input for action-specific fields: create {name,instructions,model,provider,cwd,shell}; configure {name,model,provider,instructions}; send {text}.".into(),
+    description: r#"Manage sessions by name, ID, or environment alias ($WISH_SESSION_ID_0 is yourself). list includes all sessions by default; list input {scope:"root"} lists top-level sessions, or {parent} lists direct children. create (also spawn) makes a child of this session unless input.top_level is true; input also accepts name, instructions, model, provider, cwd, shell. configure {name,model,provider,instructions} and parent {parent} may change yourself or a session you made; set parent to null for top-level. delete and archive only target sessions you created, not yourself. An archive can include descendants on creator-linked branches, but merely mounting a session does not grant archive rights. send {text} queues input and wakes the target; replies need a send of their own."#.into(),
     input_schema: json!({"type":"object","properties":{
-      "action":{"type":"string","enum":["list","show","create","configure","delete","send"]},
+      "action":{"type":"string","enum":["list","show","create","spawn","configure","parent","archive","delete","send"]},
       "target":{"type":"string","description":"Session name or ID"},
       "input":{"type":"object","properties":{
         "name":{"type":"string"},"instructions":{"type":"string"},"model":{"type":"string"},
         "provider":{"type":"string"},"cwd":{"type":"string"},"shell":{"type":"boolean"},
+        "top_level":{"type":"boolean"},"scope":{"type":"string","enum":["root","all"]},
+        "parent":{"type":"string","nullable":true,"description":"Parent session ID, alias or name (null explicitly clears it for parent action)"},
         "text":{"type":"string","x-preserve-whitespace":true}
       },"additionalProperties":false}
     },"required":["action"],"additionalProperties":false}),
@@ -48,8 +73,15 @@ pub fn parse_request(arguments: &Value) -> Result<SessionRequest, ApplicationErr
       r#"{"action":"list"}"#,
     ))
   };
-  let normalized =
-    crate::tool::arguments::normalize(arguments, &specification().input_schema).map_err(invalid)?;
+  let mut schema = specification().input_schema;
+  if arguments["action"] == "parent" {
+    // Keep explicit null for promotion to top-level. Serde checks the nullable field's type;
+    // providers such as Antigravity need a single advertised type plus `nullable`.
+    let input = &mut schema["properties"]["input"];
+    input["required"] = json!(["parent"]);
+    input["properties"]["parent"] = json!({});
+  }
+  let normalized = crate::tool::arguments::normalize(arguments, &schema).map_err(invalid)?;
   serde_json::from_value(normalized).map_err(|error| invalid(error.to_string()))
 }
 pub async fn execute(
@@ -57,23 +89,39 @@ pub async fn execute(
   slot: Arc<SessionSlot>,
   mut request: SessionRequest,
 ) -> Result<Value, ApplicationError> {
-  match &mut request {
+  let parent = match &mut request {
     SessionRequest::Show { target }
     | SessionRequest::Configure { target, .. }
+    | SessionRequest::Archive { target }
     | SessionRequest::Delete { target }
-    | SessionRequest::Send { target, .. } => *target = slot.aliases.expand(target)?,
-    _ => {}
+    | SessionRequest::Send { target, .. } => {
+      *target = slot.aliases.expand(target)?;
+      None
+    }
+    SessionRequest::List { input } => input.parent.as_mut(),
+    SessionRequest::Parent { target, input } => {
+      *target = slot.aliases.expand(target)?;
+      input.parent.as_mut()
+    }
+    SessionRequest::Create { .. } => None,
+  };
+  if let Some(parent) = parent {
+    *parent = slot.aliases.expand(parent)?;
   }
   app.lifecycle.require_open()?;
   slot.require_live()?;
   let id = slot.get_descriptor().id;
   match request {
-    SessionRequest::List => peers::list_inner(app, id, slot).await,
+    SessionRequest::List { input } => peers::list_inner(app, id, slot, input).await,
     SessionRequest::Show { target } => peers::show_inner(app, (id, target), slot).await,
-    SessionRequest::Create { input } => peers::create_inner(app, id, slot, input).await,
+    SessionRequest::Create { input } => peers::create_inner(app, slot, input).await,
     SessionRequest::Configure { target, input } => {
       peers::configure_inner(app, (id, target), slot, input).await
     }
+    SessionRequest::Parent { target, input } => {
+      peers::set_parent_inner(app, target, slot, input).await
+    }
+    SessionRequest::Archive { target } => peers::archive_inner(app, target, slot).await,
     SessionRequest::Delete { target } => {
       peers::delete_inner(app, (id, target), slot).await.map(|()| json!({"deleted":true}))
     }
@@ -118,8 +166,9 @@ pub async fn list(
   app: Arc<App>,
   id: String,
   token: Option<&str>,
+  input: List,
 ) -> Result<Value, ApplicationError> {
-  command(app, id, token, SessionRequest::List).await
+  command(app, id, token, SessionRequest::List { input }).await
 }
 
 pub async fn show(
@@ -146,6 +195,23 @@ pub async fn configure(
   input: Changes,
 ) -> Result<Value, ApplicationError> {
   command(app, id, token, SessionRequest::Configure { target, input }).await
+}
+
+pub async fn set_parent(
+  app: Arc<App>,
+  (id, target): (String, String),
+  token: Option<&str>,
+  input: ParentChange,
+) -> Result<Value, ApplicationError> {
+  command(app, id, token, SessionRequest::Parent { target, input }).await
+}
+
+pub async fn archive(
+  app: Arc<App>,
+  (id, target): (String, String),
+  token: Option<&str>,
+) -> Result<Value, ApplicationError> {
+  command(app, id, token, SessionRequest::Archive { target }).await
 }
 
 pub async fn delete(

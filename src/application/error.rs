@@ -152,6 +152,7 @@ impl From<crate::storage::repository_error::RepositoryError> for ApplicationErro
       RepositoryError::Conflict(message) => Self::conflict(message),
       RepositoryError::Invalid(message) => Self::invalid(message),
       RepositoryError::Missing => Self::not_found(),
+      RepositoryError::MissingNamed(message) => Self { message, ..Self::not_found() },
       other => Self::internal(other),
     }
   }

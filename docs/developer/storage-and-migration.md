@@ -9,7 +9,7 @@ Wish stores durable state in two SQLite databases inside `data_dir` (`wish.sqlit
 - **Transactions & rehearsals**: Writes execute inside `Storage::transaction(move |tx| ...)` closures on the storage thread, invalidating cached entries only after commit. Read-only transactions (`Storage::rehearse`) run identically and roll back unconditionally without populating the cache.
 - **Type safety (`StoredValue::KIND`)**: Stored types in `src/session/persistence.rs` declare fixed `KIND` strings (`wish_core::session::...`); mismatched reads fail with `TypeMismatch`.
 - **Lists & position release**: Lists store elements as `(list_key, position)` rows (`schema_version = 4` interns list names in `wish_list_keys`). Queue cancellations shift tail positions (`remove_item`), whereas history pruning zeroes values in place (`release_items`) so entry IDs and history sequences never renumber.
-- **History index & vacuuming**: `storage::history_index` maintains filter columns and FTS5/trigram tables in the same transaction as history writes. Databases open in WAL mode (`NORMAL` sync) with incremental `auto_vacuum`; `Storage::shrink` optimizes FTS segments and truncates free trailing pages after session deletion, while `Storage::vacuum` rebuilds after bulk pruning. `Storage::shutdown` performs a `FULL` WAL checkpoint before closing.
+- **History index & vacuuming**: `storage::history_index` maintains structured history filter columns in the same transaction as history writes. Databases open in WAL mode (`NORMAL` sync) with incremental `auto_vacuum`; `Storage::shrink` truncates free trailing pages after session deletion, while `Storage::vacuum` rebuilds after bulk pruning. `Storage::shutdown` performs a `FULL` WAL checkpoint before closing.
 
 ## Blobs, linked files, and aliases
 
@@ -24,7 +24,7 @@ Wish stores durable state in two SQLite databases inside `data_dir` (`wish.sqlit
 
 `server::run` runs `migration::run(&config_path)` once under `.wish.lock` before typed config parsing or `Storage::open`. Runtime code handles only the current schema (`schema_version = 4`, `deny_unknown_fields` on config).
 
-`data_dir/format.json` tracks `{"version": N}` against `LATEST = 15`. When `N < LATEST`, Wish snapshots `wish.sqlite`, `management.sqlite` (via `VACUUM INTO`), and `config.json` into `data_dir/backups/`, runs each pending `m<NNNN>_<name>.rs` step idempotently over raw SQL/JSON inside transactions, commits `wish.sqlite` then `management.sqlite`, updates `config.json` if touched, writes `format.json`, and vacuums both databases.
+`data_dir/format.json` tracks `{"version": N}` against `LATEST = 17`. When `N < LATEST`, Wish snapshots `wish.sqlite`, `management.sqlite` (via `VACUUM INTO`), and `config.json` into `data_dir/backups/`, runs each pending `m<NNNN>_<name>.rs` step idempotently over raw SQL/JSON inside transactions, commits `wish.sqlite` then `management.sqlite`, updates `config.json` if touched, writes `format.json`, and vacuums both databases.
 
 | Step | Change |
 | --- | --- |
@@ -43,3 +43,13 @@ Wish stores durable state in two SQLite databases inside `data_dir` (`wish.sqlit
 | `m0013` | Strip saved `user-agent: claude-cli/...` headers from `anthropic` preset providers. |
 | `m0014` | Add `history_search` and `history_search_delivery = "command"` to `defaults.tools`. |
 | `m0015` | Drop retired group tables and schedule cleanup of orphaned group blob directories. |
+| `m0016` | Drop retired full-text history search tables, retaining the structured history index. |
+| `m0017` | Add the indexed `sessions.parent_id` display relation; existing sessions remain roots unless their descriptor already records a parent. |
+
+## Session hierarchy and removal
+
+`parent_id` groups sessions for browsing, not for granting credentials. The bridge sets `created_by` from the authenticated caller; moving or promoting a session never rewrites it. Public session browsing applies root/all/exact-parent filters before counting and paging. Runtime and disk-maintenance queries include every session.
+
+The management database writes a relation change and its descriptor revision together. Live index writers share the descriptor lock with this operation. Parent existence and cycle detection are checked in the same transaction as the update; folder placement and the first published descriptor are also atomic.
+
+A group archive prepares each member in session-ID order, checks authority, writes and verifies a single ZIP, and rechecks the captured tree when committing the catalog entry and all member cleanup journals. Post-commit filesystem cleanup can resume after a crash. A plain session delete never cascades to children.

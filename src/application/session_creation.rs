@@ -141,6 +141,7 @@ impl App {
       initial_input_digest,
       pending_selection: None,
       created_by: input.created_by,
+      parent_id: input.parent_id,
       id,
       provider: input.provider,
       cwd: input.cwd,
@@ -221,7 +222,7 @@ impl App {
     };
     let id = descriptor.id.clone();
     let temporary = (descriptor.id.clone(), descriptor.temp_dir.clone());
-    let slot = match self.open_slot(descriptor, session).await {
+    let slot = match self.open_slot(descriptor, session, folder.as_deref()).await {
       Ok(slot) => slot,
       Err(error) => {
         let (storage, management) = (self.storage.clone(), self.management.clone());
@@ -242,30 +243,6 @@ impl App {
         return Err(error);
       }
     };
-    if let Some(folder) = folder {
-      let management = self.management.clone();
-      let id = slot.get_descriptor().id;
-      if let Err(error) = blocking(move || Ok(management.place(&[id], Some(&folder))?)).await {
-        let mut session = slot.session.clone().lock_owned().await;
-        let owner = slot.clone();
-        let management = self.management.clone();
-        if let Err(cleanup) = blocking(move || {
-          session.delete()?;
-          owner.mark_deleted();
-          management.delete(&owner.get_descriptor().id)?;
-          Ok(())
-        })
-        .await
-        {
-          eprintln!("rolling back session placement: {cleanup}");
-        } else {
-          super::draft_uploads::discard(self, &temporary.0).await;
-          let _ = tokio::fs::remove_dir_all(&shell_directory).await;
-          let _ = super::session_temp::remove(&temporary.0, temporary.1.as_deref()).await;
-        }
-        return Err(error);
-      }
-    }
     self.sessions.lock().await.insert(slot.get_descriptor().id.clone(), slot.clone());
     if _draft_owner.is_some() {
       self.drafts.lock().await.adopted(&slot.get_descriptor().id);

@@ -143,8 +143,7 @@ impl BackgroundTools {
           eprintln!("background tool completion: {error}");
         } else if owner.require_live().is_ok() {
           let _ = owner.events.send(json!({"type":"history_changed"}));
-          let _ =
-            server.events.send(json!({"type":"session_changed","id":owner.get_descriptor().id}));
+          owner.announce_change();
           if epoch == owner.get_schedule_epoch() && !server.lifecycle.stop.is_cancelled() {
             owner.schedule(&server);
           }

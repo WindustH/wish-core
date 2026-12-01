@@ -262,7 +262,7 @@ impl SessionTools {
       }
       let _ = slot.events.send(json!({"type":"history_changed"}));
       if slot.require_live().is_ok() {
-        let _ = owner.events.send(json!({"type":"session_changed","id":slot.get_descriptor().id}));
+        slot.announce_change();
         if epoch == Some(slot.get_schedule_epoch()) && !owner.lifecycle.stop.is_cancelled() {
           slot.schedule(&owner);
         }

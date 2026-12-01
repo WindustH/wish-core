@@ -240,6 +240,37 @@ Each capability has an enable toggle and, for CLI-capable tools, a delivery mode
 | `mcp`, `skills` | `true` | — | Shell commands (`wish mcp`, `wish skill`) |
 | `image_generate`, `video_generate`, `audio_generate`, `audio_transcribe` | `false` | `*_delivery` | `"tool"` |
 
+### Session management commands
+
+Enable the session's `sessions` capability to list, message, or manage other sessions.
+With shell access, `wish session create NAME` creates a child of the calling session.
+`wish session spawn` is an alias for `create`. Both accept `--top-level` to keep the new
+session at the top level, and `--model`, `--provider`, `--cwd`, `--instructions` and
+`--no-shell` to override the normal creation defaults. There is no model request until the
+new session receives input or is run.
+
+```sh
+wish session spawn "Test reviewer" --no-shell
+wish session create "Independent research" --top-level
+wish session list
+wish session list --root
+wish session list --parent '$WISH_SESSION_ID_0'
+wish session show 'Test reviewer'
+wish session send 'Test reviewer' 'Check the regression tests.'
+```
+
+`list` includes descendants unless filtered. `--root` selects top-level sessions, and
+`--parent` selects only the named session's direct children. List and show print usable IDs
+or aliases and indicate the parent. Use an ID or alias when names are ambiguous.
+
+`wish session parent CHILD PARENT` changes a display link; use `--top-level` in place
+of `PARENT` to clear it. A session can move or configure itself and sessions it created.
+Parent placement does not grant management permission. `wish session delete` and
+`wish session archive` cannot target the calling session. A group archive must authorize every
+member and fails while any member is busy.
+The direct `session` tool uses the same permissions and creation defaults when delivered
+as a tool. See [the HTTP API](api.md#parent-sessions-and-subagents) for details.
+
 ## Proxy and shell
 
 - **`proxy`**: `mode` can be `"environment"` (reads `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`), `"manual"` (`url` plus optional `username` and `password`), or `"direct"`. Manual proxy URLs support HTTP, HTTPS, SOCKS5 (local DNS) and SOCKS5H (proxy DNS). Individual providers, accounts, extension services, and HTTP MCP servers can opt out via `proxy_enabled: false`.

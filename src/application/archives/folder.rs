@@ -40,6 +40,7 @@ async fn release_tree(
     {
       return Err(Error::conflict("folder contents changed; review and try again"));
     }
+    db.check_folder_release_sessions(&tree)?;
     Ok(tree)
   })
   .await?;

@@ -162,9 +162,7 @@ pub async fn delete(app: &Arc<App>, id: &str) -> Result<(), ApplicationError> {
   let id = id.to_owned();
   app
     .lifecycle
-    .while_open(|| {
-      app.lifecycle.tasks.spawn(async move { release(&owner, &id, None).await.map(|_| ()) })
-    })
+    .while_open(|| app.lifecycle.tasks.spawn(async move { delete_one(&owner, &id).await }))
     .ok_or_else(ApplicationError::shutting_down)?
     .await
     .map_err(ApplicationError::internal)?
@@ -175,6 +173,7 @@ pub(super) struct ReleaseTarget {
   pub id: String,
   pub slot: Option<Arc<SessionSlot>>,
   pub record: Value,
+  pub parent_id: Option<String>,
   pub journal: PendingRelease,
   pub idle: Option<OwnedMutexGuard<Session>>,
   _publication: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
@@ -225,7 +224,10 @@ pub(super) async fn prepare_release(
   if let Some(path) = &temp {
     super::session_temp::validate(id, path)?;
   }
+  // Keep relationship metadata through packaging, which takes (and scrubs) the record.
+  let parent_id = record["session"]["parent_id"].as_str().map(str::to_owned);
   Ok(ReleaseTarget {
+    parent_id,
     id: id.to_owned(),
     slot,
     record,
@@ -238,54 +240,65 @@ pub(super) async fn prepare_release(
   })
 }
 
-pub(super) async fn release(
+async fn delete_one(app: &Arc<App>, id: &str) -> Result<(), ApplicationError> {
+  let db = app.management.clone();
+  let check = id.to_owned();
+  // Refuse a known parent before even acquiring its session locks. The transaction below
+  // repeats this check to catch a child created or mounted while the locks were acquired.
+  blocking(move || Ok(db.check_session_leaf(&check)?)).await?;
+  let target = prepare_release(app, id, false).await?;
+  let db = app.management.clone();
+  let target = blocking(move || {
+    let commit = || Ok(db.begin_delete(&target.id, &target.journal)?);
+    if let Some(slot) = &target.slot {
+      slot.commit_archive(commit)?;
+    } else {
+      commit()?;
+    }
+    Ok(target)
+  })
+  .await?;
+  finish_target(app, target, None).await
+}
+
+pub(super) async fn export(
   app: &Arc<App>,
   id: &str,
-  package: Option<(bool, super::archives::Include)>,
+  options: super::archives::Include,
+  actor: Option<&super::session::Descriptor>,
 ) -> Result<Value, ApplicationError> {
-  let mut target = prepare_release(app, id, package.is_some_and(|(export, _)| !export)).await?;
-  let mut summary = Value::Null;
-  if let Some((export, options)) = package {
-    let owner = app.clone();
-    (summary, target) = crate::application::error::package_work(true, move || {
-      let sender = target.idle.as_ref().map(|session| session.create_sender());
-      let _frozen = sender.as_ref().map(|sender| sender.freeze_publication()).transpose()?;
-      let manifest =
-        super::archives::session::pack(&owner, &target.id, target.record.take(), options, export)?;
-      let commit =
-        || super::archives::persist(&owner, &manifest, (!export).then_some(&target.journal));
-      if !export && let Some(slot) = &target.slot {
-        slot.commit_archive(commit)?;
-      } else {
-        commit()?;
-      }
-      Ok((manifest, target))
-    })
-    .await?;
-    if export {
-      return Ok(summary);
-    }
-  } else {
-    let db = app.management.clone();
-    target = blocking(move || {
-      let commit = || Ok(db.begin_delete(&target.id, &target.journal)?);
-      if let Some(slot) = &target.slot {
-        slot.commit_archive(commit)?;
-      } else {
-        commit()?;
-      }
-      Ok(target)
-    })
-    .await?;
+  let mut target = prepare_release(app, id, false).await?;
+  if let Some(actor) = actor
+    && !super::peer_commands::may_manage_id(
+      actor,
+      id,
+      target.record["session"]["created_by"].as_str(),
+    )
+  {
+    return Err(ApplicationError {
+      kind: super::error::ErrorKind::Forbidden,
+      message: "you cannot export this session".into(),
+      details: Some(json!({"refused_ids":[id]})),
+    });
   }
-  finish_target(app, target, summary.is_object().then_some(&summary)).await?;
-  Ok(summary)
+  let owner = app.clone();
+  super::error::package_work(true, move || {
+    let sender = target.idle.as_ref().map(|session| session.create_sender());
+    let _frozen = sender.as_ref().map(|sender| sender.freeze_publication()).transpose()?;
+    let manifest =
+      super::archives::session::pack(&owner, &target.id, target.record.take(), options, true)?;
+    super::archives::persist(&owner, &manifest, None)?;
+    Ok(manifest)
+  })
+  .await
 }
 
 pub(super) async fn finish_target(
   app: &Arc<App>,
   mut target: ReleaseTarget,
-  archive: Option<&Value>,
+  // Solo archives use the catalog's legacy pending column; group/folder releases use
+  // one per-session journal tied to the shared ZIP.
+  solo_archive: Option<&str>,
 ) -> Result<(), ApplicationError> {
   let id = target.id.as_str();
   let slot = &target.slot;
@@ -327,15 +340,12 @@ pub(super) async fn finish_target(
   if let Some(slot) = slot {
     let _ = slot.events.send(json!({"type":"deleted"}));
   }
-  if let Some(summary) = archive {
-    let _ = app.events.send(json!({"type":"session_archived","id":id,"archive":summary}));
-  }
-  let _ = app.events.send(json!({"type":"session_deleted","id":id}));
+  let _ = app.events.send(json!({"type":"session_deleted","id":id,"parent_id":target.parent_id}));
   deletion?;
   detach_files(app, id, temp).await?;
   let db = app.management.clone();
   let owner = id.to_owned();
-  let pending_archive = archive.and_then(|m| m["archive_id"].as_str()).map(str::to_owned);
+  let pending_archive = solo_archive.map(str::to_owned);
   blocking(move || {
     if let Some(id) = pending_archive {
       db.finish_release(&id)?;

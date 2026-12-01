@@ -10,7 +10,7 @@ mod sessions;
 mod usage;
 
 pub use folders::{FolderRecord, FolderTree};
-pub use sessions::{ConversationEntry, ConversationRow, RecordPage, SessionFilter};
+pub use sessions::{ConversationEntry, ConversationRow, RecordPage, SessionFilter, SessionScope};
 pub use usage::{IndexedModelCall, StreamAggregate, StreamSample, Usage, UsageBucket};
 
 use crate::storage::repository_error::RepositoryError;
@@ -29,9 +29,10 @@ pub struct ManagementStore {
 
 /// The tables, as a new file gets them; format migrations bring an older file here.
 const SCHEMA: &str = "
-  CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, record TEXT NOT NULL, folder TEXT, pinned INTEGER NOT NULL DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, record TEXT NOT NULL, folder TEXT, pinned INTEGER NOT NULL DEFAULT 0, parent_id TEXT);
   CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC,id);
   CREATE INDEX IF NOT EXISTS sessions_folder ON sessions(folder,pinned DESC,updated_at DESC,id);
+  CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent_id,updated_at DESC,id);
   CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, parent TEXT, pinned INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
   CREATE INDEX IF NOT EXISTS folders_parent ON folders(parent,pinned DESC,name COLLATE NOCASE);
   CREATE TABLE IF NOT EXISTS calls(session TEXT NOT NULL,position INTEGER NOT NULL,provider TEXT NOT NULL,model TEXT NOT NULL,started_at INTEGER NOT NULL,record TEXT NOT NULL,PRIMARY KEY(session,position));

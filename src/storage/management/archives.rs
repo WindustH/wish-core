@@ -1,8 +1,9 @@
 //! Durable package catalog. A pending session release can be finished after restart.
 use super::{ManagementStore, RepositoryError};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 pub(super) const SCHEMA:&str = "
 CREATE TABLE IF NOT EXISTS archives(id TEXT PRIMARY KEY,kind TEXT NOT NULL,session_id TEXT,batch_id TEXT,name TEXT NOT NULL,archived_at INTEGER NOT NULL,bytes INTEGER NOT NULL,manifest TEXT NOT NULL,expires INTEGER,pending TEXT);
@@ -53,6 +54,82 @@ pub fn insert(
     params![fields.archive_id,fields.kind,fields.session_id,fields.batch_id,fields.name,fields.archived_at,fields.archive_bytes,manifest.to_string(),fields.expires_at,journal])?;
   Ok(())
 }
+/// The structural release set, read from the index before taking any session locks.
+/// Ignore status, names and other edits that are unrelated to membership or authorization.
+#[derive(PartialEq, Eq, Serialize)]
+pub(crate) struct SessionTree {
+  pub root: String,
+  /// Session ID order is also the lock order shared by group and folder releases.
+  pub members: Vec<SessionMember>,
+}
+#[derive(PartialEq, Eq, Serialize)]
+pub(crate) struct SessionMember {
+  pub id: String,
+  pub parent_id: Option<String>,
+  pub created_by: Option<String>,
+}
+
+fn read_session_tree(db: &Connection, root: &str) -> Result<SessionTree, RepositoryError> {
+  let mut query = db.prepare(
+    "WITH RECURSIVE tree(id) AS (SELECT id FROM sessions WHERE id=?1 \
+     UNION SELECT s.id FROM sessions s JOIN tree ON s.parent_id=tree.id) \
+     SELECT s.id,s.parent_id,json_extract(s.record,'$.session.created_by') \
+     FROM tree JOIN sessions s USING(id) ORDER BY s.id",
+  )?;
+  let members: Vec<_> = query
+    .query_map([root], |row| {
+      Ok(SessionMember { id: row.get(0)?, parent_id: row.get(1)?, created_by: row.get(2)? })
+    })?
+    .collect::<Result<_, _>>()?;
+  if members.is_empty() {
+    return Err(RepositoryError::Missing);
+  }
+  Ok(SessionTree { root: root.to_owned(), members })
+}
+
+fn require_same_session_tree(
+  db: &Connection,
+  expected: &SessionTree,
+) -> Result<(), RepositoryError> {
+  match read_session_tree(db, &expected.root) {
+    Ok(current) if &current == expected => Ok(()),
+    Ok(_) | Err(RepositoryError::Missing) => {
+      Err(RepositoryError::Conflict("session subagents changed; review and try again".into()))
+    }
+    Err(error) => Err(error),
+  }
+}
+
+pub(super) fn require_leaf(db: &Connection, id: &str) -> Result<(), RepositoryError> {
+  if db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE parent_id=?1)", [id], |r| r.get(0))? {
+    return Err(RepositoryError::Conflict(
+      "session has subagents; archive the group instead".into(),
+    ));
+  }
+  Ok(())
+}
+
+/// Check a folder release does not strand a structural child in a different folder.
+pub(super) fn require_no_external_children<'a>(
+  db: &Connection,
+  ids: impl Iterator<Item = &'a str>,
+) -> Result<(), RepositoryError> {
+  let ids: HashSet<_> = ids.collect();
+  let mut query = db.prepare("SELECT id FROM sessions WHERE parent_id=?1")?;
+  for parent in &ids {
+    let mut children = query.query([parent])?;
+    while let Some(row) = children.next()? {
+      if !ids.contains(row.get_ref(0)?.as_str().map_err(RepositoryError::internal)?) {
+        return Err(RepositoryError::Conflict(
+          "folder contains a session with subagents outside the folder; archive the group instead"
+            .into(),
+        ));
+      }
+    }
+  }
+  Ok(())
+}
+
 pub(super) fn journal_delete(
   tx: &Connection,
   id: &str,
@@ -68,6 +145,52 @@ pub(super) fn journal_delete(
   Ok(())
 }
 impl ManagementStore {
+  pub(crate) fn session_tree(&self, root: &str) -> Result<SessionTree, RepositoryError> {
+    read_session_tree(&*self.lock()?, root)
+  }
+
+  pub(crate) fn check_session_tree(&self, expected: &SessionTree) -> Result<(), RepositoryError> {
+    require_same_session_tree(&*self.lock()?, expected)
+  }
+
+  pub(crate) fn check_session_leaf(&self, id: &str) -> Result<(), RepositoryError> {
+    require_leaf(&*self.lock()?, id)
+  }
+
+  pub(crate) fn check_folder_release_sessions(
+    &self,
+    tree: &super::FolderTree,
+  ) -> Result<(), RepositoryError> {
+    require_no_external_children(
+      &*self.lock()?,
+      tree.sessions.iter().map(|member| member.id.as_str()),
+    )
+  }
+
+  /// Commit the verified shared ZIP and every member's cleanup journal together. A concurrent
+  /// create/mount wins before this transaction, invalidating the snapshot, or sees missing parents
+  /// after it. An archive never removes only part of the tree it captured.
+  pub(crate) fn release_session_group(
+    &self,
+    tree: &SessionTree,
+    releases: &[(&str, &PendingRelease)],
+    manifest: &Value,
+  ) -> Result<(), RepositoryError> {
+    let mut db = self.lock()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    require_same_session_tree(&tx, tree)?;
+    if !tree.members.iter().map(|member| member.id.as_str()).eq(releases.iter().map(|(id, _)| *id))
+    {
+      return Err(RepositoryError::internal("archive release set does not match session tree"));
+    }
+    insert(&tx, manifest, None)?;
+    for (id, journal) in releases {
+      journal_delete(&tx, id, journal)?;
+    }
+    tx.commit()?;
+    Ok(())
+  }
+
   pub fn archive_placement(&self, id: &str) -> Result<Value, RepositoryError> {
     let db = self.lock()?;
     let (folder, pinned): (Option<String>, bool) =
@@ -91,13 +214,19 @@ impl ManagementStore {
     path.reverse();
     Ok(json!({"folder":folder,"pinned":pinned,"folder_path":path}))
   }
-  pub fn record_archive(
+  pub(crate) fn record_archive(
     &self,
     data: &Value,
-    release: Option<&PendingRelease>,
+    release: Option<(&PendingRelease, &SessionTree)>,
   ) -> Result<Vec<String>, RepositoryError> {
     let mut db = self.lock()?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some((_, tree)) = release {
+      if tree.members.len() != 1 || data["session_id"].as_str() != Some(&tree.root) {
+        return Err(RepositoryError::internal("invalid release set for a single-session archive"));
+      }
+      require_same_session_tree(&tx, tree)?;
+    }
     let mut evicted = Vec::new();
     if data["expires_at"].is_number() {
       let size = data["archive_bytes"]
@@ -125,7 +254,7 @@ impl ManagementStore {
         tx.execute("DELETE FROM archives WHERE id=?", [id])?;
       }
     }
-    insert(&tx, data, release)?;
+    insert(&tx, data, release.map(|(journal, _)| journal))?;
     if release.is_some()
       && tx.execute("DELETE FROM sessions WHERE id=?", [data["session_id"].as_str()])? != 1
     {
@@ -236,7 +365,8 @@ impl ManagementStore {
   }
   pub fn begin_delete(&self, id: &str, journal: &PendingRelease) -> Result<(), RepositoryError> {
     let mut db = self.lock()?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    require_leaf(&tx, id)?;
     journal_delete(&tx, id, journal)?;
     tx.commit()?;
     Ok(())
@@ -256,12 +386,16 @@ impl ManagementStore {
     Ok(())
   }
   pub fn releasing(&self, owner: &str) -> Result<bool, RepositoryError> {
-    Ok(self.lock()?.query_row(
-      "SELECT EXISTS(SELECT 1 FROM archives WHERE session_id=?1 AND pending IS NOT NULL UNION ALL SELECT 1 FROM session_releases WHERE id=?1)",
-      [owner],
-      |r| r.get(0),
-    )?)
+    releasing(&*self.lock()?, owner)
   }
+}
+
+pub(super) fn releasing(db: &Connection, owner: &str) -> Result<bool, RepositoryError> {
+  Ok(db.query_row(
+    "SELECT EXISTS(SELECT 1 FROM archives WHERE session_id=?1 AND pending IS NOT NULL UNION ALL SELECT 1 FROM session_releases WHERE id=?1)",
+    [owner],
+    |r| r.get(0),
+  )?)
 }
 
 // Freeze the exact orphan rows in SQLite's file-backed temp database. Compression

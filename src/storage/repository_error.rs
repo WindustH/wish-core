@@ -8,6 +8,8 @@ pub enum RepositoryError {
   #[error("not found")]
   Missing,
   #[error("{0}")]
+  MissingNamed(String),
+  #[error("{0}")]
   Internal(String),
 }
 impl RepositoryError {

@@ -87,7 +87,7 @@ impl SessionSlot {
       if status.phase == crate::client::RetryPhase::Waiting {
         let descriptor = descriptor.read().unwrap();
         let _ = global.send(
-          json!({"type":"session_retry","id":descriptor.id,"name":descriptor.name,"retry":status}),
+          json!({"type":"session_retry","id":descriptor.id,"parent_id":descriptor.parent_id,"name":descriptor.name,"retry":status}),
         );
       }
       let mut live = live.lock().unwrap();
@@ -130,7 +130,7 @@ impl SessionSlot {
     if let SessionEvent::ModelStream(StreamEvent::Recovering { attempt, .. }) = event {
       let descriptor = self.get_descriptor();
       let _ = self.global_events.send(json!({
-        "type":"session_recovery","id":descriptor.id,"name":descriptor.name,"attempt":attempt
+        "type":"session_recovery","id":descriptor.id,"parent_id":descriptor.parent_id,"name":descriptor.name,"attempt":attempt
       }));
     }
     if let SessionEvent::ToolFinished { call, .. } = event {

@@ -1,10 +1,31 @@
 //! The session list's records: one per session, `{"session": descriptor, "status": status}`, as
-//! `SessionSlot::persist_index` saves it; the list's filters read JSON paths out of it. The list a
-//! user browses - folders, sessions, arranged as `folders` tells - is `conversations`.
-use super::{ManagementStore, folders::folder_size};
-use crate::storage::repository_error::RepositoryError;
-use rusqlite::{OptionalExtension, params};
-use serde_json::Value;
+//! `SessionSlot::persist_index` saves it. Parent sessions are independent of folder placement.
+use super::{
+  ManagementStore,
+  folders::{folder_size, require_folder},
+};
+use crate::{storage::repository_error::RepositoryError, utils::time::Timestamp};
+use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, named_params, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionScope {
+  #[default]
+  Root,
+  All,
+}
+
+/// An exact parent takes precedence over scope. Keeping the predicates separate allows SQLite
+/// to use the parent index for roots and direct children alike.
+fn parent_filter(scope: SessionScope, parent: Option<&str>) -> &'static str {
+  match (scope, parent) {
+    (SessionScope::All, None) => ":parent IS NULL",
+    _ => "parent_id IS :parent",
+  }
+}
 
 pub struct SessionFilter {
   pub start: usize,
@@ -15,8 +36,11 @@ pub struct SessionFilter {
   pub order: String,
   /// The folder whose listing `conversations` gives; none for the root.
   pub folder: Option<String>,
-  /// Every session, wherever it is, instead of a folder's listing.
+  /// Matching sessions wherever they are, instead of a folder's listing.
   pub flat: bool,
+  pub scope: SessionScope,
+  /// Direct children of this session, independent of folder placement and scope.
+  pub parent: Option<String>,
 }
 impl SessionFilter {
   fn direction(&self) -> Result<&'static str, RepositoryError> {
@@ -29,23 +53,234 @@ impl SessionFilter {
       _ => Err(RepositoryError::invalid("order must be asc or desc")),
     }
   }
+  fn session_source(&self) -> String {
+    let parents = parent_filter(self.scope, self.parent.as_deref());
+    format!("FROM sessions WHERE {parents} AND {SESSION_FILTER}")
+  }
+  fn session_total(&self, db: &Connection, source: &str) -> rusqlite::Result<i64> {
+    db.query_row(
+      &format!("SELECT count(*) {source}"),
+      named_params! {":parent": self.parent, ":query": self.query, ":phase": self.phase, ":tag": self.tag},
+      |row| row.get(0),
+    )
+  }
 }
-/// The session records a query selects, its parameters 1 to 3: words in the name or id, a phase
-/// (or `running`) and a tag.
-const SESSION_FILTER: &str = "(?1='' OR instr(lower(json_extract(record,'$.session.name')),lower(?1))>0 OR instr(lower(id),lower(?1))>0) AND (?2='' OR json_extract(record,'$.status.phase')=?2 OR (?2='running' AND json_extract(record,'$.status.running')=1)) AND (?3='' OR EXISTS(SELECT 1 FROM json_each(json_extract(record,'$.status.metadata.tags')) WHERE value=?3))";
+/// Words in the name or id, a phase (or `running`) and a tag.
+const SESSION_FILTER: &str = "(:query='' OR instr(lower(json_extract(record,'$.session.name')),lower(:query))>0 OR instr(lower(id),lower(:query))>0) AND (:phase='' OR json_extract(record,'$.status.phase')=:phase OR (:phase='running' AND json_extract(record,'$.status.running')=1)) AND (:tag='' OR EXISTS(SELECT 1 FROM json_each(json_extract(record,'$.status.metadata.tags')) WHERE value=:tag))";
+
+fn session_exists(db: &Connection, id: &str) -> rusqlite::Result<bool> {
+  db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [id], |row| row.get(0))
+}
+
+/// Validate a new link inside the same transaction that writes it. UNION (not UNION ALL) also
+/// terminates if a pre-existing, manually edited database already contains a cycle.
+fn check_parent(db: &Connection, id: &str, parent: &str) -> Result<(), RepositoryError> {
+  if parent == id {
+    return Err(RepositoryError::invalid("session cannot be its own parent"));
+  }
+  if !session_exists(db, parent)? {
+    return Err(RepositoryError::MissingNamed("unknown parent session".into()));
+  }
+  let cycle = db.query_row(
+    "WITH RECURSIVE ancestors(id) AS (SELECT ?1 UNION SELECT s.parent_id
+       FROM sessions s JOIN ancestors a ON s.id=a.id WHERE s.parent_id IS NOT NULL)
+     SELECT EXISTS(SELECT 1 FROM ancestors WHERE id=?2)",
+    [parent, id],
+    |row| row.get::<_, bool>(0),
+  )?;
+  if cycle {
+    return Err(RepositoryError::invalid("session parent would create a cycle"));
+  }
+  Ok(())
+}
+
+fn revision(descriptor: &Value) -> Result<i64, RepositoryError> {
+  descriptor.get("revision").map_or(Ok(0), |revision| {
+    revision
+      .as_i64()
+      .filter(|n| *n >= 0)
+      .ok_or_else(|| RepositoryError::internal("invalid session revision"))
+  })
+}
+
+fn records(db: &Connection, sql: &str, params: impl Params) -> Result<Vec<Value>, RepositoryError> {
+  let mut statement = db.prepare(sql)?;
+  statement
+    .query_map(params, |row| row.get::<_, String>(0))?
+    .map(|row| serde_json::from_str(&row?).map_err(RepositoryError::internal))
+    .collect()
+}
+
+// StatusView keeps pending_questions as an array. A suspended child with a pending question
+// still contributes only one to attention via the OR predicate.
+const CHILD_COUNTS: &str = "count(child.id),
+  count(*) FILTER (WHERE json_extract(child.record,'$.status.running')=1),
+  count(*) FILTER (WHERE json_extract(child.record,'$.status.phase')='Suspended'
+                    OR json_array_length(child.record,'$.status.pending_questions')>0)";
+
+fn child_counts_row(row: &rusqlite::Row, start: usize) -> rusqlite::Result<Value> {
+  Ok(json!({
+    "total": row.get::<_, i64>(start)?,
+    "running": row.get::<_, i64>(start + 1)?,
+    "attention": row.get::<_, i64>(start + 2)?,
+  }))
+}
+
+/// Aggregate only the returned page's direct children, as a batch along sessions_parent.
+fn include_child_counts<'a>(
+  db: &Connection,
+  records: impl Iterator<Item = &'a mut Value>,
+) -> Result<(), RepositoryError> {
+  let records: Vec<_> = records.collect();
+  if records.is_empty() {
+    return Ok(());
+  }
+  let ids: Vec<_> = records.iter().filter_map(|record| record["session"]["id"].as_str()).collect();
+  let ids = serde_json::to_string(&ids).map_err(RepositoryError::internal)?;
+  let mut statement = db.prepare(&format!(
+    "SELECT child.parent_id,{CHILD_COUNTS} FROM sessions child
+     WHERE child.parent_id IN (SELECT value FROM json_each(?1)) GROUP BY child.parent_id"
+  ))?;
+  let mut counts = statement
+    .query_map([ids], |row| Ok((row.get::<_, String>(0)?, child_counts_row(row, 1)?)))?
+    .collect::<Result<HashMap<_, _>, _>>()?;
+  for record in records {
+    record["children"] = record["session"]["id"]
+      .as_str()
+      .and_then(|id| counts.remove(id))
+      .unwrap_or_else(|| json!({"total":0,"running":0,"attention":0}));
+  }
+  Ok(())
+}
 
 impl ManagementStore {
   pub fn save(&self, record: &Value) -> Result<(), RepositoryError> {
-    self.lock()? .execute(
-      "INSERT INTO sessions(id,updated_at,record) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,record=excluded.record",
-      params![
-        record["session"]["id"].as_str(),
-        record["session"]["updated_at"].as_i64(),
-        record.to_string()
-      ],
+    self.save_at_placement(record, None)
+  }
+
+  /// Publish a new record in its intended folder atomically, so a failed placement cannot leave
+  /// an exposed session a concurrent writer can make a parent.
+  pub fn save_in_folder(&self, record: &Value, folder: &str) -> Result<(), RepositoryError> {
+    self.save_at_placement(record, Some(folder))
+  }
+
+  fn save_at_placement(&self, record: &Value, folder: Option<&str>) -> Result<(), RepositoryError> {
+    let descriptor = &record["session"];
+    let id =
+      descriptor["id"].as_str().ok_or_else(|| RepositoryError::internal("missing session id"))?;
+    let timestamp = descriptor["updated_at"]
+      .as_i64()
+      .ok_or_else(|| RepositoryError::internal("invalid session timestamp"))?;
+    let revision = revision(descriptor)?;
+    let parent = match &descriptor["parent_id"] {
+      Value::Null => None,
+      Value::String(parent) => Some(parent.as_str()),
+      _ => return Err(RepositoryError::internal("invalid session parent id")),
+    };
+    let json = record.to_string();
+    let mut db = self.lock()?;
+    // The hot path (status/index updates) needs just one UPDATE. Parent changes and creation use
+    // the transaction below; a stale writer must not overwrite a newer descriptor/reparenting.
+    if folder.is_none() && db.execute(
+      "UPDATE sessions SET updated_at=max(updated_at,?2),
+         record=CASE WHEN ?2 < updated_at THEN json_set(?3,'$.session.updated_at',updated_at) ELSE ?3 END
+       WHERE id=?1 AND parent_id IS ?4 AND coalesce(json_extract(record,'$.session.revision'),0) <= ?5",
+      params![id, timestamp, json, parent, revision],
+    )? != 0 {
+      return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current: Option<(Option<String>, i64)> = tx.query_row(
+      "SELECT parent_id,coalesce(json_extract(record,'$.session.revision'),0) FROM sessions WHERE id=?1",
+      [id],
+      |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if let Some((_, current_revision)) = &current {
+      if revision < *current_revision {
+        return Err(RepositoryError::Conflict("session descriptor changed; try again".into()));
+      }
+    } else if super::archives::releasing(&tx, id)? {
+      return Err(RepositoryError::Conflict("session release is pending".into()));
+    }
+    if let Some(folder) = folder {
+      require_folder(&tx, folder)?;
+    }
+    if let Some(parent) = parent
+      && current.as_ref().and_then(|(previous, _)| previous.as_deref()) != Some(parent)
+    {
+      check_parent(&tx, id, parent)?;
+    }
+    tx.execute(
+      "INSERT INTO sessions(id,updated_at,record,parent_id,folder) VALUES(?1,?2,?3,?4,?5)
+       ON CONFLICT(id) DO UPDATE SET updated_at=max(sessions.updated_at,excluded.updated_at),
+         record=CASE WHEN excluded.updated_at < sessions.updated_at
+                     THEN json_set(excluded.record,'$.session.updated_at',sessions.updated_at) ELSE excluded.record END,
+         parent_id=excluded.parent_id, folder=coalesce(excluded.folder,sessions.folder)",
+      params![id, timestamp, json, parent, folder],
     )?;
+    tx.commit()?;
     Ok(())
   }
+
+  /// Set or clear the parent and return the committed descriptor (not the whole status record).
+  pub fn set_parent(&self, id: &str, parent: Option<&str>) -> Result<Value, RepositoryError> {
+    let mut db = self.lock()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (updated_at, record): (i64, String) = tx
+      .query_row("SELECT updated_at,record FROM sessions WHERE id=?1", [id], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+      })
+      .optional()?
+      .ok_or_else(RepositoryError::not_found)?;
+    if let Some(parent) = parent {
+      check_parent(&tx, id, parent)?;
+    }
+    let mut record: Value = serde_json::from_str(&record).map_err(RepositoryError::internal)?;
+    let descriptor = record
+      .get_mut("session")
+      .filter(|session| session.is_object())
+      .ok_or_else(|| RepositoryError::internal("missing session descriptor"))?;
+    let updated_at = updated_at
+      .checked_add(1)
+      .ok_or_else(|| RepositoryError::internal("session timestamp exhausted"))?
+      .max(i64::try_from(Timestamp::now().0).map_err(RepositoryError::internal)?);
+    let revision = revision(descriptor)?
+      .checked_add(1)
+      .ok_or_else(|| RepositoryError::internal("session revision exhausted"))?;
+    descriptor["parent_id"] = json!(parent);
+    descriptor["updated_at"] = json!(updated_at);
+    descriptor["revision"] = json!(revision);
+    tx.execute(
+      "UPDATE sessions SET parent_id=?2,updated_at=?3,record=?4 WHERE id=?1",
+      params![id, parent, updated_at, record.to_string()],
+    )?;
+    tx.commit()?;
+    Ok(record["session"].take())
+  }
+
+  /// The parent's name, direct-child counts and the size of the whole subtree excluding self.
+  /// Only detail views need the recursive count.
+  pub fn relationship_info(&self, id: &str) -> Result<(Option<String>, Value), RepositoryError> {
+    let db = self.lock()?;
+    db.prepare(&format!(
+      "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT s.id
+         FROM sessions s JOIN tree ON s.parent_id=tree.id)
+       SELECT json_extract(parent.record,'$.session.name'),{CHILD_COUNTS},
+              (SELECT count(*)-1 FROM tree)
+       FROM sessions owner
+       LEFT JOIN sessions parent ON parent.id=owner.parent_id
+       LEFT JOIN sessions child ON child.parent_id=owner.id
+       WHERE owner.id=?1 GROUP BY owner.id"
+    ))?
+    .query_row([id], |row| {
+      let mut children = child_counts_row(row, 1)?;
+      children["descendants"] = json!(row.get::<_, i64>(4)?);
+      Ok((row.get(0)?, children))
+    })
+    .optional()?
+    .ok_or_else(RepositoryError::not_found)
+  }
+
   pub fn read(&self, id: &str) -> Result<Value, RepositoryError> {
     self.record(id)?.ok_or_else(RepositoryError::not_found)
   }
@@ -57,15 +292,24 @@ impl ManagementStore {
     value.map(|value| serde_json::from_str(&value).map_err(RepositoryError::internal)).transpose()
   }
   pub fn exists(&self, id: &str) -> Result<bool, RepositoryError> {
-    let found =
-      self.lock()?.query_row("SELECT 1 FROM sessions WHERE id=?1", [id], |_| Ok(())).optional()?;
-    Ok(found.is_some())
+    Ok(session_exists(&*self.lock()?, id)?)
   }
   /// Two matches suffice to distinguish an exact, case-insensitive name from ambiguity.
-  pub fn named_sessions(&self, name: &str) -> Result<Vec<String>, RepositoryError> {
+  pub fn named_sessions(
+    &self,
+    name: &str,
+    scope: SessionScope,
+    parent: Option<&str>,
+  ) -> Result<Vec<String>, RepositoryError> {
     let db = self.lock()?;
-    let mut query = db.prepare("SELECT id FROM sessions WHERE json_extract(record,'$.session.name') = ?1 COLLATE NOCASE LIMIT 2")?;
-    query.query_map([name], |row| row.get(0))?.collect::<Result<_, _>>().map_err(Into::into)
+    let filter = parent_filter(scope, parent);
+    let mut query = db.prepare(&format!(
+      "SELECT id FROM sessions WHERE {filter} AND json_extract(record,'$.session.name')=:name COLLATE NOCASE LIMIT 2"
+    ))?;
+    query
+      .query_map(named_params! {":name": name, ":parent": parent}, |row| row.get(0))?
+      .collect::<Result<_, _>>()
+      .map_err(Into::into)
   }
   /// Resolve unique candidate IDs with bounded SQL batches and one lock.
   pub fn existing_sessions(&self, ids: &[String]) -> Result<Vec<String>, RepositoryError> {
@@ -73,7 +317,7 @@ impl ManagementStore {
       return Ok(Vec::new());
     }
     let db = self.lock()?;
-    let mut found = std::collections::HashSet::<String>::new();
+    let mut found = HashSet::<String>::new();
     for chunk in ids.chunks(200) {
       let sql =
         format!("SELECT id FROM sessions WHERE id IN ({})", vec!["?"; chunk.len()].join(","));
@@ -84,136 +328,138 @@ impl ManagementStore {
     }
     Ok(ids.iter().filter(|id| found.contains(*id)).cloned().collect())
   }
-  /// A bounded page of persisted session index records.
+  /// A bounded page and the full count of matching index records.
   pub fn list(&self, q: SessionFilter) -> Result<RecordPage<Value>, RepositoryError> {
     let direction = q.direction()?;
-    let sql = format!(
-      "SELECT record FROM sessions WHERE {SESSION_FILTER} ORDER BY updated_at {direction},id {direction} LIMIT ?4 OFFSET ?5"
-    );
-    let db = self.lock()?;
-    let mut statement = db.prepare(&sql)?;
-    let rows = statement.query_map(
-      params![
-        q.query,
-        q.phase,
-        q.tag,
-        i64::try_from(q.limit.saturating_add(1)).map_err(RepositoryError::internal)?,
-        i64::try_from(q.start).map_err(RepositoryError::internal)?
-      ],
-      |r| r.get::<_, String>(0),
+    let limit = i64::try_from(q.limit).map_err(RepositoryError::internal)?;
+    let start = i64::try_from(q.start).map_err(RepositoryError::internal)?;
+    let source = q.session_source();
+    let mut db = self.lock()?;
+    let tx = db.transaction()?;
+    let total = q.session_total(&tx, &source)?;
+    let mut items = records(
+      &tx,
+      &format!(
+        "SELECT record {source} ORDER BY updated_at {direction},id {direction} LIMIT :limit OFFSET :start"
+      ),
+      named_params! {":parent": q.parent, ":query": q.query, ":phase": q.phase, ":tag": q.tag, ":limit": limit, ":start": start},
     )?;
-    let mut items = Vec::new();
-    for row in rows {
-      let record: Value = serde_json::from_str(&row?).map_err(RepositoryError::internal)?;
-      items.push(record);
-    }
-    let more = items.len() > q.limit;
-    items.truncate(q.limit);
-    Ok(RecordPage { items, next: more.then_some(q.start.saturating_add(q.limit)) })
-  }
-  pub fn delete(&self, id: &str) -> Result<(), RepositoryError> {
-    self.lock()?.execute("DELETE FROM sessions WHERE id=?1", [id])?;
-    Ok(())
-  }
-  /// Every session's record, newest first.
-  pub fn list_all(&self) -> Result<Vec<Value>, RepositoryError> {
-    let db = self.lock()?;
-    let mut statement =
-      db.prepare("SELECT record FROM sessions ORDER BY updated_at DESC, id DESC")?;
-    let rows = statement.query_map([], |r| r.get::<_, String>(0))?;
-    let mut records = Vec::new();
-    for row in rows {
-      records.push(serde_json::from_str(&row?).map_err(RepositoryError::internal)?);
-    }
-    Ok(records)
-  }
-  pub fn count(&self) -> Result<i64, RepositoryError> {
-    Ok(self.lock()?.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))?)
+    include_child_counts(&tx, items.iter_mut())?;
+    tx.commit()?;
+    RecordPage::new(items, total, &q)
   }
 
-  /// A page of what a user browses. Without words, a phase or a tag to look for, it is one
-  /// folder's listing - its folders by name, then its sessions by time, pinned ones first
-  /// in each - read along the folder indexes, so it costs what that folder holds. With them, or
-  /// `flat`, it is every session that matches, wherever it is, newest first. The page is chosen by
-  /// these columns alone, and only its own records are read. A phase or tag selects sessions only.
+  pub fn delete(&self, id: &str) -> Result<(), RepositoryError> {
+    let mut db = self.lock()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    super::archives::require_leaf(&tx, id)?;
+    tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+    tx.commit()?;
+    Ok(())
+  }
+
+  /// Sessions in the requested scope, newest first.
+  pub fn list_all(
+    &self,
+    scope: SessionScope,
+    parent: Option<&str>,
+  ) -> Result<Vec<Value>, RepositoryError> {
+    let filter = parent_filter(scope, parent);
+    records(
+      &*self.lock()?,
+      &format!("SELECT record FROM sessions WHERE {filter} ORDER BY updated_at DESC,id DESC"),
+      named_params! {":parent": parent},
+    )
+  }
+  pub fn count(&self, scope: SessionScope) -> Result<i64, RepositoryError> {
+    let sql = match scope {
+      SessionScope::All => "SELECT count(*) FROM sessions",
+      SessionScope::Root => "SELECT count(*) FROM sessions WHERE parent_id IS NULL",
+    };
+    Ok(self.lock()?.query_row(sql, [], |row| row.get(0))?)
+  }
+
+  /// Browsing a folder gives its folders by name, then its sessions by time, pinned first in
+  /// each. Searching, flat mode and a parent filter give sessions across folders. Counts and
+  /// page selection both apply the parent scope before paging or hydrating any session records.
   pub fn conversations(
     &self,
     q: SessionFilter,
   ) -> Result<RecordPage<ConversationRow>, RepositoryError> {
     let direction = q.direction()?;
-    let limit = i64::try_from(q.limit.saturating_add(1)).map_err(RepositoryError::internal)?;
-    let searching = q.flat || !(q.query.is_empty() && q.phase.is_empty() && q.tag.is_empty());
-    let db = self.lock()?;
-    let rows: Vec<(String, String, Option<String>, bool)> = {
-      let read = |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+    let limit = i64::try_from(q.limit).map_err(RepositoryError::internal)?;
+    let start = i64::try_from(q.start).map_err(RepositoryError::internal)?;
+    let searching = q.flat
+      || q.parent.is_some()
+      || !(q.query.is_empty() && q.phase.is_empty() && q.tag.is_empty());
+    let mut db = self.lock()?;
+    let tx = db.transaction()?;
+    let (rows, total) = {
+      let read = |row: &rusqlite::Row| -> rusqlite::Result<(bool, String, Option<String>, bool)> {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+      };
       if searching {
-        let mut statement = db.prepare(&format!(
-          "SELECT 'session',id,folder,pinned,updated_at FROM sessions WHERE {SESSION_FILTER} \
-           ORDER BY 5 {direction},2 {direction} LIMIT ?4 OFFSET ?5"
+        let source = q.session_source();
+        let total = q.session_total(&tx, &source)?;
+        let mut statement = tx.prepare(&format!(
+          "SELECT 0,id,folder,pinned {source} ORDER BY updated_at {direction},id {direction} LIMIT :limit OFFSET :start"
         ))?;
-        statement
-          .query_map(
-            params![
-              q.query,
-              q.phase,
-              q.tag,
-              limit,
-              i64::try_from(q.start).map_err(RepositoryError::internal)?
-            ],
+        let rows = statement.query_map(
+            named_params!{":parent": q.parent, ":query": q.query, ":phase": q.phase, ":tag": q.tag, ":limit": limit, ":start": start},
             read,
-          )?
-          .collect::<Result<_, _>>()?
+          )?.collect::<Result<Vec<_>, _>>()?;
+        (rows, total)
       } else {
-        let mut statement = db.prepare(&format!(
-          "SELECT kind,id,parent,pinned FROM (\
-           SELECT 0 AS rank,'folder' AS kind,id,parent,pinned,name,0 AS updated_at FROM folders WHERE parent IS ?1 \
-           UNION ALL SELECT 1,'session',id,folder,pinned,'',updated_at FROM sessions WHERE folder IS ?1) \
-           ORDER BY rank,pinned DESC,name COLLATE NOCASE,updated_at {direction},id LIMIT ?2 OFFSET ?3"
+        let parents = parent_filter(q.scope, None);
+        let total: i64 = tx.query_row(
+          &format!(
+            "SELECT (SELECT count(*) FROM folders WHERE parent IS :folder) + \
+                    (SELECT count(*) FROM sessions WHERE folder IS :folder AND {parents})"
+          ),
+          named_params! {":folder": q.folder, ":parent": q.parent},
+          |row| row.get(0),
+        )?;
+        let mut statement = tx.prepare(&format!(
+          "SELECT is_folder,id,parent,pinned FROM (\
+           SELECT 1 AS is_folder,id,parent,pinned,name,0 AS updated_at FROM folders WHERE parent IS :folder \
+           UNION ALL SELECT 0,id,folder,pinned,'',updated_at FROM sessions WHERE folder IS :folder AND {parents}) \
+           ORDER BY is_folder DESC,pinned DESC,name COLLATE NOCASE,updated_at {direction},id LIMIT :limit OFFSET :start"
         ))?;
-        statement
-          .query_map(
-            params![q.folder, limit, i64::try_from(q.start).map_err(RepositoryError::internal)?],
-            read,
-          )?
-          .collect::<Result<_, _>>()?
+        let rows = statement.query_map(
+          named_params!{":folder": q.folder, ":parent": q.parent, ":limit": limit, ":start": start},
+          read,
+        )?.collect::<Result<Vec<_>, _>>()?;
+        (rows, total)
       }
     };
-    // Selection and record hydration share one lock and one committed view.
+    // Selection and record hydration share one committed view.
     let mut items = Vec::new();
-    for (kind, id, parent, pinned) in rows {
-      let entry = match kind.as_str() {
-        "folder" => {
-          let Some(folder) = db
-            .query_row(
-              "SELECT id,name,parent,pinned,created_at FROM folders WHERE id=?1",
-              [&id],
-              super::folders::folder_row,
-            )
-            .optional()?
-          else {
-            continue;
-          };
-          let size = folder_size(&db, &id)?;
-          ConversationEntry::Folder { record: folder, size }
-        }
-        _ => {
-          let Some(record) = db
-            .query_row("SELECT record FROM sessions WHERE id=?1", [&id], |row| {
-              row.get::<_, String>(0)
-            })
-            .optional()?
-          else {
-            continue;
-          };
-          let record = serde_json::from_str(&record).map_err(RepositoryError::internal)?;
-          ConversationEntry::Session(record)
-        }
+    let mut folders =
+      tx.prepare("SELECT id,name,parent,pinned,created_at FROM folders WHERE id=?1")?;
+    let mut sessions = tx.prepare("SELECT record FROM sessions WHERE id=?1")?;
+    for (is_folder, id, parent, pinned) in rows {
+      let entry = if is_folder {
+        let record = folders.query_row([&id], super::folders::folder_row)?;
+        let size = folder_size(&tx, &id)?;
+        ConversationEntry::Folder { record, size }
+      } else {
+        let record: String = sessions.query_row([&id], |row| row.get(0))?;
+        ConversationEntry::Session(
+          serde_json::from_str(&record).map_err(RepositoryError::internal)?,
+        )
       };
       items.push(ConversationRow { entry, parent, pinned });
     }
-    let more = items.len() > q.limit;
-    items.truncate(q.limit);
-    Ok(RecordPage { items, next: more.then_some(q.start.saturating_add(q.limit)) })
+    drop((folders, sessions));
+    include_child_counts(
+      &tx,
+      items.iter_mut().filter_map(|row| match &mut row.entry {
+        ConversationEntry::Session(record) => Some(record),
+        _ => None,
+      }),
+    )?;
+    tx.commit()?;
+    RecordPage::new(items, total, &q)
   }
 }
 
@@ -221,6 +467,14 @@ impl ManagementStore {
 pub struct RecordPage<T> {
   pub items: Vec<T>,
   pub next: Option<usize>,
+  pub total: usize,
+}
+impl<T> RecordPage<T> {
+  fn new(items: Vec<T>, total: i64, filter: &SessionFilter) -> Result<Self, RepositoryError> {
+    let total = usize::try_from(total).map_err(RepositoryError::internal)?;
+    let end = filter.start.saturating_add(items.len());
+    Ok(Self { items, next: (end < total).then_some(end), total })
+  }
 }
 pub struct ConversationRow {
   pub entry: ConversationEntry,

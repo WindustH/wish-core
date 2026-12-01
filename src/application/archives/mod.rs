@@ -1,12 +1,14 @@
 //! Verified packages for temporary exports and durable cleanup snapshots.
 pub(crate) mod folder;
+mod group;
 pub(super) mod session;
 mod writer;
 use super::{
   app::App,
   error::{ApplicationError as Error, blocking},
+  session::Descriptor,
 };
-use crate::storage::management::archives::{Filter, PendingRelease};
+use crate::storage::management::archives::{Filter, PendingRelease, SessionTree};
 use serde_json::{Value, json};
 pub use session::Include;
 use std::{path::Path, sync::Arc};
@@ -30,7 +32,7 @@ pub(super) fn package_id(manifest: &Value) -> Result<&str, Error> {
 pub(super) fn persist(
   app: &App,
   manifest: &Value,
-  release: Option<&PendingRelease>,
+  release: Option<(&PendingRelease, &SessionTree)>,
 ) -> Result<(), Error> {
   let export = manifest["expires_at"].is_number();
   match app.management.record_archive(manifest, release) {
@@ -59,13 +61,28 @@ pub async fn package(
   export: bool,
   options: Include,
 ) -> Result<Value, Error> {
+  package_as(app, id, export, options, None).await
+}
+
+/// The UI owner has full access; a peer must be authorized for the exact release set.
+pub(crate) async fn package_as(
+  app: &Arc<App>,
+  id: String,
+  export: bool,
+  options: Include,
+  actor: Option<Descriptor>,
+) -> Result<Value, Error> {
   let owner = app.clone();
   app
     .lifecycle
     .while_open(|| {
       app.lifecycle.tasks.spawn(async move {
         let _permit = permit()?;
-        super::session_edit::release(&owner, &id, Some((export, options))).await
+        if export {
+          super::session_edit::export(&owner, &id, options, actor.as_ref()).await
+        } else {
+          group::archive(&owner, &id, options, actor.as_ref()).await
+        }
       })
     })
     .ok_or_else(Error::shutting_down)?
@@ -174,7 +191,7 @@ pub async fn recover(app: &Arc<App>) -> Result<(), Error> {
         super::session_temp::validate(&owner, path)?;
       }
       if let Some(id) = archive.as_ref().or(pending.archive_id.as_ref()) {
-        // Many sessions can share one folder ZIP. Verify it once before replaying its journals.
+        // Many sessions can share one ZIP. Verify it once before replaying its journals.
         let validation = match verified.entry(id.clone()) {
           std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
           std::collections::hash_map::Entry::Vacant(entry) => {

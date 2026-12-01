@@ -58,6 +58,9 @@ pub struct Descriptor {
   /// it; absent for one the user made.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub created_by: Option<String>,
+  /// Display relationship only. `created_by` determines who may manage this session.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub parent_id: Option<String>,
   pub name: String,
   pub updated_at: u64,
   /// Advanced by every edit through `edit_descriptor`, which an `If-Match` header names.
@@ -75,6 +78,11 @@ pub struct Descriptor {
   pub shell_override: Option<ShellSettings>,
   pub created_at: u64,
 }
+impl Descriptor {
+  fn stamp(&mut self) {
+    self.updated_at = self.updated_at.max(Timestamp::now().0);
+  }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateSession {
@@ -83,6 +91,9 @@ pub struct CreateSession {
   /// The session making this one through `wish session`, which may then configure and delete it.
   #[serde(skip)]
   pub created_by: Option<String>,
+  /// Set only by the authenticated bridge, never by deserializing a public create request.
+  #[serde(skip)]
+  pub parent_id: Option<String>,
   #[serde(default)]
   pub initial_messages: Vec<Message>,
   /// Where each initial message came from, when it came from another session (a fork); missing
@@ -264,7 +275,7 @@ impl SessionSlot {
     let mut next = descriptor.clone();
     edit(&mut next)?;
     next.revision += 1;
-    next.updated_at = Timestamp::now().0;
+    next.stamp();
     self.management.save(&self.index_record(&next))?;
     *descriptor = next;
     drop(descriptor);
@@ -278,7 +289,7 @@ impl SessionSlot {
   /// Marks the session as just used - a user message or answer arrived - and saves the index, so
   /// the session list, ordered by `updated_at`, brings it to the top at once.
   pub fn touch(&self) -> Result<(), ApplicationError> {
-    self.descriptor.write().unwrap().updated_at = Timestamp::now().0;
+    self.descriptor.write().unwrap().stamp();
     self.persist_index()
   }
   /// The session as the API shows it.
@@ -286,6 +297,18 @@ impl SessionSlot {
     let mut record = self.index_record(&self.get_descriptor());
     project_record(&mut record);
     record
+  }
+  /// Relationship aggregates are fetched for detail views, never during high-frequency index writes.
+  pub(super) fn describe_relationships(&self) -> Result<Value, ApplicationError> {
+    let descriptor = self.descriptor.read().unwrap();
+    self.require_live()?;
+    let (parent_name, children) = self.management.relationship_info(&descriptor.id)?;
+    let mut record = self.index_record(&descriptor);
+    project_record(&mut record);
+    record["parent_id"] = json!(descriptor.parent_id);
+    record["parent_name"] = json!(parent_name);
+    record["children"] = children;
+    Ok(record)
   }
   /// The session as the index keeps it: the provider it actually uses, which a restart may still
   /// need to translate an encrypted compaction item before a pending selection applies, and the
@@ -295,16 +318,57 @@ impl SessionSlot {
   }
   /// Saves the index record, and tells the session list.
   pub fn persist_index(&self) -> Result<(), ApplicationError> {
+    self.persist_index_in(None)
+  }
+  pub(super) fn persist_index_in(
+    &self,
+    initial_folder: Option<&str>,
+  ) -> Result<(), ApplicationError> {
     let descriptor = self.descriptor.read().unwrap();
     self.require_live()?;
-    self.management.save(&self.index_record(&descriptor))?;
+    let record = self.index_record(&descriptor);
+    if let Some(folder) = initial_folder {
+      self.management.save_in_folder(&record, folder)?;
+    } else {
+      self.management.save(&record)?;
+    }
     drop(descriptor);
     self.announce_change();
     Ok(())
   }
-  fn announce_change(&self) {
-    let _ =
-      self.global_events.send(json!({"type":"session_changed","id":self.get_descriptor().id}));
+  pub(super) fn announce_change(&self) {
+    self.announce_relationship_change(None);
+  }
+  fn announce_relationship_change(&self, previous: Option<Option<String>>) {
+    let descriptor = self.get_descriptor();
+    // Never expose raw shell environment values on the global event stream.
+    let mut record = json!({"session":descriptor});
+    project_record(&mut record);
+    let mut event = json!({"type":"session_changed", "id":descriptor.id,
+      "parent_id":descriptor.parent_id, "session":record["session"].take()});
+    if let Some(previous) = previous {
+      event["previous_parent_id"] = json!(previous);
+    }
+    let _ = self.global_events.send(event);
+  }
+  /// Hold the same descriptor lock as status/index publication until the catalog and
+  /// live descriptor agree. A concurrent status write must never restore the former parent.
+  pub(super) fn set_parent(&self, parent: Option<&str>) -> Result<(), ApplicationError> {
+    let mut descriptor = self.descriptor.write().unwrap();
+    self.require_live()?;
+    let changed = self.management.set_parent(&descriptor.id, parent)?;
+    let updated_at = changed["updated_at"]
+      .as_u64()
+      .ok_or_else(|| ApplicationError::internal("invalid session timestamp"))?;
+    let revision = changed["revision"]
+      .as_u64()
+      .ok_or_else(|| ApplicationError::internal("invalid session revision"))?;
+    let previous = std::mem::replace(&mut descriptor.parent_id, parent.map(str::to_owned));
+    descriptor.updated_at = updated_at;
+    descriptor.revision = revision;
+    drop(descriptor);
+    self.announce_relationship_change(Some(previous));
+    Ok(())
   }
   /// Takes a change made to the session: refreshes its status and index record, and returns the
   /// session as the API shows it.
@@ -368,11 +432,6 @@ impl SessionSlot {
       slot.deleted.store(true, Ordering::Release);
     }
     Ok(())
-  }
-  pub fn mark_deleted(&self) {
-    // Serialize with descriptor/index writers so none can resurrect the deleted index.
-    let _descriptor = self.descriptor.write().unwrap();
-    self.deleted.store(true, Ordering::Release);
   }
 }
 

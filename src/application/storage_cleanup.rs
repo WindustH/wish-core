@@ -1,5 +1,6 @@
 //! Releasing what sessions keep but no longer use: the history their context has moved past, and
 //! the attachments, images and command output only that history named.
+use crate::storage::management::SessionScope;
 use crate::{
   application::{
     app::App,
@@ -80,7 +81,7 @@ pub async fn prune(app: Arc<App>, input: PruneRequest) -> Result<Value, Applicat
       blocking(move || {
         Ok(
           management
-            .list_all()?
+            .list_all(SessionScope::All, None)?
             .iter()
             .filter_map(|record| record["session"]["id"].as_str().map(str::to_owned))
             .collect(),

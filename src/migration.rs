@@ -35,6 +35,7 @@ mod m0013_anthropic_user_agent;
 mod m0014_history_delivery;
 mod m0015_remove_groups;
 mod m0016_remove_history_search;
+mod m0017_session_parent;
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -73,6 +74,7 @@ const STEPS: &[Step] = &[
   Step { summary: m0014_history_delivery::SUMMARY, apply: m0014_history_delivery::apply },
   Step { summary: m0015_remove_groups::SUMMARY, apply: m0015_remove_groups::apply },
   Step { summary: m0016_remove_history_search::SUMMARY, apply: m0016_remove_history_search::apply },
+  Step { summary: m0017_session_parent::SUMMARY, apply: m0017_session_parent::apply },
 ];
 
 /// The format this build reads.
