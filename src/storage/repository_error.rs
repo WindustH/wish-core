@@ -5,6 +5,14 @@ pub enum RepositoryError {
   Invalid(String),
   #[error("{0}")]
   Conflict(String),
+  #[error("session has subagents; archive the group instead")]
+  SessionHasSubagents,
+  #[error("session subagents changed; review and try again")]
+  SessionTreeChanged,
+  #[error("folder contents changed; review and try again")]
+  FolderContentsChanged,
+  #[error("linked path must be a regular file")]
+  LinkedPathIsDirectory,
   #[error("not found")]
   Missing,
   #[error("{0}")]

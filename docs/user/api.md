@@ -9,7 +9,7 @@ Everything [Wish Web](https://github.com/WindustH/wish-web) does runs over Wish'
 - **Payload limits**: JSON bodies reject unknown fields on validated payloads and cap at **32 MiB** (`413`). Raw blob uploads (`/api/sessions/{id}/blobs` and `/api/session-drafts/{id}/blobs`) stream to disk up to **1 GiB**.
 - **Engine JSON & timestamps**: Messages use externally tagged enums (`{"User": {"content": [{"Text": {"text": "Hello"}}]}}`). Timestamps are Unix milliseconds; unreported token counts are `null`.
 - **Pagination & concurrency**: Offset endpoints use `?start=0&limit=50` (`{"start", "items", "next"}`); history uses opaque cursors. Config saves check `revision`; `PATCH /api/sessions/{id}` checks `If-Match: <revision>` (`409` on conflict).
-- **Errors**: Failures return `{"error": {"message": "...", "details": null}}` (`details` carries structured upstream info on `502`, missing capability returns `501`, conflicts return `409`).
+- **Errors**: Wish application failures return `{"error":{"code":"request.conflict","message":"…","details":null}}`. Branch on the stable `code`, not on the diagnostic `message` or on a status alone. `details` may contain a structured object; upstream details do not include raw responses or transport diagnostics. HTTP status codes still apply. Framework or intermediary responses need not use this JSON envelope.
 
 ## Endpoint index
 
@@ -196,10 +196,11 @@ and returns `409` (`session has running work; stop it before deleting`) if any o
 - An attached client browser, even without a server Chromium instance. An idle, unattached server browser is not busy.
 
 Queued input alone is not activity: it is discarded on deletion. A settled `Suspended` session
-is not busy merely because it awaits input. `error.details.busy` lists `{kind,id,label}` entries:
+is not busy merely because it awaits input. `409 session.running_work` includes `error.details.busy`, which lists `{kind,id,label}` entries:
 `run` uses the session ID and phase; `task` uses the execution ID or tool call ID and a short
 command/tool name; `terminal` uses the terminal ID and `terminal`; `browser` uses the session ID
-and `browser`. Each kind is limited to 32 entries; a final `+N more` label suffix reports overflow.
+and `browser`. Up to 32 task entries per session are returned. The sibling field
+`error.details.busy_omitted` reports the number of omitted tasks, or zero.
 
 Retry with `?force=true` only to explicitly stop the work: interrupt the turn, cancel tools,
 terminate running session commands, close the session-owned PTY and disconnect the attached
@@ -212,23 +213,26 @@ Force does not bypass permissions or allow removal of a parent (`session has sub
 
 `POST /api/sessions/batch-delete` accepts `{"ids":["…"],"force":false}`. The optional flag
 applies to every ID. Successful leaves appear in `succeeded`, and individual failures in
-`failed` (`id`, `status`, `error`, `details`), without rolling back other items.
+`failed` (`id`, `status`, `code`, `error`, `details`), without rolling back other items.
 
 #### Permanently delete a selected subtree (host only)
 
 For a host-selected session, including a subagent or leaf, first call
-`GET /api/sessions/{id}/delete-preview`. It returns `{root_id,name,included_sessions,revision,busy}`.
+`GET /api/sessions/{id}/delete-preview`. It returns `{root_id,name,included_sessions,revision,busy,busy_omitted}`.
 The count includes the selected session and every descendant, not its parent or siblings. The
 revision is an opaque string bound to the root, membership, parent links and creator identities;
 renames and status changes are not revisions. The busy list is an observation, **not a lock**.
 Each work entry has the leaf-delete `kind`, `id` and `label`, plus `session_id` and `session_name`.
+The preview returns `busy_omitted` alongside `busy`; a refusal returns both under `error.details`.
+The count is the number of additional items omitted by the per-session task cap, summed across
+the selected subtree, or zero. Labels are display text and do not encode counts.
 If busy, stop work manually and preview again.
 
 After one explicit confirmation, send `DELETE /api/sessions/{id}?recursive=true&revision=…`
 with the **same ID and URL-encoded revision**. No member IDs are accepted as authority. A
 subtree delete never stops work, promotes children, or creates a ZIP. New active work causes
-`409 session has running work; stop it before deleting`, with `error.details.busy` as above.
-A changed tree or disappeared confirmed root returns `409 session subagents changed; review and try again` (a missing preview target is `404`). Other resource contention can also return `409`.
+`409 session.running_work`, with `error.details.busy` and `error.details.busy_omitted` as above.
+A changed tree or disappeared confirmed root returns `409 session.tree_changed` (a missing preview target is `404`). Other resource contention can also return `409`.
 Do not retry automatically or fall back to individual deletes; preview and confirm again.
 A missing/empty revision or combining recursive mode with `force=true` or `archive=true` is
 `400` (`recursive delete requires a preview revision` or `recursive delete cannot be combined with force or archive`).
@@ -319,3 +323,27 @@ unambiguous name. Projected identifiers may use stable `$WISH_SESSION_ID_*` alia
 | `POST` | `/{target}/archive` | Archive a session the caller created, subject to the same subtree checks as `POST .../archive`. This command route refuses self-archive. |
 
 See the [session management commands](configuration.md#session-management-commands) for CLI examples.
+
+### Error codes used by interactive clients
+
+| Code | HTTP status | Meaning |
+| --- | ---: | --- |
+| `config.changed` | 409 | The revision of the saved configuration changed. Read current values before resubmitting a change. |
+| `session.changed` | 409 | An edit's `If-Match` did not match the session revision. Refresh; do not automatically replay the edit. |
+| `session.running_work` | 409 | Hard deletion refused active work. See `details.busy` and `details.busy_omitted`. |
+| `session.has_subagents` | 409 | The operation was restricted to a leaf. |
+| `session.tree_changed` | 409 | The confirmed subtree changed or its root disappeared. Re-preview and confirm again. |
+| `session.archiving` | 409 | Session work could not be admitted while a destructive operation held admission. |
+| `session.not_settled` | 409 | Session work could not be settled within the deletion time limit. |
+| `folder.contents_changed` | 409 | The folder release snapshot no longer matches. |
+| `input.delivery_consumed` | 409 | The requested input is no longer pending and cannot be cancelled. |
+| `library.link_is_directory` | 400 | The file-only `/blobs/link` operation received a directory. `/library/link` can explicitly add directory links. |
+| `provider.model_catalog_not_configured`, `provider.model_catalog_unsupported` | 400, 501 | No configured model list path or no model-list protocol, respectively. |
+| `browser.client_already_connected` | 409 | A device already owns the session's client browser. |
+
+`POST /api/sessions/{id}/library/batch` also returns per-item failures as
+`{id,status,code,error,details}` without changing the success rows. A generic conflict
+(`request.conflict`) does not imply any specific recovery action. Device browser ticket requests
+can report an occupied session before the upgrade. If two valid tickets race, one WebSocket
+attaches and the other receives `{error,error_code,error_details}` with
+`error_code: "browser.client_already_connected"` before closing.

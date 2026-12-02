@@ -29,8 +29,11 @@ pub(super) async fn archive(
   for member in &tree.members {
     let target =
       prepare_release(app, &member.id, true).await.map_err(|error| match error.kind {
-        ErrorKind::NotFound => Error::conflict("session subagents changed; review and try again"),
-        ErrorKind::Conflict if !solo => Error::conflict(format!("session {}: {error}", member.id)),
+        ErrorKind::NotFound => Error::tree_changed(),
+        ErrorKind::Conflict if !solo => {
+          let message = format!("session {}: {error}", member.id);
+          error.with_message(message)
+        }
         _ => error,
       })?;
     targets.push(target);
@@ -60,6 +63,7 @@ fn authorize(actor: &Descriptor, tree: &SessionTree) -> Result<(), Error> {
   let root =
     tree.members.iter().find(|member| member.id == tree.root).ok_or_else(Error::not_found)?;
   let refused = |ids: Vec<&str>| Error {
+    code: None,
     kind: ErrorKind::Forbidden,
     message: "you cannot archive one or more sessions in the group".into(),
     details: Some(json!({"refused_ids":ids})),

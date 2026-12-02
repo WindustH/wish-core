@@ -46,6 +46,7 @@ pub(crate) async fn require_tree_host(
 ) -> Result<(), ApplicationError> {
   if identify_management_bearer(app, bearer).await?.is_some() {
     return Err(ApplicationError {
+      code: None,
       kind: super::error::ErrorKind::Forbidden,
       message: "recursive delete requires host management access".into(),
       details: None,

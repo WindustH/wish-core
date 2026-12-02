@@ -47,6 +47,7 @@ pub async fn ticket(
   if !slot.get_descriptor().tools.browser {
     return Err(ApiError::conflict("browser is disabled for this session"));
   }
+  ClientConnection::check_available(&slot)?;
   let mut grants = TICKETS.lock().map_err(ApiError::internal)?;
   let now = Instant::now();
   grants.retain(|_, g| g.until > now && g.app.strong_count() > 0);
@@ -98,7 +99,11 @@ pub async fn upgrade(
         match connection {
           Ok(connection) => run_client(&mut ws, connection).await,
           Err(e) => {
-            let _ = ws.send(packet(json!({"error":e.to_string()}))).await;
+            let _ = ws
+              .send(packet(
+                json!({"error":e.public_message(),"error_code":e.code(),"error_details":e.details}),
+              ))
+              .await;
           }
         }
       })

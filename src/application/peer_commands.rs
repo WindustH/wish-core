@@ -27,6 +27,7 @@ fn authorized(slot: &Arc<SessionSlot>) -> Result<Arc<SessionSlot>, ApplicationEr
 }
 fn forbidden(message: &str) -> ApplicationError {
   ApplicationError {
+    code: None,
     kind: crate::application::error::ErrorKind::Forbidden,
     message: message.into(),
     details: None,

@@ -47,6 +47,7 @@ pub async fn set_parent(
       && !super::peer_commands::may_manage(&actor, &slot.get_descriptor())
     {
       return Err(ApplicationError {
+        code: None,
         kind: super::error::ErrorKind::Forbidden,
         message: "only a session you made, or yourself, can be configured".into(),
         details: None,
@@ -102,12 +103,7 @@ pub async fn batch_delete_sessions(
   for (id, result) in outcomes {
     match result {
       Ok(()) => succeeded.push(id),
-      Err(err) => failed.push(json!({
-        "id": id,
-        "status": err.kind.http_status(),
-        "error": err.message,
-        "details": err.details,
-      })),
+      Err(err) => failed.push(err.batch_failure(id)),
     }
   }
   Ok(json!({ "succeeded": succeeded, "failed": failed }))
@@ -122,6 +118,7 @@ pub async fn cancel_input(
     slot.sender.cancel_queued_input(EntryId(entry)).map_err(|error| match error {
       SessionError::InvalidEntry(_) => {
         ApplicationError::conflict("input has already been consumed or cancelled")
+          .with_code("input.delivery_consumed")
       }
       error => error.into(),
     })?;

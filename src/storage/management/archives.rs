@@ -103,18 +103,14 @@ fn require_same_session_tree(
 ) -> Result<(), RepositoryError> {
   match read_session_tree(db, &expected.root) {
     Ok(current) if &current == expected => Ok(()),
-    Ok(_) | Err(RepositoryError::Missing) => {
-      Err(RepositoryError::Conflict("session subagents changed; review and try again".into()))
-    }
+    Ok(_) | Err(RepositoryError::Missing) => Err(RepositoryError::SessionTreeChanged),
     Err(error) => Err(error),
   }
 }
 
 pub(super) fn require_leaf(db: &Connection, id: &str) -> Result<(), RepositoryError> {
   if db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE parent_id=?1)", [id], |r| r.get(0))? {
-    return Err(RepositoryError::Conflict(
-      "session has subagents; archive the group instead".into(),
-    ));
+    return Err(RepositoryError::SessionHasSubagents);
   }
   Ok(())
 }

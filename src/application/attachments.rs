@@ -284,18 +284,10 @@ pub async fn batch_library(
         for id in ids {
           if !blobs::is_blob_id(&id) {
             let err = ApplicationError::not_found();
-            failed.push(serde_json::json!({
-              "id": id,
-              "status": err.kind.http_status(),
-              "error": err.message,
-            }));
+            failed.push(err.batch_failure(id));
           } else if images.contains(&id) {
-            let err = ApplicationError::conflict("This image is required by the current or standby generation, or a pending message; hide it from the Library instead");
-            failed.push(serde_json::json!({
-              "id": id,
-              "status": err.kind.http_status(),
-              "error": err.message,
-            }));
+            let err = ApplicationError::conflict("This image is required by the current or standby generation, or a pending message; hide it from the Library instead").with_code("library.image_in_use");
+            failed.push(err.batch_failure(id));
           } else {
             deletable.push(id);
           }
@@ -312,11 +304,7 @@ pub async fn batch_library(
           }
           for (id, error) in delete_failed {
             let err: ApplicationError = error.into();
-            failed.push(serde_json::json!({
-              "id": id,
-              "status": err.kind.http_status(),
-              "error": err.message,
-            }));
+            failed.push(err.batch_failure(id));
           }
         }
         Ok(serde_json::json!({ "succeeded": succeeded, "failed": failed }))
@@ -350,11 +338,7 @@ pub async fn batch_library(
       .into_iter()
       .map(|(id, error)| {
         let err: ApplicationError = error.into();
-        serde_json::json!({
-          "id": id,
-          "status": err.kind.http_status(),
-          "error": err.message,
-        })
+        err.batch_failure(id)
       })
       .collect();
     Ok(serde_json::json!({ "succeeded": succeeded, "failed": failed }))

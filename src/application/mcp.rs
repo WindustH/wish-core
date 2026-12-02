@@ -186,7 +186,7 @@ impl From<McpFailure> for ApplicationError {
       McpFailure::Rejected(message) => (ErrorKind::Rejected, "rejected", message),
       McpFailure::Unknown(message) => (ErrorKind::Timeout, "unknown", message),
     };
-    ApplicationError { kind: category, message, details: Some(json!({"kind": kind})) }
+    ApplicationError { code: None, kind: category, message, details: Some(json!({"kind": kind})) }
   }
 }
 

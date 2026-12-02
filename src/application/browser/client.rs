@@ -68,6 +68,15 @@ pub struct ClientConnection {
   pub closed: CancellationToken,
 }
 impl ClientConnection {
+  /// A read-only observation for the HTTP ticket request. `attach` remains authoritative.
+  pub(crate) fn check_available(slot: &SessionSlot) -> Result<()> {
+    if slot.tools.browser.client.connected() {
+      Err(Error::browser_client_already_connected())
+    } else {
+      Ok(())
+    }
+  }
+
   pub async fn attach(slot: Arc<SessionSlot>) -> Result<Self> {
     let _publication = slot.publication().await?;
     let _admission = slot.admit()?;
@@ -78,7 +87,7 @@ impl ClientConnection {
       return Err(Error::conflict("browser is disabled"));
     }
     if guard.is_some() {
-      return Err(Error::conflict("a client browser is already connected"));
+      return Err(Error::browser_client_already_connected());
     }
     let (tx, calls) = mpsc::channel(1);
     let closed = CancellationToken::new();

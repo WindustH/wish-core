@@ -294,8 +294,7 @@ async fn authorize(State(app): State<Arc<App>>, request: Request, next: Next) ->
     if !supplied.is_some_and(|supplied| crate::utils::token::matches(token, supplied))
       && !media_grant::authorized(&request, token)
     {
-      return (StatusCode::UNAUTHORIZED, Json(json!({"error":{"message":"unauthorized"}})))
-        .into_response();
+      return crate::server::error::ApiError::unauthorized().into_response();
     }
   }
   next.run(request).await

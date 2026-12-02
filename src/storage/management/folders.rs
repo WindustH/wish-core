@@ -120,9 +120,7 @@ impl ManagementStore {
         .map(|member| member.id.as_str())
         .eq(releases.iter().map(|(id, _)| *id))
     {
-      return Err(RepositoryError::Conflict(
-        "folder contents changed; review and try again".into(),
-      ));
+      return Err(RepositoryError::FolderContentsChanged);
     }
     super::archives::require_no_external_children(&tx, releases.iter().map(|(id, _)| *id))?;
     if let Some(manifest) = archive {

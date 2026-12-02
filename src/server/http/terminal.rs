@@ -162,7 +162,7 @@ async fn stream(
           let admitted =
             match terminal_access::admit_socket_input(&app, &session, &terminal_id).await {
               Ok(permit) => permit,
-              Err(e) if e.message == "session is being archived" => continue, // Drop unadmitted frames.
+              Err(e) if e.code() == crate::application::error::SESSION_ARCHIVING => continue, // Drop unadmitted frames.
               Err(_) => break,
             };
           // Each queued frame owns at least one permit, including empty writes.

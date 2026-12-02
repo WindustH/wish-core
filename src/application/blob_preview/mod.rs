@@ -69,6 +69,7 @@ pub(super) async fn execute(
   })
   .await
   .map_err(|_| ApplicationError {
+    code: None,
     kind: ErrorKind::Timeout,
     message: "Blob preview timed out".into(),
     details: None,

@@ -9,12 +9,20 @@ use tokio::{
 };
 
 const SETTLE: Duration = Duration::from_secs(15);
-fn unsettled() -> ApplicationError {
-  ApplicationError::conflict("session did not settle; try again")
+
+#[derive(Default)]
+pub(super) struct BusyWork {
+  pub rows: Vec<Value>,
+  pub omitted: usize,
+}
+impl BusyWork {
+  pub fn details(&self) -> Value {
+    json!({"busy": self.rows, "busy_omitted": self.omitted})
+  }
 }
 
 /// A read-only probe, called on the blocking pool because terminal job inspection may use /proc.
-pub(super) fn busy_work(slot: &SessionSlot, id: &str) -> Result<Vec<Value>, ApplicationError> {
+pub(super) fn busy_work(slot: &SessionSlot, id: &str) -> Result<BusyWork, ApplicationError> {
   let mut busy = Vec::new();
   if let Some(phase) = slot.active_phase() {
     busy.push(json!({"kind":"run","id":id,"label":phase}));
@@ -27,10 +35,10 @@ pub(super) fn busy_work(slot: &SessionSlot, id: &str) -> Result<Vec<Value>, Appl
     terminal = tty;
   }
   tasks.sort_unstable();
-  let extra = tasks.len().saturating_sub(32);
-  for (n, (id, label)) in tasks.into_iter().take(32).enumerate() {
-    let suffix = if n == 31 && extra > 0 { format!(" +{extra} more") } else { String::new() };
-    let label = label.chars().take(120 - suffix.len()).collect::<String>() + &suffix;
+  const MAX_TASKS: usize = 32;
+  let omitted = tasks.len().saturating_sub(MAX_TASKS);
+  for (id, label) in tasks.into_iter().take(MAX_TASKS) {
+    let label: String = label.chars().take(120).collect();
     busy.push(json!({"kind":"task","id":id,"label":label}));
   }
   if let Some(id) = terminal {
@@ -39,17 +47,17 @@ pub(super) fn busy_work(slot: &SessionSlot, id: &str) -> Result<Vec<Value>, Appl
   if slot.tools.browser.client_connected() {
     busy.push(json!({"kind":"browser","id":id,"label":"browser"}));
   }
-  Ok(busy)
+  Ok(BusyWork { rows: busy, omitted })
 }
-pub(super) fn refuse_busy(busy: Vec<Value>) -> Result<(), ApplicationError> {
-  if busy.is_empty() {
+pub(super) fn refuse_busy(busy: BusyWork) -> Result<(), ApplicationError> {
+  if busy.rows.is_empty() {
     Ok(())
   } else {
-    Err(ApplicationError {
-      kind: ErrorKind::Conflict,
-      message: "session has running work; stop it before deleting".into(),
-      details: Some(json!({"busy":busy})),
-    })
+    Err(
+      ApplicationError::conflict("session has running work; stop it before deleting")
+        .with_code("session.running_work")
+        .with_details(busy.details()),
+    )
   }
 }
 async fn inspect(slot: &Arc<SessionSlot>, id: &str) -> Result<(), ApplicationError> {
@@ -109,6 +117,7 @@ async fn prepare(
     let record = db.read(&owner)?;
     if creator.as_deref().is_some_and(|c| record["session"]["created_by"].as_str() != Some(c)) {
       return Err(ApplicationError {
+        code: None,
         kind: ErrorKind::Forbidden,
         message: "only a session you made can be deleted".into(),
         details: None,
@@ -199,8 +208,9 @@ pub(super) async fn delete_one(
   force: bool,
   creator: Option<&str>,
 ) -> Result<(), ApplicationError> {
-  let target =
-    timeout(SETTLE, prepare(app, id, force, creator)).await.map_err(|_| unsettled())??;
+  let target = timeout(SETTLE, prepare(app, id, force, creator))
+    .await
+    .map_err(|_| ApplicationError::not_settled())??;
   let db = app.management.clone();
   let target = blocking(move || {
     let commit = || Ok(db.begin_delete(&target.id, &target.journal)?);

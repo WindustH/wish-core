@@ -1,38 +1,37 @@
 //! Operator-confirmed permanent removal. A preview is an observation, never a lock.
 use super::{
-  deletion::{busy_work, refuse_busy},
+  deletion::{BusyWork, busy_work, refuse_busy},
   *,
 };
 use crate::application::error::ErrorKind;
 use crate::storage::management::archives::SessionTree;
 use tokio::time::{Duration, timeout};
 
-fn changed() -> ApplicationError {
-  ApplicationError::conflict("session subagents changed; review and try again")
-}
 fn stale_if_missing(error: ApplicationError) -> ApplicationError {
-  if error.kind == ErrorKind::NotFound { changed() } else { error }
+  if error.kind == ErrorKind::NotFound { ApplicationError::tree_changed() } else { error }
 }
 
-async fn inspect_members(slots: Vec<Arc<SessionSlot>>) -> Result<Vec<Value>, ApplicationError> {
+async fn inspect_members(slots: Vec<Arc<SessionSlot>>) -> Result<BusyWork, ApplicationError> {
   if slots.is_empty() {
-    return Ok(Vec::new());
+    return Ok(BusyWork::default());
   }
   blocking(move || {
-    let mut busy = Vec::new();
+    let mut busy = BusyWork::default();
     for slot in slots {
       let member = slot.get_descriptor();
-      for mut row in busy_work(&slot, &member.id)? {
+      let work = busy_work(&slot, &member.id)?;
+      busy.omitted = busy.omitted.saturating_add(work.omitted);
+      for mut row in work.rows {
         row["session_id"] = json!(member.id);
         row["session_name"] = json!(member.name);
-        busy.push(row);
+        busy.rows.push(row);
       }
     }
     Ok(busy)
   })
   .await
 }
-async fn observed(app: &App, tree: &SessionTree) -> Result<Vec<Value>, ApplicationError> {
+async fn observed(app: &App, tree: &SessionTree) -> Result<BusyWork, ApplicationError> {
   // Hold the cache mutex only to pin open slots. Never open cold members for preview.
   let slots = {
     let cache = app.sessions.lock().await;
@@ -51,7 +50,7 @@ pub(crate) async fn preview(app: Arc<App>, root: String) -> Result<Value, Applic
   .await?;
   let busy = observed(&app, &tree).await?;
   Ok(
-    json!({"root_id":tree.root,"name":name,"included_sessions":tree.members.len(),"revision":revision,"busy":busy}),
+    json!({"root_id":tree.root,"name":name,"included_sessions":tree.members.len(),"revision":revision,"busy":busy.rows,"busy_omitted":busy.omitted}),
   )
 }
 pub(crate) async fn remove(
@@ -110,7 +109,7 @@ async fn execute(app: Arc<App>, root: String, revision: String) -> Result<(), Ap
   let tree = blocking(move || {
     let tree = db.session_tree(&root)?;
     if tree.revision()? != revision {
-      return Err(changed());
+      return Err(ApplicationError::tree_changed());
     }
     Ok(tree)
   })
@@ -124,7 +123,7 @@ async fn execute(app: Arc<App>, root: String, revision: String) -> Result<(), Ap
       // otherwise uncontended tree. Partial preparation has no durable effects.
       let target = timeout(Duration::from_secs(15), prepare_member(&app, &member.id))
         .await
-        .map_err(|_| ApplicationError::conflict("session did not settle; try again"))??;
+        .map_err(|_| ApplicationError::not_settled())??;
       targets.push(target);
     }
     refuse_busy(inspect_members(targets.iter().filter_map(|t| t.slot.clone()).collect()).await?)

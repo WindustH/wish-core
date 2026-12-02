@@ -45,7 +45,10 @@ impl ConfigFile {
   pub async fn check_revision(&self, revision: &str) -> Result<(), ApplicationError> {
     let source = tokio::fs::read(&self.path).await.map_err(ApplicationError::internal)?;
     if revision != self.revision || hash(&source) != revision {
-      return Err(ApplicationError::conflict("configuration changed; reload before saving"));
+      return Err(
+        ApplicationError::conflict("configuration changed; reload before saving")
+          .with_code("config.changed"),
+      );
     }
     Ok(())
   }

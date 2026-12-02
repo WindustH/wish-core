@@ -105,11 +105,10 @@ async fn catalog_page(
   provider: &Provider,
   query: CatalogQuery,
 ) -> Result<Value, ApplicationError> {
-  let path = provider
-    .config
-    .model_list_path
-    .as_deref()
-    .ok_or_else(|| ApplicationError::invalid("model_list_path is not configured"))?;
+  let path = provider.config.model_list_path.as_deref().ok_or_else(|| {
+    ApplicationError::invalid("model_list_path is not configured")
+      .with_code("provider.model_catalog_not_configured")
+  })?;
   let mut page = ModelListQuery::first(
     provider.config.model_list_base_url.as_deref().unwrap_or(&provider.config.base_url),
     path,
@@ -128,7 +127,17 @@ async fn catalog_page(
       let q = &page;
       async move { c.get_model_list(q).await }
     }))
-    .await??;
+    .await?
+    .map_err(|error| {
+      let catalog_unsupported = provider.config.model_list.is_none()
+        && matches!(error, crate::protocol::error::Error::Unsupported { .. });
+      let error = ApplicationError::from(error);
+      if catalog_unsupported {
+        error.with_code("provider.model_catalog_unsupported")
+      } else {
+        error
+      }
+    })?;
   let items: Vec<_> = catalog
     .models
     .into_iter()

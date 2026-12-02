@@ -417,11 +417,10 @@ impl SessionSlot {
   }
   /// Destructive packaging is the only writer. Never queue a new launch behind it.
   pub(super) fn admit(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, ApplicationError> {
-    let guard = self
-      .admission
-      .clone()
-      .try_read_owned()
-      .map_err(|_| ApplicationError::conflict("session is being archived"))?;
+    let guard = self.admission.clone().try_read_owned().map_err(|_| {
+      ApplicationError::conflict("session is being archived")
+        .with_code(super::error::SESSION_ARCHIVING)
+    })?;
     self.require_live()?;
     Ok(guard)
   }
@@ -485,9 +484,10 @@ pub fn project_record(record: &mut Value) {
 
 fn expect_revision(if_match: Option<&str>, revision: u64) -> Result<(), ApplicationError> {
   match if_match {
-    Some(value) if value != revision.to_string().as_str() => {
-      Err(ApplicationError::conflict("session changed; reload before saving"))
-    }
+    Some(value) if value != revision.to_string().as_str() => Err(
+      ApplicationError::conflict("session changed; reload before saving")
+        .with_code("session.changed"),
+    ),
     _ => Ok(()),
   }
 }

@@ -42,6 +42,7 @@ pub async fn render(
   let _permit = tokio::time::timeout(std::time::Duration::from_secs(45), WORKERS.acquire())
     .await
     .map_err(|_| ApplicationError {
+      code: None,
       kind: ErrorKind::Timeout,
       message: "Image preview queue timed out".into(),
       details: None,

@@ -38,7 +38,7 @@ async fn release_tree(
     if let Some(expected) = revision
       && expected != tree.revision()?
     {
-      return Err(Error::conflict("folder contents changed; review and try again"));
+      return Err(Error::folder_changed());
     }
     db.check_folder_release_sessions(&tree)?;
     Ok(tree)

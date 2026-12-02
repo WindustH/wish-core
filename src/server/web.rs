@@ -92,7 +92,7 @@ pub async fn guard(State(front): State<Arc<WebFront>>, request: Request, next: N
   let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
   let host = text(header::HOST.as_str()).unwrap_or_default().to_ascii_lowercase();
   if !hosts.contains(&host) {
-    return refuse(StatusCode::MISDIRECTED_REQUEST, "unexpected host");
+    return refuse(StatusCode::MISDIRECTED_REQUEST, "request.unexpected_host", "unexpected host");
   }
   let changes =
     matches!(*request.method(), Method::POST | Method::PUT | Method::PATCH | Method::DELETE);
@@ -101,20 +101,20 @@ pub async fn guard(State(front): State<Arc<WebFront>>, request: Request, next: N
       && origin != format!("http://{host}")
       && origin != format!("https://{host}")
     {
-      return refuse(StatusCode::FORBIDDEN, "cross-origin request");
+      return refuse(StatusCode::FORBIDDEN, "auth.cross_origin", "cross-origin request");
     }
     if let Some(site) = text("sec-fetch-site")
       && site != "same-origin"
       && site != "none"
     {
-      return refuse(StatusCode::FORBIDDEN, "cross-site request");
+      return refuse(StatusCode::FORBIDDEN, "auth.cross_site", "cross-site request");
     }
   }
   next.run(request).await
 }
 
-fn refuse(status: StatusCode, message: &str) -> Response {
-  (status, axum::Json(serde_json::json!({"error":{"message":message,"details":null}})))
+fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
+  (status, axum::Json(serde_json::json!({"error":{"code":code,"message":message,"details":null}})))
     .into_response()
 }
 

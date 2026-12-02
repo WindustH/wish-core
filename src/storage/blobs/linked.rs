@@ -4,6 +4,9 @@ use tokio::io::AsyncReadExt;
 
 pub async fn describe(id: &str, path: &str) -> Result<Blob, RepositoryError> {
   let metadata = tokio::fs::metadata(path).await.map_err(|_| RepositoryError::not_found())?;
+  if metadata.is_dir() {
+    return Err(RepositoryError::LinkedPathIsDirectory);
+  }
   if !metadata.is_file() {
     return Err(RepositoryError::invalid("linked path must be a regular file"));
   }

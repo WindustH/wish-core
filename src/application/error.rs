@@ -2,6 +2,9 @@
 use crate::{session::SessionError, storage::StorageError};
 use serde_json::json;
 
+pub const SESSION_ARCHIVING: &str = "session.archiving";
+pub const BROWSER_CLIENT_ALREADY_CONNECTED: &str = "browser.client_already_connected";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
   InvalidInput,
@@ -16,6 +19,20 @@ pub enum ErrorKind {
   Timeout,
 }
 impl ErrorKind {
+  fn code(self) -> &'static str {
+    match self {
+      Self::InvalidInput => "request.invalid",
+      Self::Conflict => "request.conflict",
+      Self::NotFound => "request.not_found",
+      Self::Unauthorized => "auth.unauthorized",
+      Self::Forbidden => "auth.forbidden",
+      Self::Internal => "server.internal",
+      Self::Unsupported => "request.unsupported",
+      Self::Upstream => "upstream.failed",
+      Self::Rejected => "request.rejected",
+      Self::Timeout => "upstream.timeout",
+    }
+  }
   pub fn http_status(self) -> u16 {
     match self {
       Self::InvalidInput => 400,
@@ -34,29 +51,82 @@ impl ErrorKind {
 #[derive(Debug)]
 pub struct ApplicationError {
   pub kind: ErrorKind,
+  pub(crate) code: Option<&'static str>,
   pub message: String,
   pub details: Option<serde_json::Value>,
 }
 impl ApplicationError {
+  /// Set at the typed failure source; diagnostic wording never determines the code.
+  pub fn with_code(mut self, code: &'static str) -> Self {
+    self.code = Some(code);
+    self
+  }
+  pub fn code(&self) -> &'static str {
+    self.code.unwrap_or_else(|| self.kind.code())
+  }
+  pub fn with_details(mut self, details: serde_json::Value) -> Self {
+    self.details = Some(details);
+    self
+  }
+  pub fn with_message(mut self, message: impl Into<String>) -> Self {
+    self.message = message.into();
+    self
+  }
+  /// Do not serialize an internal exception or an untrusted upstream body. The
+  /// original diagnostic is still available for internal callers and logging.
+  pub fn public_message(&self) -> &str {
+    match (self.kind, self.code()) {
+      (ErrorKind::Internal, "operation.outcome_unknown") => {
+        "The operation may have taken effect. Inspect the state before retrying."
+      }
+      (ErrorKind::Internal, _) => "Internal server error",
+      (_, "upstream.request_invalid") => "The request does not match the upstream protocol",
+      (ErrorKind::Upstream, _) => "The upstream service could not complete the request",
+      _ => &self.message,
+    }
+  }
+  pub fn batch_failure(&self, id: String) -> serde_json::Value {
+    json!({"id":id,"status":self.kind.http_status(),"code":self.code(),
+      "error":self.public_message(),"details":self.details})
+  }
   pub fn invalid(message: impl Into<String>) -> Self {
-    Self { kind: ErrorKind::InvalidInput, message: message.into(), details: None }
+    Self { code: None, kind: ErrorKind::InvalidInput, message: message.into(), details: None }
   }
   pub fn conflict(message: impl Into<String>) -> Self {
-    Self { kind: ErrorKind::Conflict, message: message.into(), details: None }
+    Self { code: None, kind: ErrorKind::Conflict, message: message.into(), details: None }
+  }
+  pub(super) fn tree_changed() -> Self {
+    crate::storage::repository_error::RepositoryError::SessionTreeChanged.into()
+  }
+  pub(super) fn not_settled() -> Self {
+    Self::conflict("session did not settle; try again").with_code("session.not_settled")
+  }
+  pub(super) fn folder_changed() -> Self {
+    crate::storage::repository_error::RepositoryError::FolderContentsChanged.into()
+  }
+  pub(crate) fn browser_client_already_connected() -> Self {
+    Self::conflict("a client browser is already connected")
+      .with_code(BROWSER_CLIENT_ALREADY_CONNECTED)
   }
   pub fn not_found() -> Self {
-    Self { kind: ErrorKind::NotFound, message: "not found".into(), details: None }
+    Self { code: None, kind: ErrorKind::NotFound, message: "not found".into(), details: None }
   }
   pub fn unauthorized() -> Self {
-    Self { kind: ErrorKind::Unauthorized, message: "unauthorized".into(), details: None }
+    Self {
+      code: None,
+      kind: ErrorKind::Unauthorized,
+      message: "unauthorized".into(),
+      details: None,
+    }
   }
   pub fn internal(error: impl std::fmt::Display) -> Self {
-    Self { kind: ErrorKind::Internal, message: error.to_string(), details: None }
+    Self { code: None, kind: ErrorKind::Internal, message: error.to_string(), details: None }
   }
   /// An external operation may have taken effect; callers must inspect state before retrying.
   pub fn unknown(message: impl Into<String>) -> Self {
     Self {
       kind: ErrorKind::Internal,
+      code: Some("operation.outcome_unknown"),
       message: message.into(),
       details: Some(json!({"kind":"unknown"})),
     }
@@ -113,12 +183,26 @@ impl From<crate::tool::ask_user::AnswerError> for ApplicationError {
 }
 impl From<crate::protocol::error::Error> for ApplicationError {
   fn from(error: crate::protocol::error::Error) -> Self {
-    let kind = match &error {
-      crate::protocol::error::Error::Build(_) => ErrorKind::InvalidInput,
-      crate::protocol::error::Error::Unsupported { .. } => ErrorKind::Unsupported,
-      _ => ErrorKind::Upstream,
+    use crate::protocol::error::Error;
+    let (kind, code, details) = match &error {
+      Error::Build(_) => (ErrorKind::InvalidInput, "upstream.request_invalid", None),
+      Error::Unsupported { feature, .. } => (
+        ErrorKind::Unsupported,
+        "upstream.unsupported",
+        Some(json!({"Unsupported":{"feature":feature}})),
+      ),
+      Error::Malformed(_) => (ErrorKind::Upstream, "upstream.malformed", None),
+      Error::Upstream { status, retry_after_ms, .. } => (
+        ErrorKind::Upstream,
+        "upstream.failed",
+        Some(json!({"status":status,"retry_after_ms":retry_after_ms})),
+      ),
+      Error::Transport(_) => (ErrorKind::Upstream, "upstream.transport", None),
+      Error::Renewal { expires_at } => {
+        (ErrorKind::Upstream, "upstream.credential_expired", Some(json!({"expires_at":expires_at})))
+      }
     };
-    Self { kind, message: error.to_string(), details: Some(json!(error)) }
+    Self { kind, code: Some(code), message: error.to_string(), details }
   }
 }
 
@@ -151,6 +235,18 @@ impl From<crate::storage::repository_error::RepositoryError> for ApplicationErro
     match error {
       RepositoryError::Conflict(message) => Self::conflict(message),
       RepositoryError::Invalid(message) => Self::invalid(message),
+      RepositoryError::SessionHasSubagents => {
+        Self::conflict(error.to_string()).with_code("session.has_subagents")
+      }
+      RepositoryError::SessionTreeChanged => {
+        Self::conflict(error.to_string()).with_code("session.tree_changed")
+      }
+      RepositoryError::FolderContentsChanged => {
+        Self::conflict(error.to_string()).with_code("folder.contents_changed")
+      }
+      RepositoryError::LinkedPathIsDirectory => {
+        Self::invalid(error.to_string()).with_code("library.link_is_directory")
+      }
       RepositoryError::Missing => Self::not_found(),
       RepositoryError::MissingNamed(message) => Self { message, ..Self::not_found() },
       other => Self::internal(other),
@@ -164,7 +260,7 @@ impl From<crate::task::TaskError> for ApplicationError {
     match error {
       TaskError::InvalidArguments(message) => Self::invalid(message),
       TaskError::ExecutionNotFound(_) => {
-        Self { kind: ErrorKind::NotFound, message: error.to_string(), details: None }
+        Self { code: None, kind: ErrorKind::NotFound, message: error.to_string(), details: None }
       }
       TaskError::Interrupted | TaskError::Closed => Self::conflict(error.to_string()),
       TaskError::Unknown(message) => Self::unknown(message),

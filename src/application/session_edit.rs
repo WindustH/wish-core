@@ -300,6 +300,7 @@ pub(super) async fn export(
     )
   {
     return Err(ApplicationError {
+      code: None,
       kind: super::error::ErrorKind::Forbidden,
       message: "you cannot export this session".into(),
       details: Some(json!({"refused_ids":[id]})),
