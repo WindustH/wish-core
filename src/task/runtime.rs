@@ -34,6 +34,10 @@ const INPUT_BACKGROUND_GRACE: Duration = Duration::from_secs(1);
 pub struct TaskManager {
   inner: Arc<Runtime>,
 }
+pub(crate) struct ActiveWork {
+  pub tasks: Vec<(String, String)>,
+  pub terminal: Option<String>,
+}
 struct Runtime {
   config: TaskConfig,
   registry: Mutex<Registry>,
@@ -256,7 +260,7 @@ impl TaskManager {
     self.get_execution(id).is_ok_and(|execution| execution.get_snapshot().status == Status::Running)
   }
   /// Running commands and a terminal with active jobs, for an explicit deletion decision.
-  pub(crate) fn active_work(&self) -> Result<(Vec<(String, String)>, Option<String>), TaskError> {
+  pub(crate) fn active_work(&self) -> Result<ActiveWork, TaskError> {
     let (tasks, terminal) = {
       let r = self.lock_registry()?;
       let tasks = r
@@ -269,7 +273,7 @@ impl TaskManager {
     };
     // Job-control probing can scan /proc. Never hold the registry while probing.
     let terminal = terminal.filter(|t| t.running() && t.has_jobs()).map(|t| t.snapshot().id);
-    Ok((tasks, terminal))
+    Ok(ActiveWork { tasks, terminal })
   }
   /// Stop the current work, without closing admission permanently on a retained session.
   pub(crate) async fn stop_active(&self) -> Result<(), TaskError> {

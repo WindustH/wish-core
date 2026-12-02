@@ -245,8 +245,7 @@ impl MediaHub {
     let (service, call, timed_audio, buffered_audio) = self
       .pools
       .route(
-        "media",
-        &format!("{category}:{selected}"),
+        ("media", &format!("{category}:{selected}")),
         format!("media:{category}:{}:{}", service.preset, service.model),
         service.effective_credential_ids(),
         accounts,
@@ -262,7 +261,7 @@ impl MediaHub {
           let request = request_ref;
           let state = state_ref;
           let (options, mut route, mut draft) =
-            super::preflight::prepare(&request, &service, spec.protocol, kind, mode)
+            super::preflight::prepare(request, &service, spec.protocol, kind, mode)
               .map_err(Error::Build)?;
           let prompt = request.prompt.as_deref().unwrap_or("");
           if !spec.protocol.credentials_ready(credentials) {
@@ -279,7 +278,7 @@ impl MediaHub {
               &service,
               spec,
               credentials,
-              &state,
+              state,
             )
             .await
             .map_err(|e| e.0)?;

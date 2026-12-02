@@ -522,8 +522,7 @@ impl SearchHub {
     self
       .pools
       .route(
-        "search",
-        id,
+        ("search", id),
         format!("search:{}", built.config.preset),
         built.config.effective_credential_ids(),
         accounts,

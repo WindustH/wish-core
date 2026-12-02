@@ -267,8 +267,7 @@ impl FetchHub {
       match self
         .pools
         .route(
-          "fetch",
-          &id,
+          ("fetch", &id),
           format!("fetch:{}", service.config.preset),
           service.config.effective_credential_ids(),
           accounts,

@@ -212,8 +212,7 @@ impl ExtensionPools {
   /// The closure performs only a read or a pre-submission step. Never enclose a paid POST.
   pub(super) async fn route<'a, T, F: Future<Output = Result<T, Error>>>(
     &self,
-    label: &'static str,
-    service: &str,
+    (label, service): (&'static str, &str),
     bucket: String,
     ids: Vec<&'a str>,
     accounts: &'a super::accounts::AccountRegistry,

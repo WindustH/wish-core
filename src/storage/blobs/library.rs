@@ -298,11 +298,13 @@ pub fn delete(directory: &Path, id: &str) -> Result<(), RepositoryError> {
   write(directory, &library)
 }
 
+type BatchOutcome<T> = (Vec<T>, Vec<(String, RepositoryError)>);
+
 pub fn update_batch(
   directory: &Path,
   ids: &[String],
   patch: Patch,
-) -> Result<(Vec<(String, Entry)>, Vec<(String, RepositoryError)>), RepositoryError> {
+) -> Result<BatchOutcome<(String, Entry)>, RepositoryError> {
   if patch.visible.is_none() && patch.pinned.is_none() && patch.display_name.is_none() {
     return Err(RepositoryError::invalid("supply visible, pinned or display_name"));
   }
@@ -347,7 +349,7 @@ pub fn update_batch(
 pub fn delete_batch(
   directory: &Path,
   ids: &[String],
-) -> Result<(Vec<String>, Vec<(String, RepositoryError)>), RepositoryError> {
+) -> Result<BatchOutcome<String>, RepositoryError> {
   let lock = WRITES.get(directory.to_path_buf());
   let _guard = lock.lock().map_err(RepositoryError::internal)?;
   let mut library = read(directory)?;

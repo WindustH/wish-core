@@ -30,9 +30,9 @@ pub(super) fn busy_work(slot: &SessionSlot, id: &str) -> Result<BusyWork, Applic
   let mut tasks = slot.tools.background.active_calls();
   let mut terminal = None;
   if let Some(shell) = slot.tools.tasks() {
-    let (executions, tty) = shell.active_work()?;
-    tasks.extend(executions);
-    terminal = tty;
+    let active = shell.active_work()?;
+    tasks.extend(active.tasks);
+    terminal = active.terminal;
   }
   tasks.sort_unstable();
   const MAX_TASKS: usize = 32;

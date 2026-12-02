@@ -54,12 +54,12 @@ pub async fn models(
 pub async fn draft_models(
   State(app): State<Arc<App>>,
   draft: Result<Json<DraftCatalog>, JsonRejection>,
-) -> Result<Json<Value>, Response> {
-  let Json(draft) =
-    draft.map_err(|rejection| ApiError::config_document().respond(rejection.status()))?;
-  Ok(Json(
-    provider_operations::draft_models(app, draft).await.map_err(IntoResponse::into_response)?,
-  ))
+) -> Response {
+  let Json(draft) = match draft {
+    Ok(draft) => draft,
+    Err(rejection) => return ApiError::config_document().respond(rejection.status()),
+  };
+  provider_operations::draft_models(app, draft).await.map(Json).into_response()
 }
 pub async fn account(
   State(app): State<Arc<App>>,

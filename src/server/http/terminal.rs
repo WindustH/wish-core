@@ -148,7 +148,7 @@ async fn stream(
           }
         }
         Err(error) => {
-          return Some(error.into());
+          return Some(error);
         }
       }
     }

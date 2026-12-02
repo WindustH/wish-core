@@ -19,7 +19,7 @@ pub struct HistoryTools {
 }
 
 enum Operation {
-  Query { page: HistoryPageRequest, filter: HistoryFilter },
+  Query { page: HistoryPageRequest, filter: Box<HistoryFilter> },
   Read(ReadArgs),
 }
 fn message_filter() -> HistoryFilter {
@@ -63,7 +63,7 @@ impl QueryArgs {
         cursor: self.cursor,
       }
     };
-    Operation::Query { page, filter: self.filter }
+    Operation::Query { page, filter: Box::new(self.filter) }
   }
 }
 
@@ -133,7 +133,7 @@ impl HistoryTools {
   fn run(&self, operation: Operation) -> Result<Value, String> {
     match operation {
       Operation::Query { page, filter } => {
-        self.reader.query_history(filter, page).map(|result| json!(result))
+        self.reader.query_history(*filter, page).map(|result| json!(result))
       }
       Operation::Read(ReadArgs { sequence, before, after }) => {
         self.reader.read_history_around(sequence, before, after).map(|items| json!({"items":items}))

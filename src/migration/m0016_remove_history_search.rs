@@ -4,7 +4,7 @@ use super::Data;
 pub const SUMMARY: &str = "drop full-text history search tables and redundant indexed text";
 
 pub fn apply(data: &mut Data<'_>) -> Result<(), String> {
-  let Some(wish) = data.wish.as_deref() else {
+  let Some(wish) = data.wish else {
     return Ok(());
   };
   wish
