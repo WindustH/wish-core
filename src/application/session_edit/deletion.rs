@@ -13,45 +13,49 @@ fn unsettled() -> ApplicationError {
   ApplicationError::conflict("session did not settle; try again")
 }
 
+/// A read-only probe, called on the blocking pool because terminal job inspection may use /proc.
+pub(super) fn busy_work(slot: &SessionSlot, id: &str) -> Result<Vec<Value>, ApplicationError> {
+  let mut busy = Vec::new();
+  if let Some(phase) = slot.active_phase() {
+    busy.push(json!({"kind":"run","id":id,"label":phase}));
+  }
+  let mut tasks = slot.tools.background.active_calls();
+  let mut terminal = None;
+  if let Some(shell) = slot.tools.tasks() {
+    let (executions, tty) = shell.active_work()?;
+    tasks.extend(executions);
+    terminal = tty;
+  }
+  tasks.sort_unstable();
+  let extra = tasks.len().saturating_sub(32);
+  for (n, (id, label)) in tasks.into_iter().take(32).enumerate() {
+    let suffix = if n == 31 && extra > 0 { format!(" +{extra} more") } else { String::new() };
+    let label = label.chars().take(120 - suffix.len()).collect::<String>() + &suffix;
+    busy.push(json!({"kind":"task","id":id,"label":label}));
+  }
+  if let Some(id) = terminal {
+    busy.push(json!({"kind":"terminal","id":id,"label":"terminal"}));
+  }
+  if slot.tools.browser.client_connected() {
+    busy.push(json!({"kind":"browser","id":id,"label":"browser"}));
+  }
+  Ok(busy)
+}
+pub(super) fn refuse_busy(busy: Vec<Value>) -> Result<(), ApplicationError> {
+  if busy.is_empty() {
+    Ok(())
+  } else {
+    Err(ApplicationError {
+      kind: ErrorKind::Conflict,
+      message: "session has running work; stop it before deleting".into(),
+      details: Some(json!({"busy":busy})),
+    })
+  }
+}
 async fn inspect(slot: &Arc<SessionSlot>, id: &str) -> Result<(), ApplicationError> {
   let slot = slot.clone();
   let id = id.to_owned();
-  blocking(move || {
-    let mut busy = Vec::new();
-    if let Some(phase) = slot.active_phase() {
-      busy.push(json!({"kind":"run","id":id,"label":phase}));
-    }
-    let mut tasks = slot.tools.background.active_calls();
-    let mut terminal = None;
-    if let Some(shell) = slot.tools.tasks() {
-      let (executions, tty) = shell.active_work()?;
-      tasks.extend(executions);
-      terminal = tty;
-    }
-    tasks.sort_unstable();
-    let extra = tasks.len().saturating_sub(32);
-    for (n, (id, label)) in tasks.into_iter().take(32).enumerate() {
-      let suffix = if n == 31 && extra > 0 { format!(" +{extra} more") } else { String::new() };
-      let label = label.chars().take(120 - suffix.len()).collect::<String>() + &suffix;
-      busy.push(json!({"kind":"task","id":id,"label":label}));
-    }
-    if let Some(id) = terminal {
-      busy.push(json!({"kind":"terminal","id":id,"label":"terminal"}));
-    }
-    if slot.tools.browser.client_connected() {
-      busy.push(json!({"kind":"browser","id":id,"label":"browser"}));
-    }
-    if busy.is_empty() {
-      Ok(())
-    } else {
-      Err(ApplicationError {
-        kind: ErrorKind::Conflict,
-        message: "session has running work; stop it before deleting".into(),
-        details: Some(json!({"busy":busy})),
-      })
-    }
-  })
-  .await
+  blocking(move || refuse_busy(busy_work(&slot, &id)?)).await
 }
 async fn stop_active(slot: &SessionSlot) -> Result<(), ApplicationError> {
   slot.interrupt();

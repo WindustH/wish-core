@@ -1,7 +1,7 @@
 //! HTTP adapters; domain operations live in the application layer.
-use crate::application::app::App;
 use crate::application::session_commands;
 use crate::application::session_commands::MoveInput;
+use crate::application::{app::App, bridge_access::require_tree_host, session_edit::subtree};
 use crate::server::error::ApiError;
 use axum::{
   Json,
@@ -54,6 +54,16 @@ pub async fn set_parent(
 pub(super) struct DeleteOptions {
   archive: bool,
   force: bool,
+  recursive: bool,
+  revision: Option<String>,
+}
+pub async fn delete_preview(
+  State(app): State<Arc<App>>,
+  Path(id): Path<String>,
+  headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+  require_tree_host(&app, super::bridge::management_bearer(&headers)?).await?;
+  Ok(Json(subtree::preview(app, id).await?))
 }
 pub async fn delete_session(
   State(app): State<Arc<App>>,
@@ -62,6 +72,21 @@ pub async fn delete_session(
   headers: HeaderMap,
 ) -> Result<axum::response::Response, ApiError> {
   use axum::response::IntoResponse;
+  if options.recursive {
+    require_tree_host(&app, super::bridge::management_bearer(&headers)?).await?;
+    if options.force || options.archive {
+      return Err(ApiError::invalid("recursive delete cannot be combined with force or archive"));
+    }
+    let revision = options
+      .revision
+      .filter(|r| !r.trim().is_empty())
+      .ok_or_else(|| ApiError::invalid("recursive delete requires a preview revision"))?;
+    subtree::remove(app, id, revision).await?;
+    return Ok(StatusCode::NO_CONTENT.into_response());
+  }
+  if options.revision.is_some() {
+    return Err(ApiError::invalid("revision requires recursive delete"));
+  }
   if options.archive && options.force {
     return Err(ApiError::invalid("force is not available for archives"));
   }

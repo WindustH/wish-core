@@ -69,6 +69,16 @@ pub(crate) struct SessionMember {
   pub created_by: Option<String>,
 }
 
+impl SessionTree {
+  /// Only the root and sorted (id, parent_id, created_by) records are serialized.
+  /// JSON preserves string boundaries and distinguishes null from an empty string.
+  pub(crate) fn revision(&self) -> Result<String, RepositoryError> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, self).map_err(RepositoryError::internal)?;
+    Ok(hex::encode(digest.finalize()))
+  }
+}
 fn read_session_tree(db: &Connection, root: &str) -> Result<SessionTree, RepositoryError> {
   let mut query = db.prepare(
     "WITH RECURSIVE tree(id) AS (SELECT id FROM sessions WHERE id=?1 \
@@ -167,23 +177,25 @@ impl ManagementStore {
     )
   }
 
-  /// Commit the verified shared ZIP and every member's cleanup journal together. A concurrent
+  /// Commit all cleanup journals together, with a catalog entry only for an archive. A concurrent
   /// create/mount wins before this transaction, invalidating the snapshot, or sees missing parents
-  /// after it. An archive never removes only part of the tree it captured.
+  /// after it. A release never removes only part of the tree it captured.
   pub(crate) fn release_session_group(
     &self,
     tree: &SessionTree,
     releases: &[(&str, &PendingRelease)],
-    manifest: &Value,
+    manifest: Option<&Value>,
   ) -> Result<(), RepositoryError> {
     let mut db = self.lock()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_same_session_tree(&tx, tree)?;
     if !tree.members.iter().map(|member| member.id.as_str()).eq(releases.iter().map(|(id, _)| *id))
     {
-      return Err(RepositoryError::internal("archive release set does not match session tree"));
+      return Err(RepositoryError::internal("release set does not match session tree"));
     }
-    insert(&tx, manifest, None)?;
+    if let Some(manifest) = manifest {
+      insert(&tx, manifest, None)?;
+    }
     for (id, journal) in releases {
       journal_delete(&tx, id, journal)?;
     }

@@ -23,6 +23,40 @@ pub async fn management_actor(
   app: &App,
   bearer: Option<&str>,
 ) -> Result<Option<super::session::Descriptor>, ApplicationError> {
+  let Some(actor) = identify_management_bearer(app, bearer).await? else {
+    return Ok(None);
+  };
+  let descriptor = actor.get_descriptor();
+  if !descriptor.tools.shell {
+    return Err(ApplicationError::conflict("shell is disabled for this session"));
+  }
+  if !descriptor.tools.sessions {
+    return Err(ApplicationError::conflict(
+      "Session management is disabled for this session. The user can enable it in the session's settings.",
+    ));
+  }
+  Ok(Some(descriptor))
+}
+
+/// Host-only destructive tree operations validate the bearer even when the operator
+/// has disabled token authentication. A known peer never becomes the operator.
+pub(crate) async fn require_tree_host(
+  app: &App,
+  bearer: Option<&str>,
+) -> Result<(), ApplicationError> {
+  if identify_management_bearer(app, bearer).await?.is_some() {
+    return Err(ApplicationError {
+      kind: super::error::ErrorKind::Forbidden,
+      message: "recursive delete requires host management access".into(),
+      details: None,
+    });
+  }
+  Ok(())
+}
+async fn identify_management_bearer(
+  app: &App,
+  bearer: Option<&str>,
+) -> Result<Option<Arc<SessionSlot>>, ApplicationError> {
   let Some(bearer) = bearer else {
     return if app.bearer_token.is_none() {
       Ok(None)
@@ -46,14 +80,5 @@ pub async fn management_actor(
     .cloned()
     .ok_or_else(ApplicationError::unauthorized)?;
   actor.require_live()?;
-  let descriptor = actor.get_descriptor();
-  if !descriptor.tools.shell {
-    return Err(ApplicationError::conflict("shell is disabled for this session"));
-  }
-  if !descriptor.tools.sessions {
-    return Err(ApplicationError::conflict(
-      "Session management is disabled for this session. The user can enable it in the session's settings.",
-    ));
-  }
-  Ok(Some(descriptor))
+  Ok(Some(actor))
 }

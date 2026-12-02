@@ -214,6 +214,31 @@ Force does not bypass permissions or allow removal of a parent (`session has sub
 applies to every ID. Successful leaves appear in `succeeded`, and individual failures in
 `failed` (`id`, `status`, `error`, `details`), without rolling back other items.
 
+#### Permanently delete a selected subtree (host only)
+
+For a host-selected session, including a subagent or leaf, first call
+`GET /api/sessions/{id}/delete-preview`. It returns `{root_id,name,included_sessions,revision,busy}`.
+The count includes the selected session and every descendant, not its parent or siblings. The
+revision is an opaque string bound to the root, membership, parent links and creator identities;
+renames and status changes are not revisions. The busy list is an observation, **not a lock**.
+Each work entry has the leaf-delete `kind`, `id` and `label`, plus `session_id` and `session_name`.
+If busy, stop work manually and preview again.
+
+After one explicit confirmation, send `DELETE /api/sessions/{id}?recursive=true&revision=…`
+with the **same ID and URL-encoded revision**. No member IDs are accepted as authority. A
+subtree delete never stops work, promotes children, or creates a ZIP. New active work causes
+`409 session has running work; stop it before deleting`, with `error.details.busy` as above.
+A changed tree or disappeared confirmed root returns `409 session subagents changed; review and try again` (a missing preview target is `404`). Other resource contention can also return `409`.
+Do not retry automatically or fall back to individual deletes; preview and confirm again.
+A missing/empty revision or combining recursive mode with `force=true` or `archive=true` is
+`400` (`recursive delete requires a preview revision` or `recursive delete cannot be combined with force or archive`).
+An authenticated peer is refused (`403 recursive delete requires host management access`), or `401` at the outer authentication layer. Neither the peer/CLI delete nor batch-delete supports recursive mode.
+
+`204` with no body means **all catalog rows were logically removed together**. Physical cleanup
+is not simultaneous: each member has its own durable cleanup journal and emits its usual
+`session_deleted` event. If cleanup is interrupted after commit, remaining journals can be
+replayed on startup without an archive. That is not a failed deletion to retry.
+
 ### Answering `ask_user` and side questions (`BTW`)
 
 `POST /api/sessions/{id}/answer` accepts `{"call_id", "answers": [{"selected": ["Option A"]}, {"text": "value"}]}` (or `{"skipped": true}` for individual items / `"skip": true` for the whole card) and returns `{"delivered": "now" | "later" | "dropped"}` (`"later"` queues a `Developer` message and resumes the session if the card had already timed out).

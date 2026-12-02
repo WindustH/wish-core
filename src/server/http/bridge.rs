@@ -13,6 +13,12 @@ pub async fn management_actor(
   app: &crate::application::app::App,
   headers: &HeaderMap,
 ) -> Result<Option<crate::application::session::Descriptor>, crate::server::error::ApiError> {
+  crate::application::bridge_access::management_actor(app, management_bearer(headers)?).await
+}
+
+pub(super) fn management_bearer(
+  headers: &HeaderMap,
+) -> Result<Option<&str>, crate::server::error::ApiError> {
   let bearer = if headers.contains_key(AUTHORIZATION) {
     if headers.get_all(AUTHORIZATION).iter().count() != 1 {
       return Err(crate::server::error::ApiError::unauthorized());
@@ -21,5 +27,5 @@ pub async fn management_actor(
   } else {
     None
   };
-  crate::application::bridge_access::management_actor(app, bearer).await
+  Ok(bearer)
 }

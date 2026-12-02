@@ -1,5 +1,6 @@
 //! Session edits shared by HTTP and peer commands. Owns revision checks and execution coordination.
 mod deletion;
+pub(crate) mod subtree;
 use super::{
   app::App,
   compaction_item,

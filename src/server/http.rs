@@ -51,6 +51,7 @@ use std::sync::Arc;
 pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
   let preview_proxy = website::Proxy::new(app.clone());
   let api = Router::new()
+    .route("/sessions/{id}/delete-preview",get(manage::delete_preview))
     .route("/sessions/{id}/export", post(archives::export))
     .route("/exports/{id}", get(archives::download_export))
     .route("/archives", get(archives::list))

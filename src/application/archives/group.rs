@@ -131,7 +131,7 @@ fn commit(
     } else {
       let releases: Vec<_> =
         targets.iter().map(|target| (target.id.as_str(), &target.journal)).collect();
-      app.management.release_session_group(tree, &releases, &manifest)?;
+      app.management.release_session_group(tree, &releases, Some(&manifest))?;
     }
     Ok(())
   });
