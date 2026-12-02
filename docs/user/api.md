@@ -183,6 +183,37 @@ start and client browser attachment also retain their file publication guard. A 
 a successfully removed session returns `404`. Export and ordinary file cleanup do not take
 this exclusive gate.
 
+### Hard deletion and running work
+
+`DELETE /api/sessions/{id}` deletes a leaf only. By default it leaves the session untouched
+and returns `409` (`session has running work; stop it before deleting`) if any of these are active:
+
+- A live run or compaction, including standby preparation or a model/tool call.
+- Running shell executions or registered background tool calls.
+- A running terminal with jobs, using the terminal job-control probe. An idle PTY or detached
+  idle persistent terminal is not busy. Where a live terminal cannot be probed reliably, the
+  probe conservatively treats it as busy.
+- An attached client browser, even without a server Chromium instance. An idle, unattached server browser is not busy.
+
+Queued input alone is not activity: it is discarded on deletion. A settled `Suspended` session
+is not busy merely because it awaits input. `error.details.busy` lists `{kind,id,label}` entries:
+`run` uses the session ID and phase; `task` uses the execution ID or tool call ID and a short
+command/tool name; `terminal` uses the terminal ID and `terminal`; `browser` uses the session ID
+and `browser`. Each kind is limited to 32 entries; a final `+N more` label suffix reports overflow.
+
+Retry with `?force=true` only to explicitly stop the work: interrupt the turn, cancel tools,
+terminate running session commands, close the session-owned PTY and disconnect the attached
+browser. Deletion never shuts down a shared tmux/zellij host. Detached per-session multiplexer
+hosts retain their normal persistence and are not reclaimed by hard deletion.
+Stopping is not undone: if removal then fails, the session and its managers remain usable,
+but stopped jobs do not restart. A 15-second preparation timeout returns `409` (`session did not settle; try again`), including when a long independent command has not released admission.
+During removal, new starts use the existing admission conflict (`session is being archived`).
+Force does not bypass permissions or allow removal of a parent (`session has subagents; archive the group instead`); it cannot be combined with `archive=true`.
+
+`POST /api/sessions/batch-delete` accepts `{"ids":["…"],"force":false}`. The optional flag
+applies to every ID. Successful leaves appear in `succeeded`, and individual failures in
+`failed` (`id`, `status`, `error`, `details`), without rolling back other items.
+
 ### Answering `ask_user` and side questions (`BTW`)
 
 `POST /api/sessions/{id}/answer` accepts `{"call_id", "answers": [{"selected": ["Option A"]}, {"text": "value"}]}` (or `{"skipped": true}` for individual items / `"skip": true` for the whole card) and returns `{"delivered": "now" | "later" | "dropped"}` (`"later"` queues a `Developer` message and resumes the session if the card had already timed out).
@@ -259,6 +290,7 @@ unambiguous name. Projected identifiers may use stable `$WISH_SESSION_ID_*` alia
 | `POST` | base path | Create a child of the caller; `top_level: true` opts out. Optional `name`, `instructions`, `model`, `provider`, `cwd`, and `shell` override defaults. The response includes `id`, `created_by`, and nullable `parent_id`. |
 | `GET` | `/{target}` | Summary including `parent_id` and `created_by`. |
 | `POST` | `/{target}/parent` | `{"parent":"<target>"}` or `{"parent":null}`. Only the caller or a session it created may be moved. |
+| `DELETE` | `/{target}` | Delete a leaf created by the caller. `?force=true` stops its work; the caller cannot delete itself. |
 | `POST` | `/{target}/archive` | Archive a session the caller created, subject to the same subtree checks as `POST .../archive`. This command route refuses self-archive. |
 
 See the [session management commands](configuration.md#session-management-commands) for CLI examples.

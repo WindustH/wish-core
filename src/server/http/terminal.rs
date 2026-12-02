@@ -124,14 +124,16 @@ async fn stream(
   // Keep input ordered and bounded independently of the control reader.
   const INPUT_WINDOW: usize = 32768;
   let credit = Arc::new(tokio::sync::Semaphore::new(INPUT_WINDOW));
-  let (input, mut inputs) =
-    tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>();
-  let input_terminal = terminal.clone();
+  let (input, mut inputs) = tokio::sync::mpsc::unbounded_channel::<(
+    Vec<u8>,
+    tokio::sync::OwnedSemaphorePermit,
+    terminal_access::SocketInput,
+  )>();
   let input_messages = messages.clone();
   let input_writer = async move {
-    while let Some((bytes, permit)) = inputs.recv().await {
+    while let Some((bytes, permit, admitted)) = inputs.recv().await {
       let count = bytes.len();
-      match input_terminal.write(STANDARD.encode(bytes)).await {
+      match admitted.write(STANDARD.encode(bytes)).await {
         Ok(()) => {
           drop(permit);
           if input_messages
@@ -155,20 +157,19 @@ async fn stream(
         _ = reader_stop.cancelled() => break,
         message = source.next() => match message { Some(Ok(message)) => message, _ => break }
       };
-      // A socket can outlive a settings change. Keep the same live/shell gate
-      // as HTTP input without putting configuration I/O on the keystroke path.
-      if matches!(message, Message::Binary(_))
-        && terminal_access::connect(&app, &session, &terminal_id).await.is_err()
-      {
-        break;
-      }
       let result = match message {
         Message::Binary(bytes) => {
+          let admitted =
+            match terminal_access::admit_socket_input(&app, &session, &terminal_id).await {
+              Ok(permit) => permit,
+              Err(e) if e.message == "session is being archived" => continue, // Drop unadmitted frames.
+              Err(_) => break,
+            };
           // Each queued frame owns at least one permit, including empty writes.
           let Ok(permit) = credit.clone().try_acquire_many_owned(bytes.len().max(1) as u32) else {
             return Some("terminal input exceeds the 32 KiB in-flight limit".into());
           };
-          if input.send((bytes.to_vec(), permit)).is_err() {
+          if input.send((bytes.to_vec(), permit, admitted)).is_err() {
             break;
           }
           Ok(())

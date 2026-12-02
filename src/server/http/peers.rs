@@ -65,12 +65,19 @@ pub async fn archive(
 ) -> Result<Json<Value>, ApiError> {
   Ok(Json(session_access::archive(app, target, super::bridge::bearer_token(&headers)).await?))
 }
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct DeleteOptions {
+  force: bool,
+}
 pub async fn delete(
   State(app): State<Arc<App>>,
   Path((id, target)): Path<(String, String)>,
   headers: HeaderMap,
+  Query(options): Query<DeleteOptions>,
 ) -> Result<StatusCode, ApiError> {
-  session_access::delete(app, (id, target), super::bridge::bearer_token(&headers)).await?;
+  session_access::delete(app, (id, target), super::bridge::bearer_token(&headers), options.force)
+    .await?;
   Ok(StatusCode::NO_CONTENT)
 }
 pub async fn send(

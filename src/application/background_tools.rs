@@ -70,6 +70,22 @@ impl Default for BackgroundTools {
   }
 }
 impl BackgroundTools {
+  pub(super) fn active_calls(&self) -> Vec<(String, String)> {
+    self
+      .0
+      .registry
+      .lock()
+      .unwrap()
+      .jobs
+      .values()
+      .map(|j| (j.call.call_id.clone(), j.call.name.clone()))
+      .collect()
+  }
+  pub(super) fn cancel_active(&self) {
+    for job in self.0.registry.lock().unwrap().jobs.values() {
+      job.control.cancel();
+    }
+  }
   pub fn is_active(&self) -> bool {
     !self.0.registry.lock().unwrap().jobs.is_empty()
   }

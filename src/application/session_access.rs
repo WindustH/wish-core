@@ -42,6 +42,8 @@ pub enum SessionRequest {
   },
   Delete {
     target: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    force: bool,
   },
   Send {
     target: String,
@@ -54,6 +56,7 @@ pub fn specification() -> Tool {
     description: r#"Manage sessions by name, ID, or environment alias ($WISH_SESSION_ID_0 is yourself). list includes all sessions by default; list input {scope:"root"} lists top-level sessions, or {parent} lists direct children. create (also spawn) makes a child of this session unless input.top_level is true; input also accepts name, instructions, model, provider, cwd, shell. configure {name,model,provider,instructions} and parent {parent} may change yourself or a session you made; set parent to null for top-level. delete and archive only target sessions you created, not yourself. An archive can include descendants on creator-linked branches, but merely mounting a session does not grant archive rights. send {text} queues input and wakes the target; replies need a send of their own."#.into(),
     input_schema: json!({"type":"object","properties":{
       "action":{"type":"string","enum":["list","show","create","spawn","configure","parent","archive","delete","send"]},
+      "force":{"type":"boolean","description":"Only for delete: stop running work before deleting a leaf"},
       "target":{"type":"string","description":"Session name or ID"},
       "input":{"type":"object","properties":{
         "name":{"type":"string"},"instructions":{"type":"string"},"model":{"type":"string"},
@@ -93,7 +96,7 @@ pub async fn execute(
     SessionRequest::Show { target }
     | SessionRequest::Configure { target, .. }
     | SessionRequest::Archive { target }
-    | SessionRequest::Delete { target }
+    | SessionRequest::Delete { target, .. }
     | SessionRequest::Send { target, .. } => {
       *target = slot.aliases.expand(target)?;
       None
@@ -122,8 +125,8 @@ pub async fn execute(
       peers::set_parent_inner(app, target, slot, input).await
     }
     SessionRequest::Archive { target } => peers::archive_inner(app, target, slot).await,
-    SessionRequest::Delete { target } => {
-      peers::delete_inner(app, (id, target), slot).await.map(|()| json!({"deleted":true}))
+    SessionRequest::Delete { target, force } => {
+      peers::delete_inner(app, (id, target), slot, force).await.map(|()| json!({"deleted":true}))
     }
     SessionRequest::Send { target, input } => {
       peers::send_inner(app, (id, target), slot, input).await
@@ -218,8 +221,9 @@ pub async fn delete(
   app: Arc<App>,
   (id, target): (String, String),
   token: Option<&str>,
+  force: bool,
 ) -> Result<(), ApplicationError> {
-  command(app, id, token, SessionRequest::Delete { target }).await.map(|_| ())
+  command(app, id, token, SessionRequest::Delete { target, force }).await.map(|_| ())
 }
 
 pub async fn send(

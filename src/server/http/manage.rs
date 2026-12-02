@@ -49,17 +49,26 @@ pub async fn set_parent(
   };
   Ok(Json(session_commands::set_parent(app, id, parent, actor).await?))
 }
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct DeleteOptions {
+  archive: bool,
+  force: bool,
+}
 pub async fn delete_session(
   State(app): State<Arc<App>>,
   Path(id): Path<String>,
-  axum::extract::Query(options): axum::extract::Query<super::storage::UsageOptions>,
+  axum::extract::Query(options): axum::extract::Query<DeleteOptions>,
   headers: HeaderMap,
 ) -> Result<axum::response::Response, ApiError> {
   use axum::response::IntoResponse;
+  if options.archive && options.force {
+    return Err(ApiError::invalid("force is not available for archives"));
+  }
   if options.archive {
     return Ok(super::archives::archive(State(app), Path(id), headers).await?.into_response());
   }
-  session_commands::delete_session(app, id).await?;
+  session_commands::delete_session(app, id, options.force).await?;
   Ok(StatusCode::NO_CONTENT.into_response())
 }
 pub async fn batch_delete_sessions(

@@ -238,6 +238,12 @@ impl Room {
       }
     }
   }
+  pub(super) fn client_connected(&self) -> bool {
+    self.client.connected()
+  }
+  pub(super) fn disconnect_client(&self) {
+    self.client.disconnect();
+  }
   pub(super) fn can_unload(&self) -> bool {
     self.instance.try_lock().is_ok_and(|guard| guard.is_none()) && !self.client.connected()
   }

@@ -255,8 +255,42 @@ impl TaskManager {
   pub fn is_running(&self, id: &str) -> bool {
     self.get_execution(id).is_ok_and(|execution| execution.get_snapshot().status == Status::Running)
   }
-  /// No running processes or independent owners (including completion-notification workers).
-  /// An application may then unload its idle session without terminating background work.
+  /// Running commands and a terminal with active jobs, for an explicit deletion decision.
+  pub(crate) fn active_work(&self) -> Result<(Vec<(String, String)>, Option<String>), TaskError> {
+    let (tasks, terminal) = {
+      let r = self.lock_registry()?;
+      let tasks = r
+        .executions
+        .values()
+        .filter(|e| e.get_snapshot().status == Status::Running)
+        .map(|e| (e.id.clone(), e.command.chars().take(120).collect()))
+        .collect();
+      (tasks, r.terminal.clone())
+    };
+    // Job-control probing can scan /proc. Never hold the registry while probing.
+    let terminal = terminal.filter(|t| t.running() && t.has_jobs()).map(|t| t.snapshot().id);
+    Ok((tasks, terminal))
+  }
+  /// Stop the current work, without closing admission permanently on a retained session.
+  pub(crate) async fn stop_active(&self) -> Result<(), TaskError> {
+    let (tasks, terminal) = {
+      let r = self.lock_registry()?;
+      (
+        r.executions
+          .values()
+          .filter(|e| e.get_snapshot().status == Status::Running)
+          .cloned()
+          .collect::<Vec<_>>(),
+        r.terminal.clone(),
+      )
+    };
+    if let Some(t) = terminal.filter(|t| t.running()) {
+      t.close().await;
+    }
+    futures_util::future::try_join_all(tasks.iter().map(|t| t.terminate(KillMode::Graceful)))
+      .await?;
+    Ok(())
+  }
   pub fn has_live_processes(&self) -> bool {
     self.lock_registry().map_or(true, |r| {
       r.terminal.as_ref().is_some_and(|t| t.running())

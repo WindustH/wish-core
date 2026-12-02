@@ -1,4 +1,5 @@
 //! Session edits shared by HTTP and peer commands. Owns revision checks and execution coordination.
+mod deletion;
 use super::{
   app::App,
   compaction_item,
@@ -157,12 +158,22 @@ async fn update_idle(
   .await
 }
 /// Deletes a session's storage, owned files, scratch directory and index record.
-pub async fn delete(app: &Arc<App>, id: &str) -> Result<(), ApplicationError> {
+pub async fn delete(
+  app: &Arc<App>,
+  id: &str,
+  force: bool,
+  creator: Option<String>,
+) -> Result<(), ApplicationError> {
   let owner = app.clone();
   let id = id.to_owned();
   app
     .lifecycle
-    .while_open(|| app.lifecycle.tasks.spawn(async move { delete_one(&owner, &id).await }))
+    .while_open(|| {
+      app
+        .lifecycle
+        .tasks
+        .spawn(async move { deletion::delete_one(&owner, &id, force, creator.as_deref()).await })
+    })
     .ok_or_else(ApplicationError::shutting_down)?
     .await
     .map_err(ApplicationError::internal)?
@@ -242,20 +253,13 @@ pub(super) async fn prepare_release(
   let db = app.management.clone();
   let target = id.to_owned();
   let record = blocking(move || Ok(db.read(&target)?)).await?;
-  let temp: Option<std::path::PathBuf> =
-    serde_json::from_value(record["session"]["temp_dir"].clone())
-      .map_err(ApplicationError::internal)?;
-  if let Some(path) = &temp {
-    super::session_temp::validate(id, path)?;
-  }
-  // Keep relationship metadata through packaging, which takes (and scrubs) the record.
-  let parent_id = record["session"]["parent_id"].as_str().map(str::to_owned);
+  let (parent_id, journal) = release_metadata(id, &record)?;
   Ok(ReleaseTarget {
     parent_id,
     id: id.to_owned(),
     slot,
     record,
-    journal: PendingRelease { temp_dir: temp, archive_id: None },
+    journal,
     idle,
     _admission: None,
     _publication: publication,
@@ -265,25 +269,19 @@ pub(super) async fn prepare_release(
   })
 }
 
-async fn delete_one(app: &Arc<App>, id: &str) -> Result<(), ApplicationError> {
-  let db = app.management.clone();
-  let check = id.to_owned();
-  // Refuse a known parent before even acquiring its session locks. The transaction below
-  // repeats this check to catch a child created or mounted while the locks were acquired.
-  blocking(move || Ok(db.check_session_leaf(&check)?)).await?;
-  let target = prepare_release(app, id, false).await?;
-  let db = app.management.clone();
-  let target = blocking(move || {
-    let commit = || Ok(db.begin_delete(&target.id, &target.journal)?);
-    if let Some(slot) = &target.slot {
-      slot.commit_archive(commit)?;
-    } else {
-      commit()?;
-    }
-    Ok(target)
-  })
-  .await?;
-  finish_target(app, target, None).await
+fn release_metadata(
+  id: &str,
+  record: &Value,
+) -> Result<(Option<String>, PendingRelease), ApplicationError> {
+  let temp: Option<std::path::PathBuf> =
+    serde_json::from_value(record["session"]["temp_dir"].clone())
+      .map_err(ApplicationError::internal)?;
+  if let Some(path) = &temp {
+    super::session_temp::validate(id, path)?;
+  }
+  // Keep relationship metadata through packaging, which takes (and scrubs) the record.
+  let parent_id = record["session"]["parent_id"].as_str().map(str::to_owned);
+  Ok((parent_id, PendingRelease { temp_dir: temp, archive_id: None }))
 }
 
 pub(super) async fn export(

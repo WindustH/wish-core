@@ -268,6 +268,12 @@ of `PARENT` to clear it. A session can move or configure itself and sessions it 
 Parent placement does not grant management permission. `wish session delete` and
 `wish session archive` cannot target the calling session. A group archive must authorize every
 member and fails while any member is busy.
+`wish session delete TARGET` refuses active runs, tasks, terminal jobs and attached browsers.
+Queued input, a suspended turn, an idle persistent terminal or an unattached idle browser do
+not by themselves block deletion. Use `wish session delete TARGET --force` only if you intend
+to interrupt work; stopped jobs do not restart if deletion subsequently fails. Force does not
+remove a session with children. The operator HTTP DELETE (`?force=true`) and batch-delete
+(`{"ids":["…"],"force":true}`) follow the same policy. A busy refusal is `409` (`session has running work; stop it before deleting`), with `details.busy` entries `{kind,id,label}`; see [hard deletion](api.md#hard-deletion-and-running-work).
 The direct `session` tool uses the same permissions and creation defaults when delivered
 as a tool. See [the HTTP API](api.md#parent-sessions-and-subagents) for details.
 

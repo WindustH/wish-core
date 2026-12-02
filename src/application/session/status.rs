@@ -86,6 +86,16 @@ pub(super) struct ObservationState {
 }
 
 impl SessionSlot {
+  pub(in crate::application) fn active_phase(&self) -> Option<String> {
+    let status = self.status.lock().unwrap();
+    (status.running || status.state.as_ref().is_some_and(|s| !s.is_stable())).then(|| {
+      if status.standby_preparing {
+        "StandbyPreparing".into()
+      } else {
+        format!("{:?}", status.phase)
+      }
+    })
+  }
   /// Retry progress is transient and snapshot-backed, never added to model context/history.
   pub fn retry_observer(&self) -> crate::client::RetryObserver {
     let (live, events) = (self.live.clone(), self.events.clone());

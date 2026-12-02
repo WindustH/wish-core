@@ -337,17 +337,15 @@ pub(super) async fn delete_inner(
   app: Arc<App>,
   (id, target): (String, String),
   slot: Arc<SessionSlot>,
+  force: bool,
 ) -> Result<(), ApplicationError> {
   let me = authorized(&slot)?;
-  let slot = resolve_session(&app, target).await?;
-  let descriptor = slot.get_descriptor();
-  if descriptor.id == id {
+  let target = resolve_session_id(&app, target).await?;
+  if target == id {
     return Err(forbidden("a session cannot delete itself"));
   }
-  if !may_manage(&me.get_descriptor(), &descriptor) {
-    return Err(forbidden("only a session you made can be deleted"));
-  }
-  crate::application::session_edit::delete(&app, &descriptor.id).await?;
+  crate::application::session_edit::delete(&app, &target, force, Some(me.get_descriptor().id))
+    .await?;
   Ok(())
 }
 

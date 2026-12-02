@@ -98,6 +98,10 @@ impl SessionSlot {
   }
 
   fn schedule_for(self: &Arc<Self>, app: &Arc<App>, entry: Option<EntryId>) {
+    if let Err(error) = self.check_admission() {
+      eprintln!("skipping scheduled run: {error}");
+      return;
+    }
     let epoch = self.get_schedule_epoch();
     let (slot, app) = (self.clone(), app.clone());
     let tasks = app.lifecycle.tasks.clone();
@@ -107,7 +111,7 @@ impl SessionSlot {
         if epoch != slot.get_schedule_epoch() {
           return Ok(None);
         }
-        slot.require_live()?;
+        let Ok(_admission) = slot.admit() else { return Ok(None) };
         let head = session.get_queue_head();
         let queue = session.reader().get_message_queue();
         if head >= queue.len()? {

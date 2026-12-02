@@ -57,8 +57,12 @@ pub async fn set_parent(
   })
   .await
 }
-pub async fn delete_session(app: Arc<App>, id: String) -> Result<(), ApplicationError> {
-  session_edit::delete(&app, &id).await?;
+pub async fn delete_session(
+  app: Arc<App>,
+  id: String,
+  force: bool,
+) -> Result<(), ApplicationError> {
+  session_edit::delete(&app, &id, force, None).await?;
   Ok(())
 }
 
@@ -66,6 +70,8 @@ pub async fn delete_session(app: Arc<App>, id: String) -> Result<(), Application
 #[serde(deny_unknown_fields)]
 pub struct BatchDeleteSessions {
   pub ids: Vec<String>,
+  #[serde(default)]
+  pub force: bool,
 }
 
 pub async fn batch_delete_sessions(
@@ -79,11 +85,12 @@ pub async fn batch_delete_sessions(
   }
   let mut seen = std::collections::HashSet::with_capacity(input.ids.len());
   let ids: Vec<String> = input.ids.into_iter().filter(|id| seen.insert(id.clone())).collect();
+  let force = input.force;
   let outcomes: Vec<(String, Result<(), ApplicationError>)> = stream::iter(ids)
     .map(|id| {
       let app = app.clone();
       async move {
-        let result = session_edit::delete(&app, &id).await.map(|_| ());
+        let result = session_edit::delete(&app, &id, force, None).await.map(|_| ());
         (id, result)
       }
     })
@@ -99,6 +106,7 @@ pub async fn batch_delete_sessions(
         "id": id,
         "status": err.kind.http_status(),
         "error": err.message,
+        "details": err.details,
       })),
     }
   }

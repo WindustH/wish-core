@@ -14,7 +14,7 @@ const USAGE: &str = "usage:
   wish session config <session> [--name NAME] [--model MODEL] [--provider PROVIDER] [--instructions TEXT]
   wish session parent <session> <parent | --top-level>
   wish session archive <session>
-  wish session delete <session>
+  wish session delete <session> [--force]
   wish session send <session> <text>
 
 Targets are session names, IDs, or $WISH_SESSION_ID_* aliases; _0 is yourself.
@@ -56,7 +56,8 @@ async fn execute(args: Vec<String>) -> Result<i32, Failure> {
     ("config", [target, options @ ..]) if !options.is_empty() => config(target, options).await,
     ("parent", [target, parent]) => set_parent(target, parent).await,
     ("archive", [target]) => archive(target).await,
-    ("delete", [target]) => delete(target).await,
+    ("delete", [target]) => delete(target, false).await,
+    ("delete", [target, flag]) if flag == "--force" => delete(target, true).await,
     ("send", [target, rest @ ..]) if !rest.is_empty() => send(target, rest).await,
     ("help" | "--help" | "-h" | "", _) => {
       println!("{USAGE}");
@@ -247,10 +248,13 @@ async fn archive(target: &str) -> Result<i32, Failure> {
   Ok(0)
 }
 
-async fn delete(target: &str) -> Result<i32, Failure> {
+async fn delete(target: &str, force: bool) -> Result<i32, Failure> {
   let bridge = BridgeClient::from_environment("session")?;
   let path = format!("peers/{}", encode(target)?);
-  bridge.send(bridge.client.delete(bridge.url(&path, &[])?)).await.map_err(refused)?;
+  bridge
+    .send(bridge.client.delete(bridge.url(&path, if force { &[("force", "true")] } else { &[] })?))
+    .await
+    .map_err(refused)?;
   println!("Deleted.");
   Ok(0)
 }

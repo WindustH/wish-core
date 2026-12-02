@@ -35,6 +35,29 @@ pub async fn execute(
   Ok(result)
 }
 
+/// A queued WebSocket frame owns its admission until the write completes or is dropped.
+pub struct SocketInput {
+  terminal: Arc<crate::task::Terminal>,
+  _admission: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+impl SocketInput {
+  pub async fn write(self, data: String) -> Result<(), ApplicationError> {
+    Ok(self.terminal.write(data).await?)
+  }
+}
+pub async fn admit_socket_input(
+  app: &Arc<App>,
+  id: &str,
+  terminal_id: &str,
+) -> Result<SocketInput, ApplicationError> {
+  let slot = app.get_session(id).await?;
+  let admission = slot.admit()?;
+  if !slot.get_descriptor().tools.shell {
+    return Err(ApplicationError::conflict("shell is disabled for this session"));
+  }
+  let terminal = slot.tools.task_manager().await?.connected_terminal(terminal_id)?;
+  Ok(SocketInput { terminal, _admission: admission })
+}
 /// Authenticate and pin the session before upgrading a dedicated PTY connection.
 pub async fn connect(
   app: &Arc<App>,
