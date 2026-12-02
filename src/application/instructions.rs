@@ -1,11 +1,11 @@
 //! Builds and persists the application agent instructions for each generation.
+use super::capabilities::{ToolDelivery, ToolSwitches};
 use crate::protocol::{ContentBlock, Message};
 const AGENT_INSTRUCTIONS: &str =
   "You are the agent operating this session. Use the provided tools to complete the user's task.";
 /// Instructions follow delivery settings, so command-backed capabilities are discoverable
 /// without advertising a second route for capabilities already supplied as tools.
-pub fn agent_instructions(switches: super::session::ToolSwitches) -> String {
-  use super::session::ToolDelivery;
+pub fn agent_instructions(switches: ToolSwitches) -> String {
   let mut text = AGENT_INSTRUCTIONS.to_owned();
   if switches.shell {
     let mut commands = vec![
@@ -52,7 +52,7 @@ pub fn agent_instructions(switches: super::session::ToolSwitches) -> String {
 
 /// Discovery follows each capability's effective route, including mixed delivery and
 /// the direct-tool fallback when the session shell is disabled.
-fn extension_instructions(switches: super::session::ToolSwitches) -> String {
+fn extension_instructions(switches: ToolSwitches) -> String {
   use crate::capability::Capability;
   let mut direct = Vec::new();
   let mut commands = Vec::new();
@@ -95,10 +95,7 @@ fn extension_instructions(switches: super::session::ToolSwitches) -> String {
   }
   text
 }
-pub fn apply_agent_instructions(
-  messages: &mut Vec<Message>,
-  switches: super::session::ToolSwitches,
-) {
+pub fn apply_agent_instructions(messages: &mut Vec<Message>, switches: ToolSwitches) {
   replace_agent_instructions(messages, agent_instructions(switches));
 }
 fn replace_agent_instructions(messages: &mut Vec<Message>, text: String) {
@@ -124,7 +121,7 @@ fn replace_agent_instructions(messages: &mut Vec<Message>, text: String) {
 pub fn persist_agent_instructions(
   session: &mut crate::session::Session,
   config: crate::session::SessionConfig,
-  switches: super::session::ToolSwitches,
+  switches: ToolSwitches,
 ) -> Result<(), crate::session::SessionError> {
   if session.has_deferred_instruction("wish_agent_instructions") {
     if serde_json::to_value(session.get_config()).ok() == serde_json::to_value(&config).ok() {
@@ -166,11 +163,7 @@ pub fn environment_instruction(
 }
 
 /// A tail notice explains the current routes even while the generation keeps its old prefix.
-pub fn delivery_notice(
-  previous: super::session::ToolSwitches,
-  next: super::session::ToolSwitches,
-) -> String {
-  use super::session::ToolDelivery;
+pub fn delivery_notice(previous: ToolSwitches, next: ToolSwitches) -> String {
   let route = |enabled: bool, shell: bool, delivery: ToolDelivery| {
     if !enabled {
       "disabled"

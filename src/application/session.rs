@@ -15,7 +15,7 @@ mod tools;
 mod working_directory;
 pub(crate) use tools::{BlobPublication, PublishedOutcome};
 
-pub use super::capabilities::{ToolChanges, ToolDelivery, ToolSwitches};
+pub use super::capabilities::{ToolChanges, ToolSwitches};
 use crate::storage::management::ManagementStore;
 pub use run::Operation;
 pub use status::web_event;

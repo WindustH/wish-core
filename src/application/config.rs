@@ -1,8 +1,11 @@
 //! The configuration file's schema, and the checks a configuration passes at startup and on every
 //! save before anything is built from it.
 use crate::application::{
-  error::ApplicationError, mcp::McpConfig, provider::ProviderConfig, search::SearchConfig,
-  session::ToolSwitches,
+  capabilities::{ToolChanges, ToolDelivery, ToolSwitches},
+  error::ApplicationError,
+  mcp::McpConfig,
+  provider::ProviderConfig,
+  search::SearchConfig,
 };
 use crate::session::{CompactionConfig, RunOptions, SessionConfig};
 use crate::task::{self, ShellCommand};
@@ -450,7 +453,7 @@ pub struct Defaults {
 fn deserialize_default_tools<'de, D: serde::Deserializer<'de>>(
   deserializer: D,
 ) -> Result<ToolSwitches, D::Error> {
-  let changes = super::session::ToolChanges::deserialize(deserializer)?;
+  let changes = ToolChanges::deserialize(deserializer)?;
   Ok(Defaults::default().tools.apply_changes(changes))
 }
 
@@ -478,31 +481,31 @@ impl Default for Defaults {
       cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp")),
       tools: ToolSwitches {
         blob: true,
-        blob_delivery: super::session::ToolDelivery::Command,
+        blob_delivery: ToolDelivery::Command,
         history_search: true,
-        history_search_delivery: super::session::ToolDelivery::Command,
-        task_delivery: super::session::ToolDelivery::Command,
-        web_fetch_delivery: super::session::ToolDelivery::Command,
-        web_search_delivery: super::session::ToolDelivery::Command,
-        ask_user_delivery: super::session::ToolDelivery::Command,
+        history_search_delivery: ToolDelivery::Command,
+        task_delivery: ToolDelivery::Command,
+        web_fetch_delivery: ToolDelivery::Command,
+        web_search_delivery: ToolDelivery::Command,
+        ask_user_delivery: ToolDelivery::Command,
         shell: true,
         browser: false,
-        browser_delivery: super::session::ToolDelivery::Command,
+        browser_delivery: ToolDelivery::Command,
         ask_user: true,
         mcp: true,
         web_search: true,
         web_fetch: true,
         video_generate: false,
-        video_generate_delivery: super::session::ToolDelivery::Tool,
+        video_generate_delivery: ToolDelivery::Tool,
         audio_transcribe: false,
-        audio_transcribe_delivery: super::session::ToolDelivery::Tool,
+        audio_transcribe_delivery: ToolDelivery::Tool,
         audio_generate: false,
-        audio_generate_delivery: super::session::ToolDelivery::Tool,
+        audio_generate_delivery: ToolDelivery::Tool,
         image_generate: false,
-        image_generate_delivery: super::session::ToolDelivery::Tool,
+        image_generate_delivery: ToolDelivery::Tool,
         skills: true,
         sessions: true,
-        sessions_delivery: super::session::ToolDelivery::Command,
+        sessions_delivery: ToolDelivery::Command,
       },
       stream: true,
       run: RunOptions { background_tools_on_input: true, ..Default::default() },
