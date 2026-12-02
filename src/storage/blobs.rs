@@ -156,7 +156,7 @@ pub(crate) async fn stored_mime(directory: &Path, id: &str, prefix: &[u8]) -> &'
 /// Detect media and UTF-8 text consistently for uploads, catalogs and downloads.
 pub(crate) fn sniff_mime_type(bytes: &[u8]) -> &'static str {
   crate::utils::image_format::supported_mime(bytes)
-    .or_else(|| super::media::mime(bytes))
+    .or_else(|| crate::utils::media_format::mime(bytes))
     .unwrap_or_else(|| {
       let text = std::str::from_utf8(bytes).or_else(|error| {
         if error.error_len().is_none() {
