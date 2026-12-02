@@ -195,11 +195,15 @@ pub async fn account(app: Arc<App>, id: String) -> Result<Value, ApplicationErro
   let members = provider.accounts.iter().zip(readings).map(|(slot, reading)| {
     let cooldowns = provider.cooldowns.snapshot_account(&slot.account_id);
     let until = cooldowns.iter().map(|c| c.until_ms).max();
+    let failure = reading.as_ref().err().map(|e| ApplicationError::from(e.clone()).diagnostic());
+    let (error, code, details) = super::error::Diagnostic::parts(failure.as_ref());
     json!({
       "account_id": slot.account_id,
       "name": slot.name,
       "state": reading.as_ref().ok(),
-      "error": reading.as_ref().err().map(ToString::to_string),
+      "error": error,
+      "error_code": code,
+      "error_details": details,
       "cooldown_until": until,
       "cooldowns": cooldowns,
     })

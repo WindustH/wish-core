@@ -21,7 +21,9 @@ pub(super) fn package_lock(id: &str) -> Arc<std::sync::Mutex<()>> {
 }
 static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 pub(super) fn permit() -> Result<tokio::sync::SemaphorePermit<'static>, Error> {
-  PERMITS.try_acquire().map_err(|_| Error::conflict("two packages are already being prepared"))
+  PERMITS.try_acquire().map_err(|_| {
+    Error::conflict("two packages are already being prepared").with_code("archive.package_limit")
+  })
 }
 pub(super) fn package_id(manifest: &Value) -> Result<&str, Error> {
   manifest["archive_id"]

@@ -84,7 +84,9 @@ pub struct TerminalSnapshot {
   pub id: String,
   pub running: bool,
   pub exit_code: Option<u32>,
-  pub error: Option<String>,
+  pub error: Option<&'static str>,
+  pub error_code: Option<&'static str>,
+  pub error_details: Option<()>,
   pub cols: u16,
   pub rows: u16,
   pub cwd: String,
@@ -119,9 +121,7 @@ fn io_error(error: impl std::fmt::Display) -> TaskError {
 }
 fn size(cols: u16, rows: u16) -> Result<PtySize, TaskError> {
   if !(2..=500).contains(&cols) || !(2..=300).contains(&rows) {
-    return Err(TaskError::InvalidArguments(
-      "terminal size must be 2–500 columns and 2–300 rows".into(),
-    ));
+    return Err(TaskError::from(super::TerminalError::InvalidSize));
   }
   Ok(PtySize { cols, rows, pixel_width: 0, pixel_height: 0 })
 }
@@ -143,7 +143,7 @@ impl Terminal {
     let permit = SLOTS
       .clone()
       .try_acquire_owned()
-      .map_err(|_| TaskError::InvalidArguments("too many open terminals (maximum 16)".into()))?;
+      .map_err(|_| TaskError::from(super::TerminalError::OpenLimit))?;
     let shell = config.command.read().map_err(io_error)?.clone();
     let cwd = config.cwd.read().map_err(io_error)?.clone();
     // A user terminal follows the host login shell, independently of the model's
@@ -173,9 +173,7 @@ impl Terminal {
       settings.shell.trim().to_owned()
     };
     if !settings.shell.trim().is_empty() && selected_shell != settings.shell.trim() {
-      return Err(TaskError::InvalidArguments(
-        "the selected terminal shell is not executable".into(),
-      ));
+      return Err(super::TerminalError::InvalidShell.into());
     }
     let login = matches!(
       std::path::Path::new(&selected_shell).file_stem().and_then(|name| name.to_str()),
@@ -299,6 +297,8 @@ impl Terminal {
       running: true,
       exit_code: None,
       error: None,
+      error_code: None,
+      error_details: None,
       cols,
       rows,
       cwd: cwd.to_string_lossy().into_owned(),
@@ -339,7 +339,9 @@ impl Terminal {
             // Linux returns EIO after the last slave descriptor closes.
             Err(error) => {
               if error.raw_os_error() != Some(5) {
-                lock(&read_state).error = Some(error.to_string());
+                let mut snapshot = lock(&read_state);
+                snapshot.error = Some("Could not read terminal output");
+                snapshot.error_code = Some("terminal.read_failed");
               }
               break;
             }
@@ -375,7 +377,10 @@ impl Terminal {
         snapshot.running = false;
         match result {
           Ok(exit) => snapshot.exit_code = Some(exit.exit_code()),
-          Err(error) => snapshot.error = Some(error.to_string()),
+          Err(_) => {
+            snapshot.error = Some("Could not obtain terminal exit status");
+            snapshot.error_code = Some("terminal.wait_failed");
+          }
         }
         drop(snapshot);
         exited.cancel();
@@ -482,27 +487,24 @@ impl Terminal {
       return Err(TaskError::Closed);
     }
     if data.len() > 44000 {
-      return Err(TaskError::InvalidArguments("terminal input exceeds 32 KiB".into()));
+      return Err(TaskError::from(super::TerminalError::InputLimit));
     }
-    let bytes = STANDARD
-      .decode(data)
-      .map_err(|_| TaskError::InvalidArguments("invalid base64 terminal input".into()))?;
+    let bytes =
+      STANDARD.decode(data).map_err(|_| TaskError::from(super::TerminalError::InvalidInput))?;
     if bytes.len() > 32768 {
-      return Err(TaskError::InvalidArguments("terminal input exceeds 32 KiB".into()));
+      return Err(TaskError::from(super::TerminalError::InputLimit));
     }
     let (reply, received) = oneshot::channel();
     self
       .input
       .try_send((bytes, reply))
-      .map_err(|_| TaskError::InvalidArguments("terminal input is busy".into()))?;
+      .map_err(|_| TaskError::from(super::TerminalError::InputBusy))?;
     // A program may intentionally stop reading stdin. Backpressure is not a
     // reason to kill it; closing the PTY releases this bounded writer instead.
     match received.await {
       Ok(result) => result.map_err(Into::into),
       Err(_) if !self.running() => Err(TaskError::Closed),
-      Err(_) => Err(TaskError::Unknown(
-        "terminal input writer closed; do not repeat input automatically".into(),
-      )),
+      Err(_) => Err(super::TerminalError::InputWriterClosed.into()),
     }
   }
 

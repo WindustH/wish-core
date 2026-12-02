@@ -93,13 +93,10 @@ async fn prepare_member(app: &Arc<App>, id: &str) -> Result<ReleaseTarget, Appli
     let occupied = || ApplicationError::conflict("session is busy; review and try again");
     target._edit = Some(slot.update_lock.clone().try_lock_owned().map_err(|_| occupied())?);
     target.idle = Some(slot.session.clone().try_lock_owned().map_err(|_| occupied())?);
-    target._publication = Some(
-      slot
-        .blob_publication
-        .clone()
-        .try_write_owned()
-        .map_err(|_| ApplicationError::conflict("files are being added to this session"))?,
-    );
+    target._publication = Some(slot.blob_publication.clone().try_write_owned().map_err(|_| {
+      ApplicationError::conflict("files are being added to this session")
+        .with_code("session.files_pending")
+    })?);
     target._admission = Some(slot.admission.clone().try_write_owned().map_err(|_| occupied())?);
   }
   Ok(target)

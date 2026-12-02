@@ -37,7 +37,23 @@ struct Job {
 }
 impl Job {
   fn view(&self) -> Value {
-    json!({"job_id":self.id,"kind":self.kind,"mode":self.mode,"provider":self.provider,"model":self.service.model,"status":self.phase,"artifacts":self.artifacts,"timestamps":self.timestamps,"created_at":self.created_at,"updated_at":self.updated_at,"error":self.error,"next_action":if matches!(self.phase,Phase::Running|Phase::Downloading) { Some("status") } else { None },"poll_after_seconds":if self.phase==Phase::Running {Some(5)} else {None}})
+    let failure = match self.phase {
+      Phase::OutcomeUnknown => Some((
+        "operation.outcome_unknown",
+        "Generation may have taken effect. Reconcile this job; do not resubmit",
+      )),
+      Phase::Failed => {
+        Some(("media.generation_failed", "Upstream generation failed or was cancelled"))
+      }
+      Phase::Downloading if self.error.is_some() => Some((
+        "media.download_failed",
+        "Download failed. Check job status to retry the download without regenerating",
+      )),
+      _ => None,
+    };
+    let (error_code, error) = failure.unzip();
+    let error_details = (self.phase == Phase::OutcomeUnknown).then(|| json!({"kind":"unknown"}));
+    json!({"job_id":self.id,"kind":self.kind,"mode":self.mode,"provider":self.provider,"model":self.service.model,"status":self.phase,"artifacts":self.artifacts,"timestamps":self.timestamps,"created_at":self.created_at,"updated_at":self.updated_at,"error":error,"error_code":error_code,"error_details":error_details,"next_action":if matches!(self.phase,Phase::Running|Phase::Downloading) { Some("status") } else { None },"poll_after_seconds":if self.phase==Phase::Running {Some(5)} else {None}})
   }
 }
 pub use crate::extensions::media_runtime::MediaRequest as Request;

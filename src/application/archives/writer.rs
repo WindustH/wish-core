@@ -16,6 +16,24 @@ impl Drop for Temporary {
 }
 
 /// ZIP headers may be backpatched. Limit the furthest file offset, including the central directory.
+#[derive(Debug, thiserror::Error)]
+#[error("export exceeds 4 GiB")]
+struct ExportTooLarge;
+
+fn package_io(error: io::Error) -> Error {
+  if error.get_ref().is_some_and(|source| source.is::<ExportTooLarge>()) {
+    Error::internal(error).with_code("archive.export_too_large")
+  } else {
+    Error::internal(error)
+  }
+}
+fn package_zip(error: zip::result::ZipError) -> Error {
+  match error {
+    zip::result::ZipError::Io(error) => package_io(error),
+    error => Error::internal(error),
+  }
+}
+
 struct PackageFile {
   file: File,
   position: u64,
@@ -24,7 +42,7 @@ struct PackageFile {
 impl Write for PackageFile {
   fn write(&mut self, data: &[u8]) -> io::Result<usize> {
     if self.position.saturating_add(data.len() as u64) > self.limit {
-      return Err(io::Error::other("export exceeds 4 GiB"));
+      return Err(io::Error::other(ExportTooLarge));
     }
     let n = self.file.write(data)?;
     self.position += n as u64;
@@ -111,7 +129,7 @@ impl Writer {
     } else {
       options.compression_method(CompressionMethod::Deflated).compression_level(Some(3))
     };
-    self.zip.start_file(format!("{}{name}", self.prefix), options).map_err(Error::internal)
+    self.zip.start_file(format!("{}{name}", self.prefix), options).map_err(package_zip)
   }
   pub fn session_directory(&mut self, id: &str) -> Result<(), Error> {
     let owner = uuid::Uuid::parse_str(id).map_err(|_| Error::invalid("invalid session ID"))?;
@@ -120,7 +138,7 @@ impl Writer {
   }
   pub fn bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
     self.check()?;
-    self.zip.write_all(bytes).map_err(Error::internal)?;
+    self.zip.write_all(bytes).map_err(package_io)?;
     self.original += bytes.len() as u64;
     Ok(())
   }
@@ -248,7 +266,7 @@ impl Writer {
     self.manifest["original_bytes"] = json!(self.original);
     let manifest = self.manifest.clone();
     self.json("manifest.json", &manifest)?;
-    let mut file = self.zip.finish().map_err(Error::internal)?.file;
+    let mut file = self.zip.finish().map_err(package_zip)?.file;
     file.sync_all().map_err(Error::internal)?;
     let len = file.metadata().map_err(Error::internal)?.len();
     file.rewind().map_err(Error::internal)?;

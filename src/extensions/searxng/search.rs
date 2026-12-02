@@ -38,13 +38,7 @@ pub(crate) fn build_draft(query: &Request) -> Draft {
 /// An instance that does not serve JSON answers 403 with an HTML page, which says nothing of the
 /// setting that is missing.
 pub(crate) fn explain_refusal(status: u16) -> Option<Error> {
-  (status == 403).then(|| {
-    Error::from_http(
-      403,
-      None,
-      "HTTP 403: this SearXNG instance does not answer in JSON; add `json` to `search.formats` in its settings.yml".to_owned(),
-    )
-  })
+  (status == 403).then_some(Error::SearchJsonForbidden)
 }
 
 pub(crate) fn parse_body(body: &Value) -> Result<Vec<SearchResult>, Error> {

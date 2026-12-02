@@ -56,7 +56,10 @@ pub async fn ticket(
   let mut tickets = TICKETS.lock().map_err(ApiError::internal)?;
   tickets.retain(|_, ticket| ticket.expires > Instant::now() && ticket.app.strong_count() > 0);
   if tickets.len() >= 128 {
-    return Err(ApiError::conflict("too many pending terminal connections"));
+    return Err(
+      ApiError::conflict("too many pending terminal connections")
+        .with_code("terminal.pending_limit"),
+    );
   }
   tickets.insert(
     token.clone(),
@@ -145,7 +148,7 @@ async fn stream(
           }
         }
         Err(error) => {
-          return Some(error.to_string());
+          return Some(error.into());
         }
       }
     }
@@ -167,7 +170,10 @@ async fn stream(
             };
           // Each queued frame owns at least one permit, including empty writes.
           let Ok(permit) = credit.clone().try_acquire_many_owned(bytes.len().max(1) as u32) else {
-            return Some("terminal input exceeds the 32 KiB in-flight limit".into());
+            return Some(
+              ApiError::invalid("terminal input exceeds the 32 KiB in-flight limit")
+                .with_code("terminal.input_limit"),
+            );
           };
           if input.send((bytes.to_vec(), permit, admitted)).is_err() {
             break;
@@ -206,7 +212,7 @@ async fn stream(
         Message::Close(_) => break,
       };
       if let Err(error) = result {
-        return Some(error.to_string());
+        return Some(error.into());
       }
     }
     None
@@ -275,8 +281,18 @@ async fn stream(
   };
   let failure = tokio::select! { result = reader => result, result = input_writer => result, _ = writer => None, _ = stop.cancelled() => None };
   stop.cancel();
-  if let Some(message) = failure {
-    let frame = Message::Text(json!({"type":"error","message":message}).to_string().into());
+  if let Some(failure) = failure {
+    let failure = if failure.code().starts_with("terminal.") {
+      failure
+    } else {
+      ApiError::internal(failure).with_code("terminal.failure")
+    };
+    let frame = Message::Text(
+      json!({"type":"error","message":failure.public_message(),
+      "error_code":failure.code(),"error_details":failure.details})
+      .to_string()
+      .into(),
+    );
     let _ = send_frame(&mut sink, frame).await;
   }
   // Complete the WebSocket close handshake instead of dropping a live TCP stream.

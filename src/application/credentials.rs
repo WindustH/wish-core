@@ -168,3 +168,20 @@ async fn refresh_due(app: &Arc<App>, schedule: &mut RefreshSchedule) {
     }
   }
 }
+
+/// Polling a login is successful even when the login itself failed.
+pub(crate) fn login_status(
+  status: LoginStatus,
+  failure: Option<&super::error::Diagnostic>,
+) -> serde_json::Value {
+  let (error, code, details) = super::error::Diagnostic::parts(failure);
+  serde_json::json!({"status":status,"error":error,"error_code":code,"error_details":details})
+}
+
+pub(crate) fn login_diagnostic(error: &ApplicationError) -> super::error::Diagnostic {
+  if error.code().starts_with("login.") {
+    error.diagnostic()
+  } else {
+    super::error::Diagnostic::new("login.failed", "Sign-in failed; start again")
+  }
+}

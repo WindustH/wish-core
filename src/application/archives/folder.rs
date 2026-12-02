@@ -50,6 +50,8 @@ async fn release_tree(
     let target = prepare_release(&app, &member.id, true).await.map_err(|error| {
       if error.kind == crate::application::error::ErrorKind::Conflict {
         Error::conflict(format!("folder contains a busy session: {}", member.id))
+          .with_code("folder.busy_session")
+          .with_details(json!({"session_id": member.id}))
       } else {
         error
       }

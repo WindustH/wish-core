@@ -87,6 +87,8 @@ pub enum TaskError {
   Interrupted,
   #[error("invalid task arguments: {0}")]
   InvalidArguments(String),
+  #[error(transparent)]
+  Terminal(#[from] TerminalError),
   #[error(
     "unknown task: {0}; use `wish task list` (or task action=list) to find an existing task_id in this session; do not retry the same missing id"
   )]
@@ -97,6 +99,25 @@ pub enum TaskError {
   Unknown(String),
   #[error(transparent)]
   Io(#[from] std::io::Error),
+}
+
+/// Terminal refusals used by HTTP and the socket without parsing diagnostics.
+#[derive(Debug, thiserror::Error)]
+pub enum TerminalError {
+  #[error("the selected terminal shell is not executable")]
+  InvalidShell,
+  #[error("terminal size must be 2–500 columns and 2–300 rows")]
+  InvalidSize,
+  #[error("too many open terminals (maximum 16)")]
+  OpenLimit,
+  #[error("invalid base64 terminal input")]
+  InvalidInput,
+  #[error("terminal input exceeds 32 KiB")]
+  InputLimit,
+  #[error("terminal input is busy")]
+  InputBusy,
+  #[error("terminal input writer closed; do not repeat input automatically")]
+  InputWriterClosed,
 }
 
 pub const SHELL_DESCRIPTION_NOTE: &str = platform::DESCRIPTION_NOTE;

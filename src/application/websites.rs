@@ -28,8 +28,9 @@ pub struct Website {
 }
 
 fn address(raw: &str) -> Result<Url, ApplicationError> {
-  let url = Url::parse(raw.trim())
-    .map_err(|_| ApplicationError::invalid("Enter a local HTTP or HTTPS URL"))?;
+  let url = Url::parse(raw.trim()).map_err(|_| {
+    ApplicationError::invalid("Enter a local HTTP or HTTPS URL").with_code("website.url_invalid")
+  })?;
   let local = match url.host() {
     Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
     Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -42,7 +43,10 @@ fn address(raw: &str) -> Result<Url, ApplicationError> {
     || url.password().is_some()
     || raw.len() > 8192
   {
-    return Err(ApplicationError::invalid("Use an HTTP(S) URL on localhost or a loopback address"));
+    return Err(
+      ApplicationError::invalid("Use an HTTP(S) URL on localhost or a loopback address")
+        .with_code("website.local_address_required"),
+    );
   }
   Ok(url)
 }
@@ -413,7 +417,10 @@ impl Previews {
       .while_open(|| {
         let mut grants = app.previews.grants();
         if grants.len() >= 512 {
-          return Err(ApplicationError::conflict("Too many active website previews"));
+          return Err(
+            ApplicationError::conflict("Too many active website previews")
+              .with_code("website.preview_limit"),
+          );
         }
         grants.insert(
           label.clone(),

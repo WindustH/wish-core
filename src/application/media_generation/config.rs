@@ -79,7 +79,10 @@ impl MediaConfig {
     let mut seen = std::collections::HashSet::new();
     for id in &self.order {
       if !self.providers.contains_key(id) || !seen.insert(id) {
-        return Err(ApplicationError::invalid("invalid media provider order"));
+        return Err(
+          ApplicationError::invalid("invalid media provider order")
+            .with_code("media.invalid_order"),
+        );
       }
     }
     for p in self.providers.values() {
@@ -97,11 +100,17 @@ impl MediaConfig {
         "audio"
       }) != category
       {
-        return Err(ApplicationError::invalid("provider belongs to a different media category"));
+        return Err(
+          ApplicationError::invalid("provider belongs to a different media category")
+            .with_code("media.category_mismatch"),
+        );
       }
       let ids = p.validate_binding(accounts)?;
       if ids.is_empty() {
-        return Err(ApplicationError::invalid("media service requires an account"));
+        return Err(
+          ApplicationError::invalid("media service requires an account")
+            .with_code("media.account_required"),
+        );
       }
       for id in ids {
         let account = &accounts[id];
@@ -110,17 +119,23 @@ impl MediaConfig {
           .as_deref()
           .is_some_and(|p| !spec.account_presets.iter().any(|allowed| allowed == p))
         {
-          return Err(ApplicationError::invalid(
-            "account type is incompatible with this media provider",
-          ));
+          return Err(
+            ApplicationError::invalid("account type is incompatible with this media provider")
+              .with_code("media.account_incompatible"),
+          );
         }
       }
       let base = p.base_url.as_deref().filter(|v| !v.is_empty()).unwrap_or(&spec.base_url);
       crate::extensions::shared::urls::validate_base_url(base)?;
       if p.model.is_empty() || p.model.len() > 200 {
-        return Err(ApplicationError::invalid("invalid media model ID"));
+        return Err(
+          ApplicationError::invalid("invalid media model ID").with_code("media.invalid_model"),
+        );
       }
-      spec.protocol.validate_configuration(&p.model, &p.parameters)?;
+      spec.protocol.validate_configuration(&p.model, &p.parameters).map_err(|_| {
+        ApplicationError::invalid("Invalid media model or parameters")
+          .with_code("media.invalid_parameters")
+      })?;
     }
     Ok(())
   }

@@ -11,6 +11,26 @@ Everything [Wish Web](https://github.com/WindustH/wish-web) does runs over Wish'
 - **Pagination & concurrency**: Offset endpoints use `?start=0&limit=50` (`{"start", "items", "next"}`); history uses opaque cursors. Config saves check `revision`; `PATCH /api/sessions/{id}` checks `If-Match: <revision>` (`409` on conflict).
 - **Errors**: Wish application failures return `{"error":{"code":"request.conflict","message":"…","details":null}}`. Branch on the stable `code`, not on the diagnostic `message` or on a status alone. `details` may contain a structured object; upstream details do not include raw responses or transport diagnostics. HTTP status codes still apply. Framework or intermediary responses need not use this JSON envelope.
 
+  Successful transport does not mean every operation succeeded. Login polls, pooled account readings and MCP catalog rows
+  retain `error` and publish nullable `error_code` and `error_details`; search status uses
+  `problem`, `problem_code` and `problem_details`. Media jobs keep their phase, also exposing
+  `error_code`/`error_details`; `operation.outcome_unknown` is **not** permission to submit again.
+  Terminal WebSocket failures keep `{type:"error",message,...}` and model-call SSE failures keep
+  the `error` event with `{message,error_code,error_details}`; both still finish the stream after
+  a failure. Terminal `terminal.input_writer_closed` and MCP `mcp.outcome_unknown` mean an
+  operation may have taken effect; inspect state rather than automatically replaying input.
+  Live and snapshot session operation failures carry codes alongside the diagnostic. Raw history
+  responses are a separate audit surface and may contain upstream protocol reports.
+
+  Config validation publishes `config.invalid_document`, `config.invalid_field` (`field`,
+  `reason`), `config.secret_missing` (static schema path `field`), `config.restart_required`,
+  and the `proxy.*` codes. It does not echo malformed secret values or redirect URLs. Browser
+  login failures use `login.*`; duplicate redirect keys disclose only the parameter name
+  (`state` or `code`). `login.token_exchange_failed` may include a numeric upstream `status`.
+  MCP errors continue to provide `details.kind` to the CLI; a timeout during an external call
+  remains exit 3 (unknown outcome), not a retryable refusal.
+
+
 ## Endpoint index
 
 ### Service & Storage

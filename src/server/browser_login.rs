@@ -137,7 +137,10 @@ async fn bind_callback(kind: LoginKind) -> Result<tokio::net::TcpListener, ApiEr
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
   }
-  Err(ApiError::conflict("Browser login callback ports are unavailable"))
+  Err(
+    ApiError::conflict("Browser login callback ports are unavailable")
+      .with_code("login.callback_ports_unavailable"),
+  )
 }
 
 async fn callback(

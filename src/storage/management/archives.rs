@@ -241,7 +241,7 @@ impl ManagementStore {
         .as_i64()
         .ok_or_else(|| RepositoryError::invalid("invalid export size"))?;
       if size > 4 * 1024 * 1024 * 1024 {
-        return Err(RepositoryError::invalid("export exceeds 4 GiB"));
+        return Err(RepositoryError::ExportTooLarge);
       }
       let mut q = tx.prepare(
         "SELECT id,bytes FROM archives WHERE expires IS NOT NULL ORDER BY expires DESC,id",

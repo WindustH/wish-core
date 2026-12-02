@@ -47,12 +47,20 @@ pub(crate) fn authorization_url(
   Ok(url.to_string())
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TokenExchangeError {
+  #[error("Google token exchange returned HTTP {0}")]
+  Rejected(u16),
+  #[error(transparent)]
+  Other(#[from] Error),
+}
+
 pub(crate) async fn exchange_code<T: Transport>(
   transport: &T,
   code: &str,
   redirect: &str,
   verifier: &str,
-) -> Result<Tokens, Error> {
+) -> Result<Tokens, TokenExchangeError> {
   exchange(
     transport,
     &[
@@ -74,10 +82,18 @@ pub async fn refresh<T: Transport>(
     .as_deref()
     .filter(|v| !v.is_empty())
     .ok_or_else(|| Error::Build("Google token renewal needs a refresh token".to_owned()))?;
-  exchange(transport, &[("grant_type", "refresh_token"), ("refresh_token", token)]).await
+  exchange(transport, &[("grant_type", "refresh_token"), ("refresh_token", token)]).await.map_err(
+    |error| match error {
+      TokenExchangeError::Rejected(_) => Error::Build(error.to_string()),
+      TokenExchangeError::Other(error) => error,
+    },
+  )
 }
 
-async fn exchange<T: Transport>(transport: &T, fields: &[(&str, &str)]) -> Result<Tokens, Error> {
+async fn exchange<T: Transport>(
+  transport: &T,
+  fields: &[(&str, &str)],
+) -> Result<Tokens, TokenExchangeError> {
   let mut form =
     reqwest::Url::parse("https://form.invalid/").map_err(|e| Error::Build(e.to_string()))?;
   form
@@ -95,7 +111,7 @@ async fn exchange<T: Transport>(transport: &T, fields: &[(&str, &str)]) -> Resul
   let reply = transport.execute(&call).await?;
   // OAuth errors may echo grant material. Keep them out of saved login errors and logs.
   if !reply.is_success() {
-    return Err(Error::Build(format!("Google token exchange returned HTTP {}", reply.status)));
+    return Err(TokenExchangeError::Rejected(reply.status));
   }
   let body = http_error::decode_json_body("Google token exchange", &reply.body)?;
   let access_token = body

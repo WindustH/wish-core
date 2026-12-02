@@ -7,8 +7,8 @@ use crate::protocol::Request;
 use crate::server::error::ApiError;
 use axum::{
   Json,
-  extract::{Path, Query, State},
-  response::Response,
+  extract::{Path, Query, State, rejection::JsonRejection},
+  response::{IntoResponse, Response},
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -53,9 +53,13 @@ pub async fn models(
 }
 pub async fn draft_models(
   State(app): State<Arc<App>>,
-  Json(draft): Json<DraftCatalog>,
-) -> Result<Json<Value>, ApiError> {
-  Ok(Json(provider_operations::draft_models(app, draft).await?))
+  draft: Result<Json<DraftCatalog>, JsonRejection>,
+) -> Result<Json<Value>, Response> {
+  let Json(draft) =
+    draft.map_err(|rejection| ApiError::config_document().respond(rejection.status()))?;
+  Ok(Json(
+    provider_operations::draft_models(app, draft).await.map_err(IntoResponse::into_response)?,
+  ))
 }
 pub async fn account(
   State(app): State<Arc<App>>,

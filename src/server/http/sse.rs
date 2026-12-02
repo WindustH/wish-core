@@ -30,25 +30,26 @@ pub fn model_response<S: ModelStream + 'static>(
         return None;
       }
       let result = tokio::select! {
-        _ = stop.cancelled() => Err(ApiError::shutting_down().message),
-        result = stream.next() => result.map_err(|e| e.to_string()),
+        _ = stop.cancelled() => Err(ApiError::shutting_down()),
+        result = stream.next() => result.map_err(ApiError::from),
       };
       let (event, done) = match result {
         Ok(Some(event)) => match serde_json::to_string(&event) {
           Ok(data) => (Event::default().event("model_event").data(data), false),
-          Err(error) => (
-            Event::default()
-              .event("error")
-              .data(json!({"message":format!("encoding model event: {error}")}).to_string()),
-            true,
-          ),
+          Err(error) => (failure_event(ApiError::internal(error)), true),
         },
         Ok(None) => (Event::default().event("done").data("{}"), true),
-        Err(error) => {
-          (Event::default().event("error").data(json!({"message":error}).to_string()), true)
-        }
+        Err(error) => (failure_event(error), true),
       };
       Some((Ok::<_, Infallible>(event), (stream, stop, done)))
     });
   Sse::new(events).keep_alive(KeepAlive::default()).into_response()
+}
+
+fn failure_event(error: ApiError) -> Event {
+  Event::default().event("error").data(
+    json!({"message":error.public_message(),
+    "error_code":error.code(),"error_details":error.details})
+    .to_string(),
+  )
 }

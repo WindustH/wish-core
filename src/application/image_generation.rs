@@ -102,26 +102,36 @@ impl ImageConfig {
     let mut seen = std::collections::HashSet::new();
     for id in &self.order {
       if !self.providers.contains_key(id) || !seen.insert(id) {
-        return Err(ApplicationError::invalid("invalid image provider order"));
+        return Err(
+          ApplicationError::invalid("invalid image provider order")
+            .with_code("media.invalid_order"),
+        );
       }
     }
     for p in self.providers.values() {
       let spec = preset(&p.preset)?;
       let ids = p.validate_binding(accounts)?;
       if ids.is_empty() {
-        return Err(ApplicationError::invalid("image service requires an account"));
+        return Err(
+          ApplicationError::invalid("image service requires an account")
+            .with_code("media.account_required"),
+        );
       }
       for id in ids {
         let account = &accounts[id];
         if spec.protocol.subscription() && !account.is_codex() {
-          return Err(ApplicationError::invalid(
-            "subscription image generation requires a ChatGPT account",
-          ));
+          return Err(
+            ApplicationError::invalid("subscription image generation requires a ChatGPT account")
+              .with_code("media.account_incompatible"),
+          );
         }
         if !spec.protocol.subscription() && account.is_codex() {
-          return Err(ApplicationError::invalid(
-            "ChatGPT subscription credentials cannot be used as an image API key",
-          ));
+          return Err(
+            ApplicationError::invalid(
+              "ChatGPT subscription credentials cannot be used as an image API key",
+            )
+            .with_code("media.account_incompatible"),
+          );
         }
       }
       if p.model.is_empty()
@@ -129,7 +139,9 @@ impl ImageConfig {
         || !p.model.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
         || p.model.contains("..")
       {
-        return Err(ApplicationError::invalid("invalid image model ID"));
+        return Err(
+          ApplicationError::invalid("invalid image model ID").with_code("media.invalid_model"),
+        );
       }
       crate::extensions::shared::urls::validate_base_url(
         &p.base_url
@@ -148,14 +160,18 @@ impl ImageConfig {
           .get(key)
           .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=max_count).contains(&n)))
         {
-          return Err(ApplicationError::invalid(format!(
-            "image count must be between 1 and {max_count}"
-          )));
+          return Err(
+            ApplicationError::invalid(format!("image count must be between 1 and {max_count}"))
+              .with_code("media.image_count")
+              .with_details(json!({"max":max_count})),
+          );
         }
       }
       let mut edit_parameters = spec.parameters.clone();
       edit_parameters.extend(p.parameters.clone());
-      spec.protocol.0.validate_configuration(&p.model, &edit_parameters)?;
+      spec.protocol.0.validate_configuration(&p.model, &edit_parameters).map_err(|_| {
+        ApplicationError::invalid("Invalid image parameters").with_code("media.invalid_parameters")
+      })?;
       for key in [
         "prompt",
         "model",
@@ -170,9 +186,11 @@ impl ImageConfig {
         "markup",
       ] {
         if p.parameters.contains_key(key) {
-          return Err(ApplicationError::invalid(format!(
-            "image parameter {key} is managed by Wish"
-          )));
+          return Err(
+            ApplicationError::invalid(format!("image parameter {key} is managed by Wish"))
+              .with_code("media.managed_parameter")
+              .with_details(json!({"parameter":key})),
+          );
         }
       }
     }

@@ -37,7 +37,7 @@ impl ConfigFile {
     self.check_revision(revision).await?;
     restore(&mut value, &serde_json::to_value(&self.config).map_err(ApplicationError::internal)?)?;
     let mut config: Config =
-      serde_json::from_value(value).map_err(|e| ApplicationError::invalid(e.to_string()))?;
+      serde_json::from_value(value).map_err(|_| ApplicationError::config_document())?;
     config.migrate_accounts()?;
     Ok(config)
   }
@@ -66,11 +66,11 @@ impl ConfigFile {
     }
     restore(&mut value, &serde_json::to_value(&self.config).map_err(ApplicationError::internal)?)?;
     let provider = serde_json::from_value(value["providers"][id].take())
-      .map_err(|e| ApplicationError::invalid(e.to_string()))?;
+      .map_err(|_| ApplicationError::config_document())?;
     let mut config = self.config.clone();
     if let Some(accounts) = value.get("accounts").filter(|v| !v.is_null()) {
       config.accounts = serde_json::from_value(accounts.clone())
-        .map_err(|e| ApplicationError::invalid(e.to_string()))?;
+        .map_err(|_| ApplicationError::config_document())?;
     }
     super::provider::Provider::configured(id, &provider, &config, Default::default())
   }
@@ -109,8 +109,8 @@ struct Secret {
   path: &'static [&'static str],
   /// Left as it is when empty: nothing is secret then.
   shown_empty: bool,
-  /// What a save that sends it back redacted is told when none is stored, by item and entry.
-  missing: fn(&str, &str) -> String,
+  /// Safe diagnostic when the save asks to keep a secret that does not exist.
+  missing: &'static str,
 }
 /// In the order a save is checked: item by item, as the save lists them, each field in turn.
 const SECRETS: &[Secrets] = &[
@@ -120,7 +120,7 @@ const SECRETS: &[Secrets] = &[
     fields: &[Secret {
       path: &["env", "*"],
       shown_empty: true,
-      missing: |_, name| format!("redacted shell env value `{name}` has no stored value"),
+      missing: "redacted shell env value has no stored value",
     }],
   },
   Secrets {
@@ -129,7 +129,7 @@ const SECRETS: &[Secrets] = &[
     fields: &[Secret {
       path: &["headers", "*"],
       shown_empty: false,
-      missing: |_, _| "redacted fetch header has no stored value".into(),
+      missing: "redacted fetch header has no stored value",
     }],
   },
   Secrets {
@@ -139,17 +139,17 @@ const SECRETS: &[Secrets] = &[
       Secret {
         path: &["api_key"],
         shown_empty: false,
-        missing: |_, _| "redacted account key has no stored value".into(),
+        missing: "redacted account key has no stored value",
       },
       Secret {
         path: &["refresh_token"],
         shown_empty: false,
-        missing: |_, _| "redacted account token has no stored value".into(),
+        missing: "redacted account token has no stored value",
       },
       Secret {
         path: &["credentials", "*"],
         shown_empty: false,
-        missing: |_, _| "redacted account field has no stored value".into(),
+        missing: "redacted account field has no stored value",
       },
     ],
   },
@@ -160,22 +160,22 @@ const SECRETS: &[Secrets] = &[
       Secret {
         path: &["api_key"],
         shown_empty: false,
-        missing: |_, _| "redacted API key has no stored value".into(),
+        missing: "redacted API key has no stored value",
       },
       Secret {
         path: &["refresh_token"],
         shown_empty: false,
-        missing: |_, _| "redacted refresh token has no stored value".into(),
+        missing: "redacted refresh token has no stored value",
       },
       Secret {
         path: &["credentials", "*"],
         shown_empty: false,
-        missing: |_, _| "redacted credential has no stored value".into(),
+        missing: "redacted credential has no stored value",
       },
       Secret {
         path: &["headers", "*"],
         shown_empty: false,
-        missing: |_, _| "redacted header has no stored value".into(),
+        missing: "redacted header has no stored value",
       },
     ],
   },
@@ -185,7 +185,7 @@ const SECRETS: &[Secrets] = &[
     fields: &[Secret {
       path: &["proxy", "password"],
       shown_empty: true,
-      missing: |_, _| "redacted proxy password has no stored value".into(),
+      missing: "redacted proxy password has no stored value",
     }],
   },
   // An MCP server's environment and headers carry its keys.
@@ -196,12 +196,12 @@ const SECRETS: &[Secrets] = &[
       Secret {
         path: &["env", "*"],
         shown_empty: false,
-        missing: |_, name| format!("redacted MCP env value `{name}` has no stored value"),
+        missing: "redacted MCP env value has no stored value",
       },
       Secret {
         path: &["headers", "*"],
         shown_empty: false,
-        missing: |_, name| format!("redacted MCP headers value `{name}` has no stored value"),
+        missing: "redacted MCP headers value has no stored value",
       },
     ],
   },
@@ -213,12 +213,12 @@ const SECRETS: &[Secrets] = &[
       Secret {
         path: &["api_key"],
         shown_empty: false,
-        missing: |id, _| format!("redacted search provider key `{id}` has no stored value"),
+        missing: "redacted search provider key has no stored value",
       },
       Secret {
         path: &["headers", "*"],
         shown_empty: false,
-        missing: |_, name| format!("redacted search header `{name}` has no stored value"),
+        missing: "redacted search header has no stored value",
       },
     ],
   },
@@ -256,7 +256,17 @@ fn restore(config: &mut Value, stored: &Value) -> Result<(), ApplicationError> {
               value.get(if *part == "*" { name.as_str() } else { *part })
             })
             .filter(|kept| !kept.is_null())
-            .ok_or_else(|| ApplicationError::invalid((secret.missing)(&id, &name)))?;
+            .ok_or_else(|| {
+              // Static schema segments only; never put a map id, header name or value on the wire.
+              let field = secrets
+                .items
+                .iter()
+                .copied()
+                .chain(secret.path.iter().copied())
+                .collect::<Vec<_>>()
+                .join(".");
+              ApplicationError::config_secret(&field, secret.missing)
+            })?;
           *value = kept.clone();
         }
       }

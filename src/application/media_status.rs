@@ -18,9 +18,12 @@ pub async fn status(
   slot.require_live()?;
   let directory = app.data_dir.blobs(&session);
   let accounts = app.get_service_accounts();
-  app
-    .lifecycle
-    .until_shutdown(hub.recover(job, &directory, &accounts, video))
-    .await?
-    .map_err(ApplicationError::invalid)
+  app.lifecycle.until_shutdown(hub.recover(job, &directory, &accounts, video)).await?.map_err(
+    |_| {
+      ApplicationError::invalid(
+        "Could not check the media job; do not start a new generation to retry a status check",
+      )
+      .with_code("media.status_failed")
+    },
+  )
 }

@@ -131,7 +131,11 @@ impl Provider {
     if let Some(preset) = &config.preset
       && presets::find_provider(preset).is_none()
     {
-      return Err(ApplicationError::invalid(format!("unknown provider preset: {preset}")));
+      return Err(ApplicationError::config_field(
+        "providers.preset",
+        "not_found",
+        "Unknown provider preset",
+      ));
     }
     if config.protocol == "google_antigravity_generate_content" {
       config.models = crate::protocol::model_list::antigravity::normalize_overrides(&config.models);
@@ -143,7 +147,17 @@ impl Provider {
       Auth::GoogleKey => AuthScheme::Header("x-goog-api-key"),
       Auth::SigV4 => AuthScheme::SigV4,
     };
-    let mut endpoint = Endpoint::new(&config.base_url, &config.path, auth)?;
+    use crate::protocol::endpoint::EndpointConfigError;
+    let mut endpoint =
+      Endpoint::configured(&config.base_url, &config.path, auth).map_err(|error| {
+        let (field, reason) = match error {
+          EndpointConfigError::InvalidUrl | EndpointConfigError::DisallowedUrl => {
+            ("providers.base_url", "invalid_url")
+          }
+          EndpointConfigError::EmptyPath => ("providers.path", "required"),
+        };
+        ApplicationError::config_field(field, reason, &error.to_string())
+      })?;
     endpoint = crate::protocol::model_use::identity::apply_headers(
       endpoint,
       config.preset.as_deref(),
@@ -166,23 +180,36 @@ impl Provider {
       credentials.refresh_token = config.refresh_token.clone();
       credentials.expires_at = config.expires_at;
       if let Some(name) = &config.api_key_env {
-        credentials.api_key = read_secret(name).map_err(ApplicationError::invalid)?;
+        credentials.api_key = read_secret(name)?;
       }
     }
     let mut values = config.credentials.clone();
     if config.enabled {
       for (field, env) in &config.credentials_env {
-        values.insert(field.clone(), read_secret(env).map_err(ApplicationError::invalid)?);
+        values.insert(field.clone(), read_secret(env)?);
       }
     }
     for (field, value) in values {
       // The key has a setting of its own, so the map names only the fields beside it.
       match CredentialField::from_name(&field) {
         Some(known) if known != CredentialField::ApiKey => credentials.set_field(known, value),
-        _ => return Err(ApplicationError::invalid(format!("unknown credential: {field}"))),
+        _ => {
+          return Err(ApplicationError::config_field(
+            "providers.credentials",
+            "unknown_field",
+            "Unknown provider credential field",
+          ));
+        }
       }
     }
-    let protocol = crate::protocol::model_use::catalog::parse_protocol(&config.protocol)?;
+    let protocol =
+      crate::protocol::model_use::catalog::parse_protocol(&config.protocol).map_err(|_| {
+        ApplicationError::config_field(
+          "providers.protocol",
+          "unknown_protocol",
+          "Unknown model protocol",
+        )
+      })?;
     let long_decode = matches!(
       protocol,
       crate::protocol::model_use::ModelUseProtocol::GoogleGenerateContent
@@ -226,21 +253,33 @@ impl Provider {
       incremental.validate(protocol)?;
     }
     if let Some(value) = &config.token_count {
-      let protocol = value
-        .parse::<TokenCountProtocol>()
-        .map_err(|_| ApplicationError::invalid("unknown token-count protocol"))?;
+      let protocol = value.parse::<TokenCountProtocol>().map_err(|_| {
+        ApplicationError::config_field(
+          "providers.token_count",
+          "unknown_protocol",
+          "Unknown token-count protocol",
+        )
+      })?;
       client = client.with_token_count(protocol)?;
     }
     if let Some(value) = &config.compaction {
-      let protocol = value
-        .parse::<UpstreamCompactionProtocol>()
-        .map_err(|_| ApplicationError::invalid("unknown compaction protocol"))?;
+      let protocol = value.parse::<UpstreamCompactionProtocol>().map_err(|_| {
+        ApplicationError::config_field(
+          "providers.compaction",
+          "unknown_protocol",
+          "Unknown compaction protocol",
+        )
+      })?;
       client = client.with_upstream_compaction(protocol)?;
     }
     if let Some(value) = &config.model_list {
-      client = client.with_model_list(
-        value.parse::<ModelListProtocol>().map_err(|e| ApplicationError::invalid(e.to_string()))?,
-      );
+      client = client.with_model_list(value.parse::<ModelListProtocol>().map_err(|_| {
+        ApplicationError::config_field(
+          "providers.model_list",
+          "unknown_protocol",
+          "Unknown model list protocol",
+        )
+      })?);
     }
     if let Some(path) = &config.model_list_path {
       let mut query = crate::protocol::model_list::ModelListQuery::first(
@@ -251,11 +290,13 @@ impl Provider {
       client = client.with_model_list_source(query);
     }
     if let Some(value) = &config.account_state {
-      client = client.with_account_state(
-        value
-          .parse::<AccountStateProtocol>()
-          .map_err(|e| ApplicationError::invalid(e.to_string()))?,
-      );
+      client = client.with_account_state(value.parse::<AccountStateProtocol>().map_err(|_| {
+        ApplicationError::config_field(
+          "providers.account_state",
+          "unknown_protocol",
+          "Unknown account protocol",
+        )
+      })?);
     }
     Ok(Self {
       accounts: vec![],

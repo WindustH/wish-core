@@ -1,8 +1,8 @@
 //! Copilot login lifecycle, independent of HTTP requests.
 use crate::application::{
   app::App,
-  credentials::{LoginStatus, save_credentials},
-  error::ApplicationError,
+  credentials::{LoginStatus, login_diagnostic, login_status, save_credentials},
+  error::{ApplicationError, Diagnostic},
 };
 use crate::protocol::endpoint::{
   Credentials,
@@ -23,7 +23,7 @@ pub(crate) struct LoginAttempt {
   pub(crate) id: String,
   pub(crate) provider: String,
   pub(crate) status: LoginStatus,
-  pub(crate) error: Option<String>,
+  pub(crate) error: Option<Diagnostic>,
   pub(crate) end: CancellationToken,
 }
 
@@ -35,7 +35,7 @@ pub(crate) async fn wait_for_approval(
   transport: &ReqwestTransport,
   code: &DeviceCode,
   end: &CancellationToken,
-) -> Option<Result<String, (LoginStatus, Option<String>)>> {
+) -> Option<Result<String, (LoginStatus, Option<Diagnostic>)>> {
   let deadline = Instant::now() + Duration::from_secs(code.expires_in);
   let mut interval = Duration::from_secs(code.interval.max(1));
   loop {
@@ -56,7 +56,18 @@ pub(crate) async fn wait_for_approval(
     match reply {
       Ok(DevicePoll::Approved(token)) => return Some(Ok(token)),
       Ok(DevicePoll::SlowDown) => interval += Duration::from_secs(5),
-      Ok(DevicePoll::Refused(reason)) => return Some(Err((LoginStatus::Failed, Some(reason)))),
+      Ok(DevicePoll::Declined) => {
+        return Some(Err((
+          LoginStatus::Failed,
+          Some(Diagnostic::new("login.declined", "Authorization was declined")),
+        )));
+      }
+      Ok(DevicePoll::Refused) => {
+        return Some(Err((
+          LoginStatus::Failed,
+          Some(Diagnostic::new("login.failed", "GitHub could not complete the sign-in")),
+        )));
+      }
       // A poll that did not get through is asked again; the code's expiry bounds the wait.
       Ok(DevicePoll::Pending) | Err(_) => {}
     }
@@ -74,17 +85,28 @@ pub(crate) async fn redeem(
 ) -> Result<(), ApplicationError> {
   let credentials = Credentials { refresh_token: Some(github), ..Credentials::default() };
   let tokens = copilot_oauth::exchange(transport, &credentials).await.map_err(|error| {
-    ApplicationError::invalid(format!("GitHub signed in, but Copilot refused the account: {error}"))
+    let failure =
+      ApplicationError::invalid("GitHub signed in, but Copilot could not complete the sign-in")
+        .with_code("login.token_exchange_failed");
+    match error {
+      crate::protocol::error::Error::Upstream { status, .. } => {
+        failure.with_details(json!({"status":status}))
+      }
+      _ => failure,
+    }
   })?;
   let attempt = app.copilot_login.attempt.lock().await;
   if !attempt.as_ref().is_some_and(|a| a.id == id && a.status == LoginStatus::Pending) {
-    return Err(ApplicationError::conflict("sign-in attempt was replaced"));
+    return Err(
+      ApplicationError::conflict("sign-in attempt was replaced")
+        .with_code("login.attempt_replaced"),
+    );
   }
   save_credentials(app, provider, &credentials.renew(&tokens)).await
 }
 
 impl CopilotLoginManager {
-  pub(crate) async fn finish(&self, id: &str, status: LoginStatus, error: Option<String>) {
+  pub(crate) async fn finish(&self, id: &str, status: LoginStatus, error: Option<Diagnostic>) {
     let mut attempt = self.attempt.lock().await;
     if let Some(current) =
       attempt.as_mut().filter(|a| a.id == id && a.status == LoginStatus::Pending)
@@ -99,9 +121,10 @@ pub async fn start(app: Arc<App>, provider_id: String) -> Result<Value, Applicat
   app.lifecycle.require_open()?;
   let account = app.get_login_account(&provider_id)?;
   if !account.config.is_copilot() {
-    return Err(ApplicationError::invalid(
-      "GitHub sign-in is available only for the Copilot preset",
-    ));
+    return Err(
+      ApplicationError::invalid("GitHub sign-in is available only for the Copilot preset")
+        .with_code("login.preset_mismatch"),
+    );
   }
   let proxy = app.config_file.lock().await.config.proxy.policy(account.config.proxy_enabled);
   let transport = ReqwestTransport::new(Default::default(), proxy)?;
@@ -128,7 +151,7 @@ pub async fn start(app: Arc<App>, provider_id: String) -> Result<Value, Applicat
     let (status, error) = match wait_for_approval(&worker, &transport, &code, &end).await {
       Some(Ok(github)) => match redeem(&worker, &transport, &id, &provider_id, github).await {
         Ok(()) => (LoginStatus::Complete, None),
-        Err(error) => (LoginStatus::Failed, Some(error.to_string())),
+        Err(error) => (LoginStatus::Failed, Some(login_diagnostic(&error))),
       },
       Some(Err((status, error))) => (status, error),
       // Replaced, or the server is stopping: nothing is left to tell.
@@ -141,13 +164,14 @@ pub async fn start(app: Arc<App>, provider_id: String) -> Result<Value, Applicat
 pub async fn status(app: Arc<App>, provider_id: String) -> Result<Value, ApplicationError> {
   let account = app.get_login_account(&provider_id)?;
   if !account.config.is_copilot() {
-    return Err(ApplicationError::invalid(
-      "GitHub sign-in is available only for the Copilot preset",
-    ));
+    return Err(
+      ApplicationError::invalid("GitHub sign-in is available only for the Copilot preset")
+        .with_code("login.preset_mismatch"),
+    );
   }
   let attempt = app.copilot_login.attempt.lock().await;
   let Some(attempt) = attempt.as_ref().filter(|a| a.provider == provider_id) else {
     return Ok(json!({"status":"idle"}));
   };
-  Ok(json!({"status":attempt.status,"error":attempt.error}))
+  Ok(login_status(attempt.status, attempt.error.as_ref()))
 }

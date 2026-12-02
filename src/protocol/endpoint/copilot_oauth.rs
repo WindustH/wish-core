@@ -108,8 +108,10 @@ pub enum DevicePoll {
   SlowDown,
   /// The person approved: the GitHub token.
   Approved(String),
-  /// GitHub will not hand a token out for this code, in its own words.
-  Refused(String),
+  /// The person denied authorization.
+  Declined,
+  /// GitHub will not hand a token out for this code.
+  Refused,
 }
 
 /// Starts a device sign-in.
@@ -162,11 +164,8 @@ pub async fn poll_device_code<T: Transport>(
   Ok(match read_string_member(Some(&body), "error").as_deref() {
     Some("authorization_pending") => DevicePoll::Pending,
     Some("slow_down") => DevicePoll::SlowDown,
-    error => DevicePoll::Refused(
-      read_string_member(Some(&body), "error_description")
-        .or_else(|| error.map(str::to_owned))
-        .unwrap_or_else(|| "GitHub answered no token".to_owned()),
-    ),
+    Some("access_denied") => DevicePoll::Declined,
+    _ => DevicePoll::Refused,
   })
 }
 

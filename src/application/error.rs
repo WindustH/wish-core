@@ -79,10 +79,36 @@ impl ApplicationError {
       (ErrorKind::Internal, "operation.outcome_unknown") => {
         "The operation may have taken effect. Inspect the state before retrying."
       }
+      (ErrorKind::Internal, "terminal.input_writer_closed") => {
+        "Terminal input writer closed; do not repeat input automatically"
+      }
+      (ErrorKind::Internal, "terminal.failure") => "The terminal could not complete the operation",
+      (ErrorKind::Internal, "archive.export_too_large") => "Export exceeds 4 GiB",
       (ErrorKind::Internal, _) => "Internal server error",
       (_, "upstream.request_invalid") => "The request does not match the upstream protocol",
+      (_, "mcp.connect_failed" | "account.pool_cooling_down" | "search.searxng_forbidden") => {
+        &self.message
+      }
       (ErrorKind::Upstream, _) => "The upstream service could not complete the request",
       _ => &self.message,
+    }
+  }
+  pub(crate) fn config_field(field: &'static str, reason: &'static str, message: &str) -> Self {
+    Self::invalid(message)
+      .with_code("config.invalid_field")
+      .with_details(json!({"field": field, "reason": reason}))
+  }
+  pub(crate) fn config_document() -> Self {
+    Self::invalid("Invalid configuration document").with_code("config.invalid_document")
+  }
+  pub(crate) fn config_secret(field: &str, message: &str) -> Self {
+    Self::invalid(message).with_code("config.secret_missing").with_details(json!({"field": field}))
+  }
+  pub(crate) fn diagnostic(&self) -> Diagnostic {
+    Diagnostic {
+      code: self.code(),
+      message: self.public_message().to_owned(),
+      details: self.details.clone(),
     }
   }
   pub fn batch_failure(&self, id: String) -> serde_json::Value {
@@ -133,7 +159,28 @@ impl ApplicationError {
   }
   /// Shutdown has begun: nothing new starts, and waits in progress end.
   pub fn shutting_down() -> Self {
-    Self::conflict("server is shutting down")
+    Self::conflict("server is shutting down").with_code("server.shutting_down")
+  }
+}
+/// A public failure for envelopes that are not an HTTP problem response (polls, WS and SSE).
+#[derive(Clone, Debug)]
+pub(crate) struct Diagnostic {
+  pub code: &'static str,
+  pub message: String,
+  pub details: Option<serde_json::Value>,
+}
+impl Diagnostic {
+  pub(crate) fn new(code: &'static str, message: &str) -> Self {
+    Self { code, message: message.into(), details: None }
+  }
+  pub(crate) fn parts(
+    value: Option<&Self>,
+  ) -> (Option<&str>, Option<&str>, Option<&serde_json::Value>) {
+    (
+      value.map(|e| e.message.as_str()),
+      value.map(|e| e.code),
+      value.and_then(|e| e.details.as_ref()),
+    )
   }
 }
 impl std::fmt::Display for ApplicationError {
@@ -146,6 +193,9 @@ impl From<SessionError> for ApplicationError {
   fn from(error: SessionError) -> Self {
     match error {
       SessionError::Storage(e) => e.into(),
+      SessionError::InvalidCompaction(_) => {
+        Self::invalid(error.to_string()).with_code("config.compaction_invalid")
+      }
       SessionError::Busy
       | SessionError::UnexpectedPhase
       | SessionError::Suspended
@@ -176,8 +226,17 @@ impl From<crate::tool::ask_user::AnswerError> for ApplicationError {
     use crate::tool::ask_user::AnswerError;
     match error {
       AnswerError::NotFound => Self::not_found(),
-      AnswerError::Invalid(_) => Self::invalid(error.to_string()),
-      AnswerError::Closed(_) => Self::conflict(error.to_string()),
+      AnswerError::Invalid(_) => {
+        Self::invalid(error.to_string()).with_code("question.invalid_answer")
+      }
+      AnswerError::Indexed { index, .. } => Self::invalid(error.to_string())
+        .with_code("question.invalid_answer")
+        .with_details(json!({"index":index})),
+      AnswerError::Empty => Self::invalid(error.to_string()).with_code("question.empty_answer"),
+      AnswerError::Closed => Self::conflict(error.to_string()).with_code("question.closed"),
+      AnswerError::AlreadyAnswered => {
+        Self::conflict(error.to_string()).with_code("question.already_answered")
+      }
     }
   }
 }
@@ -196,6 +255,14 @@ impl From<crate::protocol::error::Error> for ApplicationError {
         ErrorKind::Upstream,
         "upstream.failed",
         Some(json!({"status":status,"retry_after_ms":retry_after_ms})),
+      ),
+      Error::SearchJsonForbidden => {
+        (ErrorKind::Upstream, "search.searxng_forbidden", Some(json!({"status":403})))
+      }
+      Error::PoolCoolingDown { retry_after_ms, .. } => (
+        ErrorKind::Upstream,
+        "account.pool_cooling_down",
+        Some(json!({"retry_after_ms":retry_after_ms})),
       ),
       Error::Transport(_) => (ErrorKind::Upstream, "upstream.transport", None),
       Error::Renewal { expires_at } => {
@@ -247,6 +314,9 @@ impl From<crate::storage::repository_error::RepositoryError> for ApplicationErro
       RepositoryError::LinkedPathIsDirectory => {
         Self::invalid(error.to_string()).with_code("library.link_is_directory")
       }
+      RepositoryError::ExportTooLarge => {
+        Self::invalid(error.to_string()).with_code("archive.export_too_large")
+      }
       RepositoryError::Missing => Self::not_found(),
       RepositoryError::MissingNamed(message) => Self { message, ..Self::not_found() },
       other => Self::internal(other),
@@ -258,6 +328,21 @@ impl From<crate::task::TaskError> for ApplicationError {
   fn from(error: crate::task::TaskError) -> Self {
     use crate::task::TaskError;
     match error {
+      TaskError::Terminal(failure) => {
+        use crate::task::TerminalError;
+        let code = match failure {
+          TerminalError::InvalidShell => "terminal.invalid_shell",
+          TerminalError::InvalidSize => "terminal.invalid_size",
+          TerminalError::OpenLimit => "terminal.open_limit",
+          TerminalError::InvalidInput => "terminal.invalid_input",
+          TerminalError::InputLimit => "terminal.input_limit",
+          TerminalError::InputBusy => "terminal.input_busy",
+          TerminalError::InputWriterClosed => {
+            return Self::unknown(failure.to_string()).with_code("terminal.input_writer_closed");
+          }
+        };
+        Self::invalid(failure.to_string()).with_code(code)
+      }
       TaskError::InvalidArguments(message) => Self::invalid(message),
       TaskError::ExecutionNotFound(_) => {
         Self { code: None, kind: ErrorKind::NotFound, message: error.to_string(), details: None }

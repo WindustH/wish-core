@@ -83,8 +83,14 @@ pub enum AnswerError {
   NotFound,
   #[error("{0}")]
   Invalid(String),
-  #[error("{0}")]
-  Closed(&'static str),
+  #[error("answer {index}: {reason}")]
+  Indexed { index: usize, reason: String },
+  #[error("answer at least one question, or skip the form")]
+  Empty,
+  #[error("the question is no longer open")]
+  Closed,
+  #[error("the question is already answered")]
+  AlreadyAnswered,
 }
 
 /// The tool, holding the open forms of one session by tool call ID.
@@ -275,7 +281,7 @@ impl AskUserTool {
       Some(sender) => {
         if sender.send(reply).is_err() {
           forms.remove(call_id);
-          return Err(AnswerError::Closed("the question is no longer open"));
+          return Err(AnswerError::Closed);
         }
         Ok(Delivery::Now)
       }
@@ -287,7 +293,7 @@ impl AskUserTool {
         })
       }
       // An answer is already on its way to the waiting call.
-      None => Err(AnswerError::Closed("the question is already answered")),
+      None => Err(AnswerError::AlreadyAnswered),
     }
   }
 }
@@ -473,8 +479,7 @@ fn read_answers(form: &[Question], answers: &[Value]) -> Result<Vec<Value>, Answ
   let mut read = Vec::with_capacity(form.len());
   let mut given = 0;
   for (index, (question, answer)) in form.iter().zip(answers).enumerate() {
-    let invalid =
-      |message: String| AnswerError::Invalid(format!("answer {}: {message}", index + 1));
+    let invalid = |reason: String| AnswerError::Indexed { index: index + 1, reason };
     let mut entry = json!({"question": question.question, "type": question.kind});
     if answer.get("skipped").and_then(Value::as_bool) == Some(true) {
       entry["skipped"] = json!(true);
@@ -494,11 +499,11 @@ fn read_answers(form: &[Question], answers: &[Value]) -> Result<Vec<Value>, Answ
             .ok_or_else(|| invalid("`selected` must list option labels".into()))?,
           Some(_) => return Err(invalid("`selected` must be an array".into())),
         };
-        if let Some(label) = selected
+        if selected
           .iter()
-          .find(|label| !question.options.iter().any(|option| &option.label == *label))
+          .any(|label| !question.options.iter().any(|option| &option.label == label))
         {
-          return Err(invalid(format!("`{label}` is not one of the options")));
+          return Err(invalid("selection is not one of the options".into()));
         }
         if selected.len() > 1 && !question.multi_select {
           return Err(invalid("this question takes one option".into()));
@@ -527,7 +532,7 @@ fn read_answers(form: &[Question], answers: &[Value]) -> Result<Vec<Value>, Answ
     read.push(entry);
   }
   if given == 0 {
-    return Err(AnswerError::Invalid("answer at least one question, or skip the form".into()));
+    return Err(AnswerError::Empty);
   }
   Ok(read)
 }

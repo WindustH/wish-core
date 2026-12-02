@@ -215,11 +215,10 @@ pub async fn delete(app: &Arc<App>, owner: &str, blob: &str) -> Result<(), Appli
   let slot = app.get_session(owner).await?;
   let owner = owner.to_owned();
   slot.check_admission()?;
-  let publication = slot
-    .blob_publication
-    .clone()
-    .try_write_owned()
-    .map_err(|_| ApplicationError::conflict("files are being added to this session"))?;
+  let publication = slot.blob_publication.clone().try_write_owned().map_err(|_| {
+    ApplicationError::conflict("files are being added to this session")
+      .with_code("session.files_pending")
+  })?;
   super::error::blocking(move || {
     let _publication = publication;
     slot.require_live()?;
@@ -269,11 +268,10 @@ pub async fn batch_library(
     let slot = app.get_session(owner).await?;
     let owner = owner.to_owned();
     slot.check_admission()?;
-    let publication = slot
-      .blob_publication
-      .clone()
-      .try_write_owned()
-      .map_err(|_| ApplicationError::conflict("files are being added to this session"))?;
+    let publication = slot.blob_publication.clone().try_write_owned().map_err(|_| {
+      ApplicationError::conflict("files are being added to this session")
+        .with_code("session.files_pending")
+    })?;
     return super::error::blocking(move || {
       let _publication = publication;
       slot.require_live()?;

@@ -44,7 +44,10 @@ impl SessionSlot {
   }
   /// The session, or a conflict while an operation holds it.
   pub async fn lock_idle_or_conflict(&self) -> Result<OwnedMutexGuard<Session>, ApplicationError> {
-    self.lock_idle().await.ok_or_else(|| ApplicationError::conflict("session is running"))
+    self
+      .lock_idle()
+      .await
+      .ok_or_else(|| ApplicationError::conflict("session is running").with_code("session.running"))
   }
   /// Settles a session an operation left mid-step - the process stopped, or the run failed before
   /// it could settle - unless an operation still holds it. Returns whether the session is stable.
@@ -142,7 +145,7 @@ impl SessionSlot {
         }
         Ok(None) => {}
         Err(error) => {
-          let ending = json!({"type":"operation_failed","error":error.to_string()});
+          let ending = failed_operation(error);
           slot.announce_failure(&ending);
           let _ = slot.events.send(ending);
         }
@@ -272,7 +275,7 @@ impl SessionSlot {
     let failed = !matches!(&result, Ok(RunOutcome::Completed | RunOutcome::Interrupted));
     let ending = match result {
       Ok(outcome) => json!({"type":"operation_finished","outcome":web_outcome(&outcome)}),
-      Err(error) => json!({"type":"operation_failed","error":error.to_string()}),
+      Err(error) => failed_operation(error.into()),
     };
     if failed {
       self.announce_failure(&ending);
@@ -293,4 +296,9 @@ impl SessionSlot {
     }
     let _ = self.events.send(ending);
   }
+}
+
+fn failed_operation(error: ApplicationError) -> serde_json::Value {
+  json!({"type":"operation_failed","error":error.public_message(),
+    "error_code":error.code(),"error_details":error.details})
 }

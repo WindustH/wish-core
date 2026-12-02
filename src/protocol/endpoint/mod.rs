@@ -160,6 +160,16 @@ pub struct Endpoint {
   session_id: Option<String>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum EndpointConfigError {
+  #[error("invalid outbound base URL")]
+  InvalidUrl,
+  #[error("outbound base URL must be http(s) with a host and no credentials, query or fragment")]
+  DisallowedUrl,
+  #[error("outbound path is empty")]
+  EmptyPath,
+}
+
 impl Endpoint {
   /// Builds a target from configuration-shaped values.
   ///
@@ -168,9 +178,15 @@ impl Endpoint {
   /// [`Credentials`] when a call is built, and an empty credential is a configuration mistake that
   /// fails that call rather than a request sent half-addressed.
   pub fn new(base_url: &str, path: &str, auth: AuthScheme) -> Result<Self, Error> {
+    Self::configured(base_url, path, auth).map_err(|error| Error::Build(error.to_string()))
+  }
+  pub(crate) fn configured(
+    base_url: &str,
+    path: &str,
+    auth: AuthScheme,
+  ) -> Result<Self, EndpointConfigError> {
     let base_url = base_url.trim();
-    let url = reqwest::Url::parse(base_url)
-      .map_err(|_| Error::Build("invalid outbound base URL".into()))?;
+    let url = reqwest::Url::parse(base_url).map_err(|_| EndpointConfigError::InvalidUrl)?;
     if !matches!(url.scheme(), "http" | "https")
       || url.host_str().is_none()
       || !url.username().is_empty()
@@ -178,13 +194,10 @@ impl Endpoint {
       || url.fragment().is_some()
       || url.query().is_some()
     {
-      return Err(Error::Build(
-        "outbound base URL must be http(s) with a host and no credentials, query or fragment"
-          .into(),
-      ));
+      return Err(EndpointConfigError::DisallowedUrl);
     }
     if path.is_empty() {
-      return Err(Error::Build("outbound path is empty".to_owned()));
+      return Err(EndpointConfigError::EmptyPath);
     }
     Ok(Self {
       base_url: base_url.to_owned(),

@@ -13,6 +13,8 @@ pub enum RepositoryError {
   FolderContentsChanged,
   #[error("linked path must be a regular file")]
   LinkedPathIsDirectory,
+  #[error("export exceeds 4 GiB")]
+  ExportTooLarge,
   #[error("not found")]
   Missing,
   #[error("{0}")]

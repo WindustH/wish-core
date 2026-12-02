@@ -35,29 +35,38 @@ macro_rules! binding {
       ) -> Result<Vec<&str>, crate::application::error::ApplicationError> {
         use crate::application::error::ApplicationError;
         if self.single_binding().is_some() && !self.credential_ids.is_empty() {
-          return Err(ApplicationError::invalid(concat!(
-            $label,
-            " cannot set both credential_id and credential_ids"
-          )));
+          return Err(
+            ApplicationError::invalid(concat!(
+              $label,
+              " cannot set both credential_id and credential_ids"
+            ))
+            .with_code("account.binding_conflict"),
+          );
         }
         let ids = self.effective_credential_ids();
         let mut seen = std::collections::BTreeSet::new();
         let mut first = None;
         for id in &ids {
           if !seen.insert(id) {
-            return Err(ApplicationError::invalid(format!(
-              concat!($label, " credential_ids cannot contain duplicate account {}"),
-              id
-            )));
+            return Err(
+              ApplicationError::invalid(concat!(
+                $label,
+                " credential_ids cannot contain duplicate accounts"
+              ))
+              .with_code("account.pool_duplicate"),
+            );
           }
           let account = accounts
             .get(*id)
             .ok_or_else(|| ApplicationError::invalid(format!("unknown account {id}")))?;
           if first.is_some_and(|p| p != &account.preset) {
-            return Err(ApplicationError::invalid(concat!(
-              $label,
-              " pooled accounts must share the same preset"
-            )));
+            return Err(
+              ApplicationError::invalid(concat!(
+                $label,
+                " pooled accounts must share the same preset"
+              ))
+              .with_code("account.pool_incompatible"),
+            );
           }
           first = Some(&account.preset);
         }
@@ -122,9 +131,10 @@ impl Config {
   pub fn migrate_accounts(&mut self) -> Result<(), ApplicationError> {
     for (id, provider) in &mut self.providers {
       if provider.credential_id.is_some() && !provider.credential_ids.is_empty() {
-        return Err(ApplicationError::invalid(
-          "provider cannot set both credential_id and credential_ids",
-        ));
+        return Err(
+          ApplicationError::invalid("provider cannot set both credential_id and credential_ids")
+            .with_code("account.binding_conflict"),
+        );
       }
       let has_material = provider.api_key.is_some()
         || provider.api_key_env.is_some()
@@ -185,21 +195,41 @@ impl Config {
         continue;
       }
       if let Some(lender) = service.auth_provider.take() {
-        let spec = presets::find_search(&service.preset)
-          .ok_or_else(|| ApplicationError::invalid("unknown preset"))?;
-        let lenders = spec["borrows_from"]
-          .as_array()
-          .filter(|v| !v.is_empty())
-          .ok_or_else(|| ApplicationError::invalid("has no account to borrow"))?;
+        let spec = presets::find_search(&service.preset).ok_or_else(|| {
+          ApplicationError::config_field(
+            "search.preset",
+            "not_found",
+            "Unknown search provider preset",
+          )
+        })?;
+        let lenders =
+          spec["borrows_from"].as_array().filter(|v| !v.is_empty()).ok_or_else(|| {
+            ApplicationError::config_field(
+              "search.auth_provider",
+              "not_supported",
+              "This search preset has no account to borrow",
+            )
+          })?;
         if service.api_key.is_some() || service.api_key_env.is_some() {
-          return Err(ApplicationError::invalid("takes no key of its own"));
+          return Err(ApplicationError::config_field(
+            "search.api_key",
+            "borrowed_account",
+            "A search provider with a borrowed account takes no key of its own",
+          ));
         }
-        let provider = self
-          .providers
-          .get(&lender)
-          .ok_or_else(|| ApplicationError::invalid(format!("borrows missing provider {lender}")))?;
+        let provider = self.providers.get(&lender).ok_or_else(|| {
+          ApplicationError::config_field(
+            "search.auth_provider",
+            "not_found",
+            "Search provider borrows a missing account",
+          )
+        })?;
         if !lenders.iter().any(|v| v.as_str() == provider.preset.as_deref()) {
-          return Err(ApplicationError::invalid(format!("cannot borrow {lender}")));
+          return Err(ApplicationError::config_field(
+            "search.auth_provider",
+            "incompatible",
+            "Search provider cannot borrow that account",
+          ));
         }
         service.credential_id =
           provider.effective_credential_ids().first().map(|id| (*id).to_owned());
@@ -265,18 +295,20 @@ impl Config {
     provider: &ProviderConfig,
   ) -> Result<(), ApplicationError> {
     if provider.credential_id.is_some() && !provider.credential_ids.is_empty() {
-      return Err(ApplicationError::invalid(
-        "provider cannot set both credential_id and credential_ids",
-      ));
+      return Err(
+        ApplicationError::invalid("provider cannot set both credential_id and credential_ids")
+          .with_code("account.binding_conflict"),
+      );
     }
     let ids = provider.effective_credential_ids();
     let mut seen = std::collections::BTreeSet::new();
     let mut first = None;
     for id in &ids {
       if !seen.insert(id) {
-        return Err(ApplicationError::invalid(format!(
-          "provider credential_ids cannot contain duplicate account {id}"
-        )));
+        return Err(
+          ApplicationError::invalid("provider credential_ids cannot contain duplicate accounts")
+            .with_code("account.pool_duplicate"),
+        );
       }
       let account = self
         .accounts
@@ -291,7 +323,10 @@ impl Config {
         && (first.is_some_and(|p| p != &account.preset)
           || provider.preset.is_some() && provider.preset != account.preset)
       {
-        return Err(ApplicationError::invalid("pooled accounts must share the same preset"));
+        return Err(
+          ApplicationError::invalid("pooled accounts must share the same preset")
+            .with_code("account.pool_incompatible"),
+        );
       }
       first = Some(&account.preset);
     }
@@ -345,8 +380,13 @@ impl Config {
           .accounts
           .get(&id)
           .ok_or_else(|| ApplicationError::invalid(format!("unknown account {id}")))?;
-        let preset = presets::find_search(&provider.preset)
-          .ok_or_else(|| ApplicationError::invalid("unknown search preset"))?;
+        let preset = presets::find_search(&provider.preset).ok_or_else(|| {
+          ApplicationError::config_field(
+            "search.preset",
+            "not_found",
+            "Unknown search provider preset",
+          )
+        })?;
         if !provider.credential_ids.is_empty()
           && preset["key"] == "required"
           && ids.iter().any(|id| {
@@ -354,7 +394,11 @@ impl Config {
             a.api_key.is_none() && a.api_key_env.is_none()
           })
         {
-          return Err(ApplicationError::invalid("search provider needs an API key"));
+          return Err(ApplicationError::config_field(
+            "search.api_key",
+            "required",
+            "Search provider needs an API key",
+          ));
         }
         if preset["borrows_from"].as_array().is_some_and(|a| !a.is_empty()) {
           provider.auth_provider = Some(format!("account:{id}"));
@@ -390,7 +434,7 @@ impl AccountRuntime {
     let mut credentials = Credentials::default();
     if enabled {
       credentials.api_key = match &config.api_key_env {
-        Some(name) => super::identity::read_secret(name).map_err(ApplicationError::invalid)?,
+        Some(name) => super::identity::read_secret(name)?,
         None => config.api_key.clone().unwrap_or_default(),
       };
       credentials.refresh_token = config.refresh_token.clone();
@@ -399,16 +443,19 @@ impl AccountRuntime {
     let mut fields = config.credentials.clone();
     if enabled {
       for (field, name) in &config.credentials_env {
-        fields.insert(
-          field.clone(),
-          super::identity::read_secret(name).map_err(ApplicationError::invalid)?,
-        );
+        fields.insert(field.clone(), super::identity::read_secret(name)?);
       }
     }
     for (field, value) in fields {
       match CredentialField::from_name(&field) {
         Some(field) if field != CredentialField::ApiKey => credentials.set_field(field, value),
-        _ => return Err(ApplicationError::invalid(format!("unknown credential: {field}"))),
+        _ => {
+          return Err(ApplicationError::config_field(
+            "accounts.credentials",
+            "unknown_field",
+            "Unknown account credential field",
+          ));
+        }
       }
     }
     let transport = crate::transport::ReqwestTransport::new(

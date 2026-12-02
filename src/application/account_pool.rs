@@ -160,16 +160,7 @@ impl Route<'_> {
           return Err(e);
         }
         let ms = earliest.as_millis() as u64;
-        return Err(Error::Upstream {
-          status: None,
-          code: Some("account_pool_cooling_down".into()),
-          message: format!(
-            "all accounts in {} pool are cooling down; retry after {}s",
-            self.label,
-            ms.div_ceil(1000).max(1)
-          ),
-          retry_after_ms: Some(ms),
-        });
+        return Err(Error::PoolCoolingDown { pool: self.label.into(), retry_after_ms: ms });
       }
       let prior = self.sticky.get(&self.key);
       let i = ready.iter().copied().find(|&i| Some(ids[i]) == prior.as_deref()).unwrap_or(ready[0]);

@@ -14,7 +14,11 @@
 //! session use one instance, for servers known to keep none. An instance nobody has called for
 //! `idle_timeout` seconds is closed, and started again on the next call.
 
-use crate::application::{config::ProxyConfig, error::ApplicationError, provider::Providers};
+use crate::application::{
+  config::ProxyConfig,
+  error::{ApplicationError, Diagnostic},
+  provider::Providers,
+};
 use crate::mcp::{Connection, Endpoint, McpError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -110,44 +114,62 @@ impl McpConfig {
     providers: &BTreeMap<String, crate::application::provider::ProviderConfig>,
   ) -> Result<(), ApplicationError> {
     for (id, server) in &self.servers {
-      let invalid =
-        |message: String| ApplicationError::invalid(format!("MCP server `{id}`: {message}"));
       if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        return Err(ApplicationError::invalid(format!(
-          "MCP server name `{id}` may only use letters, digits, `-` and `_`"
-        )));
+        return Err(ApplicationError::config_field(
+          "mcp.servers",
+          "invalid_id",
+          "MCP server names may only use letters, digits, `-` and `_`",
+        ));
       }
+      let invalid = |field, reason, message| {
+        ApplicationError::config_field(field, reason, message)
+          .with_details(json!({"field":field,"reason":reason,"server_id":id}))
+      };
       if server.timeout == 0 {
-        return Err(invalid("timeout must be at least one second".into()));
+        return Err(invalid(
+          "mcp.timeout",
+          "positive_required",
+          "MCP timeout must be at least one second",
+        ));
       }
       match server.transport {
         McpTransport::Stdio => {
           if server.command.trim().is_empty() {
-            return Err(invalid("a stdio server needs a command".into()));
+            return Err(invalid("mcp.command", "required", "An MCP stdio server needs a command"));
           }
           if server.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
-            return Err(invalid("cwd must be an absolute path".into()));
+            return Err(invalid("mcp.cwd", "absolute_path", "MCP cwd must be an absolute path"));
           }
         }
         McpTransport::Http => {
-          let url =
-            reqwest::Url::parse(&server.url).map_err(|_| invalid("url must be valid".into()))?;
+          let url = reqwest::Url::parse(&server.url)
+            .map_err(|_| invalid("mcp.url", "url_invalid", "MCP server URL must be valid"))?;
           if !matches!(url.scheme(), "http" | "https") {
-            return Err(invalid("url must use http:// or https://".into()));
+            return Err(invalid(
+              "mcp.url",
+              "url_scheme",
+              "MCP server URL must use http:// or https://",
+            ));
           }
           for name in server.headers.keys() {
             let lower = name.to_ascii_lowercase();
             if RESERVED_HEADERS.contains(&lower.as_str()) {
-              return Err(invalid(format!("the transport sets `{name}` itself")));
+              return Err(invalid("mcp.headers", "reserved_header", "The MCP transport sets this header itself")
+                .with_details(json!({"field":"mcp.headers","reason":"reserved_header","server_id":id,"header_name":lower})));
             }
             if lower == "authorization" && server.auth_provider.is_some() {
-              return Err(invalid("set either an Authorization header or auth_provider".into()));
+              return Err(invalid("mcp.headers", "duplicate_auth", "Set either an Authorization header or auth_provider")
+                .with_details(json!({"field":"mcp.headers","reason":"duplicate_auth","server_id":id,"header_name":"authorization"})));
             }
           }
           if let Some(provider) = &server.auth_provider
             && !providers.contains_key(provider)
           {
-            return Err(invalid(format!("auth_provider `{provider}` does not exist")));
+            return Err(invalid(
+              "mcp.auth_provider",
+              "not_found",
+              "MCP auth_provider does not exist",
+            ));
           }
         }
       }
@@ -160,33 +182,57 @@ impl McpConfig {
 #[derive(Debug)]
 pub enum McpFailure {
   /// No such server or tool, or the server is switched off.
-  NotFound(String),
+  NotFound,
   /// The server could not be started or reached.
-  Connect(String),
+  Connect,
   /// The server refused, or answered with something else.
-  Rejected(String),
+  Rejected,
   /// No answer came; a call may have taken effect.
-  Unknown(String),
+  Unknown,
 }
 impl From<McpError> for McpFailure {
   fn from(error: McpError) -> Self {
     match error {
-      McpError::Connect(message) => Self::Connect(message),
-      McpError::Rejected(message) => Self::Rejected(message),
-      McpError::Unknown(message) => Self::Unknown(message),
+      McpError::Connect(_) => Self::Connect,
+      McpError::Rejected(_) => Self::Rejected,
+      McpError::Unknown(_) => Self::Unknown,
+    }
+  }
+}
+impl McpFailure {
+  fn public(&self) -> ApplicationError {
+    use crate::application::error::ErrorKind;
+    let (category, kind, code, message) = match self {
+      Self::NotFound => {
+        (ErrorKind::NotFound, "not_found", "mcp.not_found", "MCP server or tool not found")
+      }
+      Self::Connect => (
+        ErrorKind::Upstream,
+        "connect",
+        "mcp.connect_failed",
+        "Could not connect to the MCP server",
+      ),
+      Self::Rejected => {
+        (ErrorKind::Rejected, "rejected", "mcp.rejected", "The MCP server rejected the request")
+      }
+      Self::Unknown => (
+        ErrorKind::Timeout,
+        "unknown",
+        "mcp.outcome_unknown",
+        "The call may still take effect; inspect state before retrying",
+      ),
+    };
+    ApplicationError {
+      code: Some(code),
+      kind: category,
+      message: message.into(),
+      details: Some(json!({"kind": kind})),
     }
   }
 }
 impl From<McpFailure> for ApplicationError {
   fn from(failure: McpFailure) -> Self {
-    use crate::application::error::ErrorKind;
-    let (category, kind, message) = match failure {
-      McpFailure::NotFound(message) => (ErrorKind::NotFound, "not_found", message),
-      McpFailure::Connect(message) => (ErrorKind::Upstream, "connect", message),
-      McpFailure::Rejected(message) => (ErrorKind::Rejected, "rejected", message),
-      McpFailure::Unknown(message) => (ErrorKind::Timeout, "unknown", message),
-    };
-    ApplicationError { code: None, kind: category, message, details: Some(json!({"kind": kind})) }
+    failure.public()
   }
 }
 
@@ -224,7 +270,7 @@ struct Instance {
 struct ServerCatalog {
   tools: Option<Vec<Value>>,
   server: Value,
-  error: Option<String>,
+  error: Option<Diagnostic>,
   checked_at: Option<u64>,
 }
 
@@ -265,7 +311,7 @@ impl McpHub {
           let provider = providers
             .get(id)
             .filter(|provider| provider.config.enabled)
-            .ok_or_else(|| McpFailure::Connect(format!("provider `{id}` is not available")))?;
+            .ok_or(McpFailure::Connect)?;
           headers
             .insert("authorization".into(), format!("Bearer {}", provider.client.get_api_key()));
         }
@@ -299,7 +345,7 @@ impl McpHub {
       .get(id)
       .filter(|server| server.enabled)
       .cloned()
-      .ok_or_else(|| McpFailure::NotFound(format!("no MCP server `{id}`")))
+      .ok_or(McpFailure::NotFound)
   }
 
   /// The instance a caller uses for a server, created when it has none yet. A closed one is replaced.
@@ -366,7 +412,7 @@ impl McpHub {
             catalog.tools = Some(tools);
             catalog.error = None;
           }
-          Err(error) => catalog.error = Some(format!("listing the tools failed: {error}")),
+          Err(error) => catalog.error = Some(McpFailure::from(error).public().diagnostic()),
         }
         Ok::<_, McpError>(connection)
       })
@@ -376,9 +422,10 @@ impl McpHub {
       Err(error) => {
         let mut catalogs = self.catalogs.lock().unwrap();
         let catalog = catalogs.entry(id.to_owned()).or_default();
-        catalog.error = Some(error.to_string());
+        let failure = McpFailure::from(error);
+        catalog.error = Some(failure.public().diagnostic());
         catalog.checked_at = Some(crate::utils::time::Timestamp::now().0);
-        Err(error.into())
+        Err(failure)
       }
     }
   }
@@ -422,10 +469,8 @@ impl McpHub {
         .map(|(id, _)| id.clone())
         .collect()
     };
-    if let Some(only) = only
-      && ids.is_empty()
-    {
-      return Err(McpFailure::NotFound(format!("no MCP server `{only}`")));
+    if only.is_some() && ids.is_empty() {
+      return Err(McpFailure::NotFound);
     }
     use futures_util::StreamExt;
     let listed = futures_util::stream::iter(ids.into_iter().map(|id| async move {
@@ -434,7 +479,10 @@ impl McpHub {
           "name": tool["name"],
           "description": tool["description"].as_str().and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty())),
         })).collect::<Vec<_>>()}),
-        Err(error) => json!({"server": id, "error": ApplicationError::from(error).message}),
+        Err(error) => {
+          let failure = error.public().diagnostic();
+          json!({"server":id,"error":failure.message,"error_code":failure.code,"error_details":failure.details})
+        },
       }
     })).buffered(8).collect().await;
     Ok(listed)
@@ -454,7 +502,7 @@ impl McpHub {
       .await?
       .into_iter()
       .find(|candidate| candidate["name"] == tool)
-      .ok_or_else(|| McpFailure::NotFound(format!("MCP server `{id}` has no tool `{tool}`")))
+      .ok_or(McpFailure::NotFound)
   }
 
   /// Calls a tool through the caller's instance of the server.
@@ -477,15 +525,8 @@ impl McpHub {
   /// Opens a connection of its own to a server, reads its tools into the catalog and closes it: the
   /// check behind the settings page's button.
   pub async fn check(&self, id: &str, providers: &Providers) -> Result<Value, McpFailure> {
-    let server = self
-      .settings
-      .read()
-      .unwrap()
-      .config
-      .servers
-      .get(id)
-      .cloned()
-      .ok_or_else(|| McpFailure::NotFound(format!("no MCP server `{id}`")))?;
+    let server =
+      self.settings.read().unwrap().config.servers.get(id).cloned().ok_or(McpFailure::NotFound)?;
     let cwd = self.start_directory(&server, None);
     let endpoint = self.resolve(&server, &cwd, providers)?;
     let opened = Connection::open(&endpoint, || {}).await;
@@ -505,14 +546,16 @@ impl McpHub {
             Ok(json!({"server": catalog.server, "tools": tools, "stderr": stderr}))
           }
           Err(error) => {
-            catalog.error = Some(error.to_string());
-            Err(McpFailure::from(error))
+            let failure = McpFailure::from(error);
+            catalog.error = Some(failure.public().diagnostic());
+            Err(failure)
           }
         }
       }
       Err(error) => {
-        catalog.error = Some(error.to_string());
-        Err(McpFailure::from(error))
+        let failure = McpFailure::from(error);
+        catalog.error = Some(failure.public().diagnostic());
+        Err(failure)
       }
     };
     self.catalogs.lock().unwrap().insert(id.to_owned(), catalog);
@@ -547,12 +590,15 @@ impl McpHub {
           .filter_map(|i| i.connection.get())
           .map(Connection::get_stderr)
           .find(|s| !s.is_empty());
+        let (error, code, details) = Diagnostic::parts(catalog.error.as_ref());
         json!({
           "id": id,
           "instances": live.len(),
           "server": catalog.server,
           "tools": catalog.tools,
-          "error": catalog.error,
+          "error": error,
+          "error_code": code,
+          "error_details": details,
           "stderr": stderr,
           "checked_at": catalog.checked_at,
         })

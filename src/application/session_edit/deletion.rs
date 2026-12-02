@@ -187,13 +187,10 @@ async fn prepare(
     let reservation = futures_util::poll!(&mut next);
     debug_assert!(reservation.is_pending());
     drop(gate);
-    target._publication = Some(
-      slot
-        .blob_publication
-        .clone()
-        .try_write_owned()
-        .map_err(|_| ApplicationError::conflict("files are being added to this session"))?,
-    );
+    target._publication = Some(slot.blob_publication.clone().try_write_owned().map_err(|_| {
+      ApplicationError::conflict("files are being added to this session")
+        .with_code("session.files_pending")
+    })?);
     target._admission = Some(next.await);
     inspect(&slot, id).await?;
     slot.require_live()?;

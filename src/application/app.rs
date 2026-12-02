@@ -168,11 +168,7 @@ impl App {
       config_file.write(config.clone()).await?;
     }
     let (events, _) = tokio::sync::broadcast::channel(256);
-    let bearer_token = config
-      .bearer_token_env
-      .as_ref()
-      .map(|key| read_secret(key).map_err(ApplicationError::invalid))
-      .transpose()?;
+    let bearer_token = config.bearer_token_env.as_ref().map(|key| read_secret(key)).transpose()?;
     let mcp = McpHub::new(config.mcp.clone(), config.proxy.clone(), config.defaults.cwd.clone());
     let bridge = Bridge::new(&data_dir);
     let app = Arc::new(Self {
@@ -525,15 +521,23 @@ impl App {
       return Err(ApplicationError::invalid(
         "listen, ssh, data_dir, bearer_token_env, web_dir and allowed_hosts are startup settings; edit \
          the file and restart",
-      ));
+      ).with_code("config.restart_required"));
     }
     let providers =
       provider::build_all(next, self.cooldowns.clone(), &self.management, &self.lifecycle.tasks)?;
     if !next.defaults.provider.is_empty() && !providers.contains_key(&next.defaults.provider) {
-      return Err(ApplicationError::invalid("default provider does not exist"));
+      return Err(ApplicationError::config_field(
+        "defaults.provider",
+        "not_found",
+        "default provider does not exist",
+      ));
     }
     if !next.defaults.cwd.is_absolute() {
-      return Err(ApplicationError::invalid("default cwd must be absolute"));
+      return Err(ApplicationError::config_field(
+        "defaults.cwd",
+        "absolute_path",
+        "default cwd must be absolute",
+      ));
     }
     // Validate core budgets without creating a persistent session.
     let _ = Session::new(next.defaults.session_config())?;

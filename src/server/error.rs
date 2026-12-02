@@ -8,6 +8,11 @@ use axum::{
 impl IntoResponse for ApiError {
   fn into_response(self) -> Response {
     let status = StatusCode::from_u16(self.kind.http_status()).expect("valid application status");
+    self.respond(status)
+  }
+}
+impl ApiError {
+  pub(super) fn respond(self, status: StatusCode) -> Response {
     (
       status,
       Json(serde_json::json!({"error":{

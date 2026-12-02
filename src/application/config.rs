@@ -62,18 +62,26 @@ impl Config {
   pub fn validate(&self) -> Result<(), ApplicationError> {
     if let Some(ssh) = &self.ssh {
       if !self.listen.ip().is_loopback() {
-        return Err(ApplicationError::invalid(
+        return Err(ApplicationError::config_field(
+          "ssh.listen",
+          "loopback_required",
           "ssh requires the HTTP listen address to be loopback",
         ));
       }
       if ssh.rekey_seconds == 0 {
-        return Err(ApplicationError::invalid("ssh.rekey_seconds must be positive"));
+        return Err(ApplicationError::config_field(
+          "ssh.rekey_seconds",
+          "positive_required",
+          "ssh.rekey_seconds must be positive",
+        ));
       }
     }
     if !self.browser_executable.is_empty() {
       let path = std::path::Path::new(&self.browser_executable);
       if !path.is_absolute() || !crate::task::is_runnable(path) {
-        return Err(ApplicationError::invalid(
+        return Err(ApplicationError::config_field(
+          "browser_executable",
+          "executable_absolute_path",
           "browser_executable must be an absolute executable path",
         ));
       }
@@ -83,26 +91,36 @@ impl Config {
       && (!std::path::Path::new(terminal_shell).is_absolute()
         || !crate::task::is_runnable(std::path::Path::new(terminal_shell)))
     {
-      return Err(ApplicationError::invalid(
+      return Err(ApplicationError::config_field(
+        "terminal.shell",
+        "executable_absolute_path",
         "terminal.shell must be an absolute path to an executable",
       ));
     }
     if self.terminal.session_name.trim().starts_with('-')
       || matches!(self.terminal.session_name.trim(), "options" | "help")
     {
-      return Err(ApplicationError::invalid(
+      return Err(ApplicationError::config_field(
+        "terminal.session_name",
+        "invalid_name",
         "terminal.session_name cannot start with '-' or be a multiplexer command name",
       ));
     }
     if self.terminal.session_name.len() > 128
       || self.terminal.session_name.chars().any(|c| c.is_control())
     {
-      return Err(ApplicationError::invalid(
+      return Err(ApplicationError::config_field(
+        "terminal.session_name",
+        "length_or_control",
         "terminal.session_name must be at most 128 bytes without control characters",
       ));
     }
     if !(8..=32).contains(&self.terminal.font_size) {
-      return Err(ApplicationError::invalid("terminal.font_size must be between 8 and 32"));
+      return Err(ApplicationError::config_field(
+        "terminal.font_size",
+        "out_of_range",
+        "terminal.font_size must be between 8 and 32",
+      ));
     }
     for (key, value) in &self.terminal.colors {
       if ![
@@ -132,7 +150,9 @@ impl Config {
         || !value.starts_with('#')
         || !value[1..].bytes().all(|b| b.is_ascii_hexdigit())
       {
-        return Err(ApplicationError::invalid(
+        return Err(ApplicationError::config_field(
+          "terminal.colors",
+          "invalid_palette",
           "terminal.colors must use supported color names and #RRGGBB values",
         ));
       }
@@ -227,13 +247,18 @@ impl ShellSettings {
     } else {
       let program = PathBuf::from(&self.program);
       if !program.is_absolute() {
-        return Err(ApplicationError::invalid("shell program must be an absolute path"));
+        return Err(ApplicationError::config_field(
+          "shell.program",
+          "absolute_path",
+          "shell program must be an absolute path",
+        ));
       }
       if !task::is_runnable(&program) {
-        return Err(ApplicationError::invalid(format!(
-          "shell program {} is not an executable file",
-          program.display()
-        )));
+        return Err(ApplicationError::config_field(
+          "shell.program",
+          "not_executable",
+          "shell program is not an executable file",
+        ));
       }
       ShellCommand::for_program(program)
     };
@@ -250,15 +275,18 @@ impl ShellSettings {
         }
         ProxyMode::Manual => {
           proxy.validate()?;
-          let mut url = reqwest::Url::parse(&proxy.url)
-            .map_err(|_| ApplicationError::invalid("proxy URL must be valid"))?;
+          let mut url = reqwest::Url::parse(&proxy.url).map_err(|_| {
+            ApplicationError::invalid("proxy URL must be valid").with_code("proxy.url_invalid")
+          })?;
           if !proxy.username.is_empty() {
-            url
-              .set_username(&proxy.username)
-              .map_err(|_| ApplicationError::invalid("proxy URL cannot contain credentials"))?;
-            url
-              .set_password(Some(&proxy.password))
-              .map_err(|_| ApplicationError::invalid("proxy URL cannot contain credentials"))?;
+            url.set_username(&proxy.username).map_err(|_| {
+              ApplicationError::invalid("proxy URL cannot contain credentials")
+                .with_code("proxy.url_credentials")
+            })?;
+            url.set_password(Some(&proxy.password)).map_err(|_| {
+              ApplicationError::invalid("proxy URL cannot contain credentials")
+                .with_code("proxy.url_credentials")
+            })?;
           }
           command.env.extend(NAMES.iter().map(|name| ((*name).into(), Some(url.to_string()))));
         }
@@ -271,17 +299,25 @@ impl ShellSettings {
           .enumerate()
           .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
       {
-        return Err(ApplicationError::invalid(
+        return Err(ApplicationError::config_field(
+          "shell.env",
+          "invalid_name",
           "shell environment names must start with a letter or underscore and contain only letters, digits and underscores",
         ));
       }
       if name.to_ascii_uppercase().starts_with("WISH_") {
-        return Err(ApplicationError::invalid(
+        return Err(ApplicationError::config_field(
+          "shell.env",
+          "reserved_name",
           "shell environment names starting with WISH_ are reserved",
         ));
       }
       if value.contains('\0') {
-        return Err(ApplicationError::invalid("shell environment values cannot contain NUL"));
+        return Err(ApplicationError::config_field(
+          "shell.env",
+          "nul_value",
+          "shell environment values cannot contain NUL",
+        ));
       }
       // Windows treats names case-insensitively; a generated lowercase alias must not replace
       // an explicit uppercase override later while constructing the process environment.
@@ -297,9 +333,10 @@ impl ShellSettings {
     for (name, value) in &mut self.env {
       if value == "<redacted>" {
         *value = stored.env.get(name).cloned().ok_or_else(|| {
-          ApplicationError::invalid(format!(
-            "redacted shell env value `{name}` has no stored value"
-          ))
+          ApplicationError::config_secret(
+            "shell.env.*",
+            "redacted shell environment value has no stored value",
+          )
         })?;
       }
     }
@@ -340,26 +377,38 @@ impl ProxyConfig {
   pub fn validate(&self) -> Result<(), ApplicationError> {
     if self.url.is_empty() {
       return if matches!(self.mode, ProxyMode::Manual) {
-        Err(ApplicationError::invalid("manual proxy requires a URL"))
+        Err(
+          ApplicationError::invalid("manual proxy requires a URL").with_code("proxy.url_required"),
+        )
       } else {
         Ok(())
       };
     }
-    let url = reqwest::Url::parse(&self.url)
-      .map_err(|_| ApplicationError::invalid("proxy URL must be valid"))?;
+    let url = reqwest::Url::parse(&self.url).map_err(|_| {
+      ApplicationError::invalid("proxy URL must be valid").with_code("proxy.url_invalid")
+    })?;
     if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") || url.host_str().is_none()
     {
-      return Err(ApplicationError::invalid(
-        "manual proxy URL must use http://, https://, socks5:// or socks5h://",
-      ));
+      return Err(
+        ApplicationError::invalid(
+          "manual proxy URL must use http://, https://, socks5:// or socks5h://",
+        )
+        .with_code("proxy.url_scheme"),
+      );
     }
     if !url.username().is_empty() || url.password().is_some() {
-      return Err(ApplicationError::invalid(
-        "put proxy credentials in the username and password fields, not the URL",
-      ));
+      return Err(
+        ApplicationError::invalid(
+          "put proxy credentials in the username and password fields, not the URL",
+        )
+        .with_code("proxy.url_credentials"),
+      );
     }
     if self.username.is_empty() && !self.password.is_empty() {
-      return Err(ApplicationError::invalid("proxy username is required when password is set"));
+      return Err(
+        ApplicationError::invalid("proxy username is required when password is set")
+          .with_code("proxy.username_required"),
+      );
     }
     Ok(())
   }

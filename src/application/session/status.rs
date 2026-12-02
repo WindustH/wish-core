@@ -299,12 +299,24 @@ pub fn web_event(event: &SessionEvent) -> Option<Value> {
 /// An outcome without the partial or full response it may carry.
 pub(super) fn web_outcome(outcome: &RunOutcome) -> Value {
   match outcome {
-    RunOutcome::StreamFailed(partial) => json!({"StreamFailed":{"reason":partial.reason}}),
+    RunOutcome::Failed(error) => json!({"Failed": public_run_failure(error)}),
+    RunOutcome::StreamFailed(partial) => {
+      use crate::protocol::model_use::stream::IncompleteReason;
+      let reason = match &partial.reason {
+        IncompleteReason::Failed(error) => public_run_failure(error),
+        reason => json!(reason),
+      };
+      json!({"StreamFailed":{"reason": reason}})
+    }
     RunOutcome::ModelStopped(response) => {
       json!({"ModelStopped":{"stop_reason":response.stop_reason}})
     }
     _ => json!(outcome),
   }
+}
+fn public_run_failure(error: &crate::protocol::error::Error) -> Value {
+  let failure = crate::application::error::ApplicationError::from(error.clone());
+  json!({"message":failure.public_message(),"code":failure.code(),"details":failure.details})
 }
 /// The input size compaction compares with its trigger: the last completed
 /// conversation call of the active generation made with the configured model.

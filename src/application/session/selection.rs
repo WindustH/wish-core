@@ -154,7 +154,7 @@ impl SessionSlot {
     app.get_provider(&id).map_err(|_| {
       ApplicationError::conflict(format!(
         "session provider '{id}' is unavailable; select an enabled provider and model for this session"
-      ))
+      )).with_code("session.provider_unavailable")
     })
   }
   /// The model this session calls a provider through: its client sampled into the index and
@@ -201,9 +201,12 @@ impl SessionSlot {
         desired.as_object_mut().unwrap().remove(key);
       }
       if current != desired {
-        return Err(ApplicationError::conflict(
-          "only model, reasoning and output limit can change while running",
-        ));
+        return Err(
+          ApplicationError::conflict(
+            "only model, reasoning and output limit can change while running",
+          )
+          .with_code("session.settings_locked"),
+        );
       }
       let provider = provider
         .map(|v| v.as_str().ok_or_else(|| ApplicationError::invalid("provider must be a string")))

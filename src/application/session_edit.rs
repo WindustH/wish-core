@@ -56,9 +56,10 @@ async fn stage_selection(
 ) -> Result<Value, ApplicationError> {
   let object = input.as_object().ok_or_else(|| ApplicationError::invalid("expected an object"))?;
   if object.keys().any(|key| !["provider", "config"].contains(&key.as_str())) {
-    return Err(ApplicationError::conflict(
-      "only model and reasoning settings can change while running",
-    ));
+    return Err(
+      ApplicationError::conflict("only model and reasoning settings can change while running")
+        .with_code("session.settings_locked"),
+    );
   }
   let config: SessionConfig = serde_json::from_value(
     input.get("config").cloned().ok_or_else(|| ApplicationError::invalid("config required"))?,
@@ -198,6 +199,7 @@ fn busy_tools() -> ApplicationError {
   ApplicationError::conflict(
     "close the terminal or browser and wait for running tools before archiving",
   )
+  .with_code("archive.running_work")
 }
 fn check_tools_idle(slot: &SessionSlot) -> Result<(), ApplicationError> {
   if slot.tools.background.is_active()
@@ -239,14 +241,12 @@ pub(super) async fn prepare_release(
     slot.require_live()?;
     idle = Some(slot.lock_idle().await.ok_or_else(|| {
       ApplicationError::conflict("interrupt and wait for the session before deleting or packaging")
+        .with_code("session.running")
     })?);
-    publication = Some(
-      slot
-        .blob_publication
-        .clone()
-        .try_write_owned()
-        .map_err(|_| ApplicationError::conflict("files are being added to this session"))?,
-    );
+    publication = Some(slot.blob_publication.clone().try_write_owned().map_err(|_| {
+      ApplicationError::conflict("files are being added to this session")
+        .with_code("session.files_pending")
+    })?);
     if protect_tools {
       check_tools_idle(slot)?;
     }

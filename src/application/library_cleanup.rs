@@ -86,13 +86,14 @@ pub async fn cleanup(
   }
   let slot = app.get_session(owner).await?;
   slot.check_admission()?;
-  let session =
-    slot.lock_idle().await.ok_or_else(|| ApplicationError::conflict("session is running"))?;
-  let publication = slot
-    .blob_publication
-    .clone()
-    .try_write_owned()
-    .map_err(|_| ApplicationError::conflict("files are being added to this session"))?;
+  let session = slot
+    .lock_idle()
+    .await
+    .ok_or_else(|| ApplicationError::conflict("session is running").with_code("session.running"))?;
+  let publication = slot.blob_publication.clone().try_write_owned().map_err(|_| {
+    ApplicationError::conflict("files are being added to this session")
+      .with_code("session.files_pending")
+  })?;
   let directory = app.data_dir.blobs(owner);
   let app = app.clone();
   let owner = owner.to_owned();
@@ -115,7 +116,7 @@ pub async fn cleanup(
         })
       })
     {
-      return Err(ApplicationError::conflict("session is running"));
+      return Err(ApplicationError::conflict("session is running").with_code("session.running"));
     }
     let mut retained = session.resource_dependencies(references(slot.aliases.snapshot()))?;
     let unreadable_jobs = super::media_generation::cleanup::visit(&directory, |_, job| {

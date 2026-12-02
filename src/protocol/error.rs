@@ -46,6 +46,12 @@ pub enum Error {
     /// Upstream-provided `retry-after`, in milliseconds.
     retry_after_ms: Option<u64>,
   },
+  /// An SearXNG server forbade a JSON search; the operator can check the JSON output setting.
+  #[error("SearXNG forbade JSON search (HTTP 403); check that `search.formats` includes `json`")]
+  SearchJsonForbidden,
+  /// No account could be tried within the configured pool because all are cooling down.
+  #[error("all accounts in {pool} pool are cooling down; retry after {}s", retry_after_ms.div_ceil(1000).max(1))]
+  PoolCoolingDown { pool: String, retry_after_ms: u64 },
   /// The attempt itself failed: the layer that performs it reported a failure of the network, in
   /// its own words.
   #[error("transport failed: {0}")]
@@ -93,7 +99,9 @@ impl Error {
       {
         Some(AccountFailure::AuthFailed)
       }
-      Self::Upstream { status: Some(401 | 403), .. } => Some(AccountFailure::AuthFailed),
+      Self::Upstream { status: Some(401 | 403), .. } | Self::SearchJsonForbidden => {
+        Some(AccountFailure::AuthFailed)
+      }
       _ => None,
     }
   }
@@ -163,7 +171,9 @@ impl Error {
       Error::Upstream { status: Some(status), .. } => {
         *status == 429 || (500..=599).contains(status)
       }
-      Error::Upstream { status: None, .. } => false,
+      Error::Upstream { status: None, .. }
+      | Error::PoolCoolingDown { .. }
+      | Error::SearchJsonForbidden => false,
     }
   }
 
@@ -172,6 +182,7 @@ impl Error {
   pub fn get_retry_after_ms(&self) -> Option<u64> {
     match self {
       Error::Upstream { retry_after_ms, .. } => *retry_after_ms,
+      Error::PoolCoolingDown { retry_after_ms, .. } => Some(*retry_after_ms),
       _ => None,
     }
   }
