@@ -154,7 +154,7 @@ async fn command(
     Ok(value) => ToolOutcome::Success(value.clone()),
     Err(error) => ToolOutcome::Failed(error.to_string()),
   };
-  let outcome = super::env_aliases::shorten_outcome(&slot, outcome).await;
+  let outcome = super::env_aliases::shorten_outcome(&slot.aliases, &slot.management, outcome).await;
   trace.finish(&outcome).await?;
   match result {
     Ok(value) => Ok(match outcome {

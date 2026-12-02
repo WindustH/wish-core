@@ -139,7 +139,9 @@ impl SessionTools {
     };
     let mut outcome = self.execute_inner(call, control, publication.clone()).await;
     if let Some(slot) = self.slot.upgrade() {
-      outcome = crate::application::env_aliases::shorten_outcome(&slot, outcome).await;
+      outcome =
+        crate::application::env_aliases::shorten_outcome(&slot.aliases, &slot.management, outcome)
+          .await;
     }
     PublishedOutcome { outcome, publication }
   }
@@ -401,7 +403,8 @@ impl ToolExecutor for SessionTools {
         self.notify_background(output, call.arguments["command"].clone(), epoch).await;
       }
       return if let Some(slot) = self.slot.upgrade() {
-        crate::application::env_aliases::shorten_outcome(&slot, outcome).await
+        crate::application::env_aliases::shorten_outcome(&slot.aliases, &slot.management, outcome)
+          .await
       } else {
         outcome
       };

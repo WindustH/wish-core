@@ -1,7 +1,10 @@
 //! Persistent, session-local names for opaque identifiers. Never recycle an assigned number.
 //! Only these public variables can be expanded by tools and Markdown; process secrets are excluded.
 use super::error::{ApplicationError, blocking};
-use crate::{session::ToolOutcome, storage::blobs};
+use crate::{
+  session::ToolOutcome,
+  storage::{blobs, management::ManagementStore},
+};
 use serde::{Deserialize, Serialize};
 use std::{
   collections::{BTreeMap, HashMap, HashSet},
@@ -481,7 +484,8 @@ fn strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
 }
 
 pub async fn shorten_outcome(
-  slot: &Arc<super::session::SessionSlot>,
+  aliases: &Arc<Aliases>,
+  management: &Arc<ManagementStore>,
   mut outcome: ToolOutcome,
 ) -> ToolOutcome {
   if !matches!(
@@ -495,8 +499,8 @@ pub async fn shorten_outcome(
   ) {
     return outcome;
   }
-  let aliases = slot.aliases.clone();
-  let management = slot.management.clone();
+  let aliases = aliases.clone();
+  let management = management.clone();
   let result = blocking(move || {
     match &mut outcome {
       ToolOutcome::Report { text, output, .. } => {
