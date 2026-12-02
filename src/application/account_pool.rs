@@ -1,5 +1,4 @@
 //! Shared quota deadlines; session affinity is separate and never changes the order in config.
-use super::provider::Provider;
 use crate::protocol::error::{AccountFailure, Error};
 use crate::utils::time::Timestamp;
 use serde::Serialize;
@@ -118,24 +117,41 @@ impl Affinity {
     self.0.lock().unwrap().insert(key.into(), id.into());
   }
 }
-struct Route<'a> {
+pub(super) struct Route<'a> {
   cooldowns: &'a CooldownTable,
   sticky: &'a Affinity,
   key: String,
   scope: Scope,
   label: &'static str,
 }
-impl Route<'_> {
-  async fn route_accounts<T, F: Future<Output = Result<T, Error>>, S>(
+impl<'a> Route<'a> {
+  pub(super) fn model(
+    cooldowns: &'a CooldownTable,
+    sticky: &'a Affinity,
+    provider_id: &str,
+    bucket: Option<&str>,
+  ) -> Self {
+    Self {
+      scope: bucket.map_or(Scope::Catalog, |s| Scope::Model(s.into())),
+      sticky,
+      cooldowns,
+      key: format!("model:{provider_id}"),
+      label: "provider",
+    }
+  }
+  /// Record a failure while the caller still holds the credential check, when applicable.
+  pub(super) fn cool_down(&self, id: &str, reason: AccountFailure, delay: Option<u64>) {
+    self.cooldowns.mark(id, &self.scope, reason, delay);
+  }
+  pub(super) async fn route_accounts<T, F: Future<Output = Result<T, Error>>, S>(
     &self,
     ids: &[&str],
     pooled: bool,
-    failover_allowed: bool,
     snapshot: impl Fn(usize) -> S,
     mark: impl Fn(usize, S, AccountFailure, Option<u64>),
     mut call: impl FnMut(usize, bool) -> F,
   ) -> Result<T, Error> {
-    if !pooled || !failover_allowed {
+    if !pooled {
       return call(0, false).await;
     }
     if ids.is_empty() {
@@ -184,48 +200,6 @@ impl Route<'_> {
     }
   }
 }
-impl Provider {
-  pub(super) async fn route<T, F: Future<Output = Result<T, Error>>>(
-    &self,
-    model: Option<&str>,
-    sticky: &Affinity,
-    call: impl FnMut(usize, bool) -> F,
-  ) -> Result<T, Error> {
-    let bucket = model.map(|m| {
-      if self.config.protocol == "google_antigravity_generate_content" {
-        crate::protocol::model_list::antigravity::variant(m).map_or(m, |(base, _)| base)
-      } else {
-        m
-      }
-    });
-    let scope = bucket.map_or(Scope::Catalog, |s| Scope::Model(s.into()));
-    let route = Route {
-      scope: scope.clone(),
-      sticky,
-      cooldowns: &self.cooldowns,
-      key: format!("model:{}", self.id),
-      label: "provider",
-    };
-    let ids = self.accounts.iter().map(|s| s.account_id.as_str()).collect::<Vec<_>>();
-    route
-      .route_accounts(
-        &ids,
-        ids.len() > 1,
-        true,
-        |i| self.accounts[i].credentials.read().unwrap().clone(),
-        |i, before, reason, delay| {
-          let current = self.accounts[i].credentials.read().unwrap();
-          if !matches!(reason, AccountFailure::AuthFailed | AccountFailure::RenewalFailed)
-            || *current == before
-          {
-            self.cooldowns.mark(ids[i], &scope, reason, delay);
-          }
-        },
-        call,
-      )
-      .await
-  }
-}
 #[derive(Clone)]
 pub(crate) struct ExtensionPools {
   cooldowns: Arc<CooldownTable>,
@@ -269,7 +243,6 @@ impl ExtensionPools {
       .route_accounts(
         &ids,
         pooled,
-        true,
         |_| (),
         |i, (), reason, delay| {
           let valid = slots[i].1.current.read().unwrap();

@@ -8,6 +8,7 @@ use crate::{
     TokenCountProtocol,
     account_state::AccountStateProtocol,
     endpoint::{AuthScheme, CredentialField, CredentialRenewal, Credentials, Endpoint},
+    error::{AccountFailure, Error},
     model_list::ModelListProtocol,
     upstream_compaction::UpstreamCompactionProtocol,
   },
@@ -16,6 +17,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
   collections::BTreeMap,
+  future::Future,
   sync::{Arc, RwLock},
 };
 use tokio_util::task::TaskTracker;
@@ -27,7 +29,10 @@ pub type Providers = BTreeMap<String, Arc<Provider>>;
 // Keep these defaults in step with the official stable CLI releases. Provider headers can
 // override either value without changing the request-body identity fields.
 /// How Wish names itself to a service that wants a client name.
-use super::identity::{WISH_USER_AGENT, read_secret};
+use super::{
+  account_pool::{Affinity, Route},
+  identity::{WISH_USER_AGENT, read_secret},
+};
 pub(crate) use crate::protocol::endpoint::codex::USER_AGENT as CODEX_USER_AGENT;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -123,6 +128,38 @@ pub struct Provider {
   pub(crate) credentials: Arc<RwLock<Credentials>>,
 }
 impl Provider {
+  pub(super) async fn route<T, F: Future<Output = Result<T, Error>>>(
+    &self,
+    model: Option<&str>,
+    sticky: &Affinity,
+    call: impl FnMut(usize, bool) -> F,
+  ) -> Result<T, Error> {
+    let bucket = model.map(|m| {
+      if self.config.protocol == "google_antigravity_generate_content" {
+        crate::protocol::model_list::antigravity::variant(m).map_or(m, |(base, _)| base)
+      } else {
+        m
+      }
+    });
+    let route = Route::model(&self.cooldowns, sticky, &self.id, bucket);
+    let ids = self.accounts.iter().map(|s| s.account_id.as_str()).collect::<Vec<_>>();
+    route
+      .route_accounts(
+        &ids,
+        ids.len() > 1,
+        |i| self.accounts[i].credentials.read().unwrap().clone(),
+        |i, before, reason, delay| {
+          let current = self.accounts[i].credentials.read().unwrap();
+          if !matches!(reason, AccountFailure::AuthFailed | AccountFailure::RenewalFailed)
+            || *current == before
+          {
+            route.cool_down(ids[i], reason, delay);
+          }
+        },
+        call,
+      )
+      .await
+  }
   pub fn build(
     id: String,
     mut config: ProviderConfig,
