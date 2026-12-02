@@ -141,7 +141,7 @@ async fn command(
 ) -> Result<Value, ApplicationError> {
   let slot = bridge_access::authenticate_session(&app, &id, token).await?;
   if !slot.get_descriptor().tools.shell {
-    return Err(ApplicationError::conflict("shell is disabled for this session"));
+    return Err(ApplicationError::shell_disabled());
   }
   let call = ToolCall {
     call_id: uuid::Uuid::new_v4().to_string(),

@@ -112,7 +112,7 @@ async fn execute_admitted(
   app.lifecycle.require_open()?;
   slot.require_live()?;
   if !slot.get_descriptor().tools.shell && (!user_request || request.launches()) {
-    return Err(ApplicationError::conflict("shell is disabled for this session"));
+    return Err(ApplicationError::shell_disabled());
   }
   let shell = slot.tools.task_manager().await?;
   let epoch = slot.get_schedule_epoch();

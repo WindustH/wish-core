@@ -23,7 +23,7 @@ pub async fn execute(
   let admission = writes.then(|| slot.admit()).transpose()?;
   slot.require_live()?;
   if writes && !slot.get_descriptor().tools.shell {
-    return Err(ApplicationError::conflict("shell is disabled for this session"));
+    return Err(ApplicationError::shell_disabled());
   }
   let manager = slot.tools.task_manager().await?;
   let settings = app.config_file.lock().await.config.terminal.clone();
@@ -53,7 +53,7 @@ pub async fn admit_socket_input(
   let slot = app.get_session(id).await?;
   let admission = slot.admit()?;
   if !slot.get_descriptor().tools.shell {
-    return Err(ApplicationError::conflict("shell is disabled for this session"));
+    return Err(ApplicationError::shell_disabled());
   }
   let terminal = slot.tools.task_manager().await?.connected_terminal(terminal_id)?;
   Ok(SocketInput { terminal, _admission: admission })
@@ -68,7 +68,7 @@ pub async fn connect(
   let slot = app.get_session(id).await?;
   slot.require_live()?;
   if !slot.get_descriptor().tools.shell {
-    return Err(ApplicationError::conflict("shell is disabled for this session"));
+    return Err(ApplicationError::shell_disabled());
   }
   Ok(slot.tools.task_manager().await?.connected_terminal(terminal_id)?)
 }

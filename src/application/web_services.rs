@@ -28,7 +28,10 @@ pub async fn check_fetch(app: &App, id: &str) -> Result<Value, ApplicationError>
       Some(id),
     ))
     .await?
-    .map_err(ApplicationError::invalid)?;
+    .map_err(|_| {
+      ApplicationError::invalid("The configured fetch provider could not complete the check")
+        .with_code("fetch.check_failed")
+    })?;
   Ok(json!(page))
 }
 

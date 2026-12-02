@@ -28,7 +28,7 @@ pub async fn management_actor(
   };
   let descriptor = actor.get_descriptor();
   if !descriptor.tools.shell {
-    return Err(ApplicationError::conflict("shell is disabled for this session"));
+    return Err(ApplicationError::shell_disabled());
   }
   if !descriptor.tools.sessions {
     return Err(ApplicationError::conflict(

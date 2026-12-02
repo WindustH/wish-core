@@ -4,6 +4,7 @@ use crate::application::error::ApplicationError;
 use crate::protocol::{
   attempt::Transport,
   endpoint::{Credentials, antigravity},
+  error::Error,
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -16,9 +17,9 @@ pub async fn enroll<T: Transport>(
 ) -> Result<Option<String>, ApplicationError> {
   tokio::select! {
     biased;
-    _ = end.cancelled() => Err(ApplicationError::conflict("Google login was cancelled")),
+    _ = end.cancelled() => Err(ApplicationError::conflict("Google login was cancelled").with_code("login.attempt_replaced")),
     result = tokio::time::timeout(Duration::from_secs(60), provision(transport, credentials)) =>
-      result.unwrap_or_else(|_| Err(ApplicationError::invalid("Google account setup timed out; try signing in again"))),
+      result.unwrap_or_else(|_| Err(enrollment_timeout())),
   }
 }
 
@@ -26,7 +27,7 @@ async fn provision<T: Transport>(
   transport: &T,
   credentials: &Credentials,
 ) -> Result<Option<String>, ApplicationError> {
-  let loaded = antigravity::load(transport, credentials).await?;
+  let loaded = antigravity::load(transport, credentials).await.map_err(enrollment_failed)?;
   let configured = credentials.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
   if let Some(project) = antigravity::project(&loaded) {
     return Ok(Some(project));
@@ -46,7 +47,7 @@ async fn provision<T: Transport>(
   if tier.is_none()
     && loaded.get("ineligibleTiers").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
   {
-    return Err(enrollment_error(&loaded));
+    return Err(ineligible());
   }
   let tier_id =
     tier.and_then(|tier| tier["id"].as_str()).filter(|id| !id.is_empty()).unwrap_or("free-tier");
@@ -55,9 +56,10 @@ async fn provision<T: Transport>(
   {
     return Err(ApplicationError::invalid(
       "Google requires your own Cloud project for this tier; enter its project ID in the account's project field and sign in again",
-    ));
+    ).with_code("login.project_required"));
   }
-  let mut reply = antigravity::onboard(transport, credentials, tier_id).await?;
+  let mut reply =
+    antigravity::onboard(transport, credentials, tier_id).await.map_err(enrollment_failed)?;
   let name = reply.get("name").and_then(Value::as_str).map(str::to_owned);
   for attempt in 0..=20 {
     if reply["done"] == true {
@@ -66,11 +68,11 @@ async fn provision<T: Transport>(
       }
       // Refresh account state after enrollment, as agy does. A successful operation
       // with no project is normal: credentials and subsequent requests remain usable.
-      let reloaded = antigravity::load(transport, credentials).await?;
+      let reloaded = antigravity::load(transport, credentials).await.map_err(enrollment_failed)?;
       if reloaded.get("currentTier").is_none_or(|tier| !tier.is_object())
         && reloaded.get("ineligibleTiers").and_then(Value::as_array).is_some_and(|v| !v.is_empty())
       {
-        return Err(enrollment_error(&reloaded));
+        return Err(ineligible());
       }
       return Ok(antigravity::project(&reloaded).or_else(|| configured.map(str::to_owned)));
     }
@@ -78,31 +80,31 @@ async fn provision<T: Transport>(
       break;
     }
     let name = name.as_deref().filter(|name| !name.is_empty()).ok_or_else(|| {
-      ApplicationError::invalid("Google account setup returned neither a completed operation nor an operation name; try signing in again")
+      ApplicationError::invalid("Google account setup returned neither a completed operation nor an operation name; try signing in again").with_code("login.enrollment_failed")
     })?;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    reply = antigravity::operation(transport, credentials, name).await?;
+    reply =
+      antigravity::operation(transport, credentials, name).await.map_err(enrollment_failed)?;
   }
-  Err(ApplicationError::invalid("Google account setup did not finish; try signing in again"))
+  Err(enrollment_timeout())
 }
 
-fn enrollment_error(body: &Value) -> ApplicationError {
-  let reasons: Vec<_> = body
-    .get("ineligibleTiers")
-    .and_then(Value::as_array)
-    .into_iter()
-    .flatten()
-    .filter_map(|tier| tier.get("reasonMessage").and_then(Value::as_str))
-    .filter(|reason| !reason.trim().is_empty())
-    .take(3)
-    .map(|reason| reason.chars().take(300).collect::<String>())
-    .collect();
-  let detail = if reasons.is_empty() {
-    "This account is not eligible for Antigravity; check its access in Antigravity".to_owned()
-  } else {
-    reasons.join("; ")
-  };
-  ApplicationError::invalid(format!(
-    "Google authorization succeeded, but account setup failed. {detail}"
-  ))
+fn enrollment_timeout() -> ApplicationError {
+  ApplicationError::invalid("Google account setup timed out; try signing in again")
+    .with_code("login.enrollment_timeout")
+}
+
+fn ineligible() -> ApplicationError {
+  ApplicationError::invalid(
+    "This account is not eligible for Antigravity; check its access in Antigravity",
+  )
+  .with_code("login.account_ineligible")
+}
+
+fn enrollment_failed(error: Error) -> ApplicationError {
+  // Reclassify at the local enrollment boundary, not by inspecting the vendor body.
+  // Keep the original status and allowlisted transport metadata.
+  ApplicationError::from(error)
+    .with_code("login.enrollment_failed")
+    .with_message("Google account setup could not be completed; try signing in again")
 }

@@ -86,9 +86,13 @@ impl ApplicationError {
       (ErrorKind::Internal, "archive.export_too_large") => "Export exceeds 4 GiB",
       (ErrorKind::Internal, _) => "Internal server error",
       (_, "upstream.request_invalid") => "The request does not match the upstream protocol",
-      (_, "mcp.connect_failed" | "account.pool_cooling_down" | "search.searxng_forbidden") => {
-        &self.message
-      }
+      (
+        _,
+        "mcp.connect_failed"
+        | "account.pool_cooling_down"
+        | "search.searxng_forbidden"
+        | "login.enrollment_failed",
+      ) => &self.message,
       (ErrorKind::Upstream, _) => "The upstream service could not complete the request",
       _ => &self.message,
     }
@@ -120,6 +124,12 @@ impl ApplicationError {
   }
   pub fn conflict(message: impl Into<String>) -> Self {
     Self { code: None, kind: ErrorKind::Conflict, message: message.into(), details: None }
+  }
+  pub(super) fn shell_disabled() -> Self {
+    Self::conflict("shell is disabled for this session").with_code("shell.disabled")
+  }
+  pub(super) fn shell_start_failed() -> Self {
+    Self::invalid("Could not initialize the session shell").with_code("shell.start_failed")
   }
   pub(super) fn tree_changed() -> Self {
     crate::storage::repository_error::RepositoryError::SessionTreeChanged.into()

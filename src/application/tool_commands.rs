@@ -18,7 +18,7 @@ pub async fn execute(
   app.lifecycle.require_open()?;
   let switches = slot.get_descriptor().tools;
   if !switches.shell {
-    return Err(ApplicationError::conflict("shell is disabled for this session"));
+    return Err(ApplicationError::shell_disabled());
   }
   use crate::capability::Capability;
   let capability = Capability::from_command(&name)

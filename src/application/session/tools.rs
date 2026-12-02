@@ -174,7 +174,7 @@ impl SessionTools {
       .tasks
       .get_or_try_init(|| crate::task::TaskManager::new(self.shell_config.clone()))
       .await
-      .map_err(|error| ApplicationError::invalid(format!("could not open tasks: {error}")))
+      .map_err(|_| ApplicationError::shell_start_failed())
   }
   /// Applies the session's switches, starting the shell tool the first time it is on.
   pub async fn switch(&self, switches: ToolSwitches) -> Result<(), ApplicationError> {
@@ -183,9 +183,7 @@ impl SessionTools {
         .tasks
         .get_or_try_init(|| crate::task::TaskManager::new(self.shell_config.clone()))
         .await
-        .map_err(|error| {
-          ApplicationError::invalid(format!("could not start the shell: {error}"))
-        })?;
+        .map_err(|_| ApplicationError::shell_start_failed())?;
     }
     self.browser.set_enabled(switches.browser).await;
     self.history_on.store(switches.history_search, Ordering::Release);
