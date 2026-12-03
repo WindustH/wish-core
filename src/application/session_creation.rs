@@ -25,12 +25,13 @@ impl App {
     source: Option<Arc<SessionSlot>>,
   ) -> Result<Arc<SessionSlot>, ApplicationError> {
     self.lifecycle.require_open()?;
-    if input.custom_instructions.as_ref().is_some_and(|text| text.len() > MAX_CUSTOM_INSTRUCTIONS) {
+    let custom_instructions = std::mem::take(&mut input.custom_instructions).take_text()?;
+    if custom_instructions.as_ref().is_some_and(|text| text.len() > MAX_CUSTOM_INSTRUCTIONS) {
       return Err(ApplicationError::invalid("custom instructions exceed 64 KiB"));
     }
-    let settings_digest = (input.first_input.is_some() && input.custom_instructions.is_some())
-      .then(|| {
-        let settings = json!({"instructions":input.custom_instructions,"name":input.name,
+    let settings_digest =
+      (input.first_input.is_some() && custom_instructions.is_some()).then(|| {
+        let settings = json!({"instructions":custom_instructions,"name":input.name,
         "provider":input.provider,"config":input.config,"cwd":input.cwd,"folder":input.folder,
         "tools":input.tools,"metadata":input.metadata,"initial_messages":input.initial_messages});
         crate::storage::blobs::blob_id(settings.to_string().as_bytes())
@@ -110,7 +111,7 @@ impl App {
     // MCP allowed. Web search stays off while no search provider could answer it.
     // Delivery defaults are copied once. Existing descriptors never follow global changes.
     let delivery_defaults = self.config_file.lock().await.config.defaults.tools;
-    let baseline = if input.custom_instructions.is_some() {
+    let baseline = if custom_instructions.is_some() {
       delivery_defaults
     } else {
       ToolSwitches {
@@ -188,7 +189,7 @@ impl App {
     let start_run = first_message.is_some();
     // New explicit requests own only the new slot. Old clients retain their original initial
     // messages; a legacy metadata hint is enough to safely *refuse* replacement, never to claim it.
-    let custom = if let Some(text) = input.custom_instructions.take() {
+    let custom = if let Some(text) = custom_instructions {
       CustomInstructions::Text(text)
     } else if input.inherited_legacy_instructions || legacy_metadata(&input.metadata)
       || input.initial_messages.iter().any(|message| matches!(message, crate::protocol::Message::System { metadata, .. } if metadata["source"] == "instructions_changed"))

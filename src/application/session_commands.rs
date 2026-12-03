@@ -199,7 +199,7 @@ pub async fn fork(app: Arc<App>, id: String) -> Result<Value, ApplicationError> 
   }
   let input = CreateSession {
     first_input: None,
-    custom_instructions: session.custom_instructions().map(str::to_owned),
+    custom_instructions: session.custom_instructions().map(str::to_owned).into(),
     inherited_legacy_instructions: session.custom_instructions().is_none(),
     created_by: None,
     parent_id: None,

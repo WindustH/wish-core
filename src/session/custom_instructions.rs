@@ -1,6 +1,8 @@
 //! The custom system instruction is an engine-owned slot, not a mutable history entry or
 //! user-writable metadata. Its projection is applied afresh when building a request.
-use super::{EntryId, Session, SessionError, SessionEvent, persistence::SessionTransaction};
+use super::{
+  Entry, EntryId, EntryOrigin, Session, SessionError, SessionEvent, persistence::SessionTransaction,
+};
 use crate::protocol::{ContentBlock, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -48,17 +50,34 @@ pub(crate) fn legacy_metadata(metadata: &Value) -> bool {
   metadata.get("agent_custom").is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
 }
 
-fn possible_legacy_segment(message: &Message) -> bool {
-  let Message::System { metadata, content } = message else { return false };
+fn possible_legacy_segment(entry: &Entry) -> bool {
+  let Message::System { metadata, content } = &entry.message else { return false };
   let Some(ContentBlock::Text { text }) = content.first() else { return true };
   // No legacy custom source is trusted as ownership. These well-known generated shapes are
   // not candidates for the unmarked old Web/peer custom System, or the queued peer change.
   // An arbitrary unmarked System is conservatively ambiguous, regardless of textual equality.
-  !(content.len() == 1 && match metadata["source"].as_str() {
+  if content.len() != 1 {
+    return true;
+  }
+  if entry.origin == EntryOrigin::Input {
+    let next = &metadata["next_generation_instruction"];
+    if matches!(next["source"].as_str(), Some("wish_environment" | "wish_agent_instructions"))
+      && next["text"].as_str().is_some_and(|replacement| {
+        (replacement.starts_with("# Execution environment\nShell type:")
+          && text.ends_with(replacement))
+          || (replacement.starts_with("You are the agent operating this session.")
+            && text.starts_with("Tool availability changed. Follow these settings"))
+      })
+    {
+      return false;
+    }
+  }
+  !match metadata["source"].as_str() {
     Some("wish_agent_instructions") => text.starts_with("You are the agent operating this session. Use the provided tools to complete the user's task."),
-    Some("wish_environment") => text.starts_with("# Execution environment\nShell type:"),
+    Some("wish_environment") => text.starts_with("# Execution environment\nShell type:")
+      || (entry.origin == EntryOrigin::Context && text == super::restore::RESTORED_ENVIRONMENT_NOTICE),
     _ => false,
-  })
+  }
 }
 
 impl SessionTransaction<'_, '_> {
@@ -71,7 +90,7 @@ impl SessionTransaction<'_, '_> {
     loop {
       let page = self.store.read_page::<EntryId>(&list, at, 64)?;
       for id in page.items {
-        if possible_legacy_segment(&self.load_entry(*id)?.message) {
+        if possible_legacy_segment(self.load_entry(*id)?.as_ref()) {
           return Ok(true);
         }
       }

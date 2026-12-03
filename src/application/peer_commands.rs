@@ -208,7 +208,7 @@ pub(super) async fn create_inner(
   let slot = app
     .create_session(CreateSession {
       first_input: None,
-      custom_instructions: Some(input.instructions.unwrap_or_default()),
+      custom_instructions: Some(input.instructions.unwrap_or_default()).into(),
       inherited_legacy_instructions: false,
       created_by: Some(mine.id.clone()),
       parent_id: (!input.top_level).then(|| mine.id.clone()),

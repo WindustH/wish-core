@@ -444,15 +444,20 @@ fn settle(
   Ok(result)
 }
 
+pub(super) const RESTORED_ENVIRONMENT_NOTICE: &str = "This session was restored. Its historical shell, working directory and external links were not reactivated. Use only explicitly configured current resources.";
+
 fn safe_context(tx: &mut SessionTransaction<'_, '_>) -> Result<(), SessionError> {
   let active = tx.load_generation(tx.record.active)?;
   let mut standby = tx.load_generation(tx.record.standby)?;
   let context = tx.store.read_from::<EntryId>(&active.entries, 0)?;
   let list = tx.allocate_list::<EntryId>()?;
-  let notice=tx.store_entry(Message::System {
-    metadata:json!({"source":"wish_environment"}),
-    content:vec![ContentBlock::Text {text:"This session was restored. Its historical shell, working directory and external links were not reactivated. Use only explicitly configured current resources.".into()}],
-  },EntryOrigin::Context)?;
+  let notice = tx.store_entry(
+    Message::System {
+      metadata: json!({"source":"wish_environment"}),
+      content: vec![ContentBlock::Text { text: RESTORED_ENVIRONMENT_NOTICE.into() }],
+    },
+    EntryOrigin::Context,
+  )?;
   let mut ids = vec![notice];
   let mut cursor = u64::from(active.compaction_cursor > 0);
   for (index, id) in context.into_iter().enumerate() {

@@ -90,8 +90,8 @@ impl Descriptor {
 pub struct CreateSession {
   #[serde(default)]
   pub first_input: Option<super::input::InitialInput>,
-  #[serde(default, deserialize_with = "non_null_instruction")]
-  pub custom_instructions: Option<String>,
+  #[serde(default)]
+  pub custom_instructions: CreateInstruction,
   #[serde(skip)]
   pub inherited_legacy_instructions: bool,
   /// The session making this one through `wish session`, which may then configure and delete it.
@@ -122,10 +122,36 @@ pub struct CreateSession {
   pub folder: Option<String>,
 }
 
-fn non_null_instruction<'de, D: serde::Deserializer<'de>>(
-  value: D,
-) -> Result<Option<String>, D::Error> {
-  String::deserialize(value).map(Some)
+/// Distinguish omitted from malformed. Validate at the application boundary so null is a
+/// typed 400 without changing the existing extractor contract for other create fields.
+#[derive(Default)]
+pub enum CreateInstruction {
+  #[default]
+  Omitted,
+  Text(String),
+  Invalid,
+}
+impl<'de> Deserialize<'de> for CreateInstruction {
+  fn deserialize<D: serde::Deserializer<'de>>(value: D) -> Result<Self, D::Error> {
+    Ok(match Value::deserialize(value)? {
+      Value::String(text) => Self::Text(text),
+      _ => Self::Invalid,
+    })
+  }
+}
+impl From<Option<String>> for CreateInstruction {
+  fn from(text: Option<String>) -> Self {
+    text.map_or(Self::Omitted, Self::Text)
+  }
+}
+impl CreateInstruction {
+  pub(super) fn take_text(self) -> Result<Option<String>, ApplicationError> {
+    match self {
+      Self::Omitted => Ok(None),
+      Self::Text(text) => Ok(Some(text)),
+      Self::Invalid => Err(ApplicationError::invalid("custom_instructions must be a string")),
+    }
+  }
 }
 
 pub struct SessionSlot {
