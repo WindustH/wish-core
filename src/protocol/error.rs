@@ -1,5 +1,7 @@
 //! Errors, and the one place that decides whether they are worth retry.
 
+pub(crate) mod mcp_read;
+
 /// Everything that can go wrong on the way to a reply, divided by where it came from: `Build` is a
 /// request this crate refuses to render, `Unsupported` is a feature the protocol it was asked of
 /// does not carry, `Malformed` is an upstream payload that does not fit its wire, `Upstream` is a
@@ -31,6 +33,13 @@ pub enum Error {
   /// framing or crossed a byte ceiling before it could be read.
   #[error("malformed upstream payload: {0}")]
   Malformed(String),
+  /// A fixed, safe diagnostic for the bounded Coding Plan MCP read protocol.
+  #[error("{0}")]
+  McpRead(mcp_read::Diagnostic),
+  /// An HTTP refusal after submitting `tools/call`. Preserve the normalized status and
+  /// cooldown, but never send the tool again on a different account.
+  #[error("upstream error: {}", mcp_read::http_message(*status))]
+  McpCallHttp { status: u16, retry_after_ms: Option<u64> },
   /// The service reported a failure, either with an HTTP status of its own or from inside a `2xx`
   /// body or stream event.
   #[error("{}", match code {
@@ -93,15 +102,17 @@ impl Error {
       Self::Upstream { code: Some(c), .. } if c == "rate_limit_exceeded" => {
         Some(AccountFailure::RateLimited)
       }
-      Self::Upstream { status: Some(429), .. } => Some(AccountFailure::RateLimited),
+      Self::Upstream { status: Some(429), .. } | Self::McpCallHttp { status: 429, .. } => {
+        Some(AccountFailure::RateLimited)
+      }
       Self::Upstream { code, .. }
         if matches!(code.as_deref(), Some("UNAUTHENTICATED" | "PERMISSION_DENIED")) =>
       {
         Some(AccountFailure::AuthFailed)
       }
-      Self::Upstream { status: Some(401 | 403), .. } | Self::SearchJsonForbidden => {
-        Some(AccountFailure::AuthFailed)
-      }
+      Self::Upstream { status: Some(401 | 403), .. }
+      | Self::McpCallHttp { status: 401 | 403, .. }
+      | Self::SearchJsonForbidden => Some(AccountFailure::AuthFailed),
       _ => None,
     }
   }
@@ -164,9 +175,12 @@ impl Error {
   #[must_use]
   pub fn is_retryable(&self) -> bool {
     match self {
-      Error::Build(_) | Error::Unsupported { .. } | Error::Malformed(_) | Error::Renewal { .. } => {
-        false
-      }
+      Error::Build(_)
+      | Error::Unsupported { .. }
+      | Error::Malformed(_)
+      | Error::McpRead(_)
+      | Error::McpCallHttp { .. }
+      | Error::Renewal { .. } => false,
       Error::Transport(failure) => failure.retryable,
       Error::Upstream { status: Some(status), .. } => {
         *status == 429 || (500..=599).contains(status)
@@ -181,7 +195,9 @@ impl Error {
   #[must_use]
   pub fn get_retry_after_ms(&self) -> Option<u64> {
     match self {
-      Error::Upstream { retry_after_ms, .. } => *retry_after_ms,
+      Error::Upstream { retry_after_ms, .. } | Error::McpCallHttp { retry_after_ms, .. } => {
+        *retry_after_ms
+      }
       Error::PoolCoolingDown { retry_after_ms, .. } => Some(*retry_after_ms),
       _ => None,
     }

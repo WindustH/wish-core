@@ -13,6 +13,7 @@ use crate::{
   protocol::{
     attempt::Limits,
     endpoint::{AuthScheme, Endpoint},
+    error::{Error, mcp_read::Diagnostic},
   },
   transport::ReqwestTransport,
 };
@@ -127,6 +128,22 @@ pub struct FetchHub {
   pub(super) pools: crate::application::account_pool::ExtensionPools,
   state: RwLock<Arc<State>>,
 }
+// Keep the runtime tool's existing string errors while letting Check expose only typed metadata.
+struct FetchFailure {
+  message: String,
+  mcp_read: Option<Diagnostic>,
+}
+impl From<String> for FetchFailure {
+  fn from(message: String) -> Self {
+    Self { message, mcp_read: None }
+  }
+}
+impl From<&str> for FetchFailure {
+  fn from(message: &str) -> Self {
+    message.to_owned().into()
+  }
+}
+
 impl FetchHub {
   pub fn new(
     config: FetchConfig,
@@ -257,6 +274,43 @@ impl FetchHub {
     observer: Option<RetryObserver>,
     only: Option<&str>,
   ) -> Result<FetchPage, String> {
+    self
+      .fetch_with_budget(url, refresh, conversation, accounts, observer, only)
+      .await
+      .map_err(|error| error.message)
+  }
+  pub(super) async fn check(
+    &self,
+    id: &str,
+    accounts: &AccountRegistry,
+  ) -> Result<FetchPage, ApplicationError> {
+    self
+      .fetch_with_budget(
+        "https://example.com",
+        false,
+        &uuid::Uuid::new_v4().to_string(),
+        accounts,
+        None,
+        Some(id),
+      )
+      .await
+      .map_err(|failure| {
+        let mut error =
+          ApplicationError::invalid("The configured fetch provider could not complete the check")
+            .with_code("fetch.check_failed");
+        error.details = failure.mcp_read.map(|diagnostic| json!({"mcp_read":diagnostic}));
+        error
+      })
+  }
+  async fn fetch_with_budget(
+    &self,
+    url: &str,
+    refresh: bool,
+    conversation: &str,
+    accounts: &AccountRegistry,
+    observer: Option<RetryObserver>,
+    only: Option<&str>,
+  ) -> Result<FetchPage, FetchFailure> {
     crate::extensions::shared::read_budget::run(self.fetch_inner(
       url,
       refresh,
@@ -275,7 +329,7 @@ impl FetchHub {
     accounts: &AccountRegistry,
     observer: Option<RetryObserver>,
     only: Option<&str>,
-  ) -> Result<FetchPage, String> {
+  ) -> Result<FetchPage, FetchFailure> {
     let parsed = reqwest::Url::parse(url).map_err(|_| "invalid URL")?;
     if !matches!(parsed.scheme(), "http" | "https")
       || parsed.host_str().is_none()
@@ -287,15 +341,16 @@ impl FetchHub {
     let state = self.state.read().unwrap().clone();
     if let Some(id) = only {
       match state.providers.get(id) {
-        None => return Err(format!("unknown fetch provider `{id}`")),
+        None => return Err(format!("unknown fetch provider `{id}`").into()),
         Some(provider) if !provider.config.enabled => {
-          return Err(format!("fetch provider `{id}` is disabled"));
+          return Err(format!("fetch provider `{id}` is disabled").into());
         }
         _ => {}
       }
     }
     let order = only.map(|id| vec![id.to_owned()]).unwrap_or_else(|| state.order.clone());
     let mut failures = Vec::new();
+    let mut mcp_read = None;
     for id in order {
       let Some(service) = state.providers.get(&id).filter(|p| p.config.enabled) else { continue };
       match self
@@ -322,16 +377,24 @@ impl FetchHub {
           });
         }
         Ok(_) => failures.push(format!("{id}: empty page")),
-        Err(error) => failures.push(format!("{id}: {error}")),
+        Err(error) => {
+          if let Error::McpRead(diagnostic) = &error {
+            mcp_read = Some(*diagnostic);
+          }
+          failures.push(format!("{id}: {error}"));
+        }
       }
       if service.coding_plan() {
         break;
       }
     }
-    Err(if failures.is_empty() {
-      "no enabled web fetch provider".into()
-    } else {
-      failures.join("; ")
+    Err(FetchFailure {
+      message: if failures.is_empty() {
+        "no enabled web fetch provider".into()
+      } else {
+        failures.join("; ")
+      },
+      mcp_read,
     })
   }
 }

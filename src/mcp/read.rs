@@ -3,7 +3,10 @@
 use crate::{
   protocol::{
     attempt::parse_retry_after,
-    error::{Error, TransportFailure},
+    error::{
+      Error, TransportFailure,
+      mcp_read::{Diagnostic, Reason, Stage, http_message},
+    },
   },
   transport::{Proxy, apply_proxy, pooled_client_builder},
 };
@@ -12,7 +15,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AF
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const MAX_WIRE: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_WIRE: usize = 8 * 1024 * 1024;
 const SESSION: &str = "mcp-session-id";
 const VERSION: &str = "mcp-protocol-version";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -23,24 +26,20 @@ pub(crate) struct Client {
   timeout: Duration,
 }
 
-fn malformed() -> Error {
-  Error::Malformed("Coding Plan MCP returned an invalid or unsupported reply".into())
+/// Exact tool names and version rules for a fixed read endpoint, chosen by its adapter.
+pub(crate) struct Tool {
+  pub(crate) names: &'static [&'static str],
+  pub(crate) allow_2024_11_05: bool,
+}
+
+fn malformed(stage: Stage, reason: Reason) -> Error {
+  Error::McpRead(Diagnostic::new(stage, reason))
 }
 fn network(message: &str) -> Error {
   Error::Transport(TransportFailure { retryable: false, message: message.into() })
 }
 fn timeout() -> Error {
   network("Coding Plan MCP request timed out; no call was retried")
-}
-fn http_error(status: u16, retry_after: Option<u64>) -> Error {
-  let message = match status {
-    300..=399 => "Coding Plan MCP redirects are refused",
-    401 => "Coding Plan MCP authentication was refused; check the selected account",
-    403 => "Coding Plan MCP access was denied; check permissions on the selected account",
-    429 => "Coding Plan MCP usage is limited; check the plan quota or try later",
-    _ => "Coding Plan MCP HTTP request failed",
-  };
-  Error::from_http(status, None, message.into()).with_retry_after(retry_after)
 }
 
 /// Errors may contain credentials, query text or arbitrary provider prose. Only normalized
@@ -104,7 +103,7 @@ impl Client {
     &self,
     endpoint: &'static str,
     key: &str,
-    name: &'static str,
+    tool: Tool,
     arguments: impl FnOnce(&Value) -> Result<Value, Error>,
   ) -> Result<Value, Error> {
     let mut authorization = HeaderValue::from_str(&format!("Bearer {key}"))
@@ -116,7 +115,7 @@ impl Client {
     let endpoint = &fixture;
     let mut exchange =
       Exchange { http: &self.http, endpoint, authorization, session: None, version: None };
-    tokio::time::timeout(self.timeout, exchange.run(name, arguments))
+    tokio::time::timeout(self.timeout, exchange.run(tool, arguments))
       .await
       .map_err(|_| timeout())?
   }
@@ -124,13 +123,13 @@ impl Client {
 impl Exchange<'_> {
   async fn run(
     &mut self,
-    name: &str,
+    tool: Tool,
     arguments: impl FnOnce(&Value) -> Result<Value, Error>,
   ) -> Result<Value, Error> {
     let init = self
       .post(
         Some(1),
-        "initialize",
+        Stage::Initialize,
         json!({
           "protocolVersion":"2025-03-26","capabilities":{},
           "clientInfo":{"name":"wish","version":env!("CARGO_PKG_VERSION")},
@@ -138,26 +137,33 @@ impl Exchange<'_> {
       )
       .await?;
     self.version = Some(match init["protocolVersion"].as_str() {
+      Some("2024-11-05") if tool.allow_2024_11_05 => "2024-11-05",
       Some("2025-03-26") => "2025-03-26",
       Some("2025-06-18") => "2025-06-18",
       Some("2025-11-25") => "2025-11-25",
-      _ => return Err(malformed()),
+      _ => return Err(malformed(Stage::Initialize, Reason::ProtocolVersion)),
     });
     if !init["capabilities"]["tools"].is_object() {
-      return Err(malformed());
+      return Err(malformed(Stage::Initialize, Reason::ToolsCapability));
     }
-    self.post(None, "notifications/initialized", Value::Null).await?;
+    self.post(None, Stage::InitializedNotification, Value::Null).await?;
     let mut cursor = None::<String>;
-    let mut schemas = Vec::new();
+    let mut selected = None;
     for id in 2..=5 {
       let params = cursor.as_ref().map_or_else(|| json!({}), |c| json!({"cursor":c}));
-      let list = self.post(Some(id), "tools/list", params).await?;
-      for tool in list["tools"].as_array().ok_or_else(malformed)? {
-        if tool["name"] == name {
-          if tool.get("outputSchema").is_some_and(|schema| schema["type"] != "object") {
-            return Err(malformed());
+      let list = self.post(Some(id), Stage::ToolsList, params).await?;
+      for entry in
+        list["tools"].as_array().ok_or_else(|| malformed(Stage::ToolsList, Reason::ListShape))?
+      {
+        if let Some(name) = tool.names.iter().copied().find(|&name| entry["name"] == name) {
+          if selected.is_some() {
+            return Err(malformed(Stage::ToolsList, Reason::ToolDuplicate));
           }
-          schemas.push(tool["inputSchema"].clone());
+          selected = Some((
+            name,
+            entry["inputSchema"].clone(),
+            entry.get("outputSchema").is_none_or(|s| s["type"] == "object"),
+          ));
         }
       }
       match list.get("nextCursor") {
@@ -167,17 +173,27 @@ impl Exchange<'_> {
         {
           cursor = Some(next.clone())
         }
-        _ => return Err(malformed()),
+        _ => return Err(malformed(Stage::ToolsList, Reason::ListCursor)),
       }
     }
-    let [schema] = schemas.as_slice() else {
-      return Err(malformed());
-    };
-    let args = arguments(schema)?;
-    self.post(Some(6), "tools/call", json!({"name":name,"arguments":args})).await
+    let (name, schema, output_ok) =
+      selected.ok_or_else(|| malformed(Stage::ToolsList, Reason::ToolNotFound))?;
+    if !output_ok {
+      return Err(malformed(Stage::ToolsList, Reason::OutputSchema));
+    }
+    let args = arguments(&schema)?;
+    self.post(Some(6), Stage::ToolsCall, json!({"name":name,"arguments":args})).await
   }
 
-  async fn post(&mut self, id: Option<u64>, method: &str, params: Value) -> Result<Value, Error> {
+  async fn post(&mut self, id: Option<u64>, stage: Stage, params: Value) -> Result<Value, Error> {
+    let method = match stage {
+      Stage::Initialize => "initialize",
+      Stage::InitializedNotification => "notifications/initialized",
+      Stage::ToolsList => "tools/list",
+      Stage::ToolsCall => "tools/call",
+      Stage::ResultDecode | Stage::ResultValidate => unreachable!("not an MCP request stage"),
+    };
+    let bad = |reason| malformed(stage, reason);
     let mut message = json!({"jsonrpc":"2.0","method":method});
     if let Some(id) = id {
       message["id"] = json!(id);
@@ -212,16 +228,22 @@ impl Exchange<'_> {
         .get(RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_retry_after);
-      return Err(http_error(status.as_u16(), retry_after));
+      let status = status.as_u16();
+      if stage == Stage::ToolsCall {
+        return Err(Error::McpCallHttp { status, retry_after_ms: retry_after });
+      }
+      return Err(
+        Error::from_http(status, None, http_message(status).into()).with_retry_after(retry_after),
+      );
     }
     if let Some(session) = response.headers().get(SESSION) {
       if session.is_empty()
         || session.len() > 1024
         || self.session.as_ref().is_some_and(|id| id != session)
       {
-        return Err(malformed());
+        return Err(bad(Reason::SessionMetadata));
       }
-      if method == "initialize" {
+      if stage == Stage::Initialize {
         let mut session = session.clone();
         session.set_sensitive(true);
         self.session = Some(session);
@@ -245,27 +267,40 @@ impl Exchange<'_> {
         let chunk = chunk.map_err(std::io::Error::other)?;
         seen = seen.saturating_add(chunk.len());
         if seen > MAX_WIRE {
-          return Err(std::io::Error::other("MCP reply too large"));
+          return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
         }
         Ok(chunk)
       });
       let mut events = sse_stream::SseStream::from_bytes_stream(chunks);
       while let Some(event) = events.next().await {
-        let event = event.map_err(|_| malformed())?;
+        let event = event.map_err(|error| match error {
+          sse_stream::Error::Body(ref inner)
+            if inner
+              .downcast_ref::<std::io::Error>()
+              .is_some_and(|e| e.kind() == std::io::ErrorKind::FileTooLarge) =>
+          {
+            bad(Reason::BodyTooLarge)
+          }
+          _ => bad(Reason::SseFrame),
+        })?;
+        // The fixed POST endpoint never follows the legacy GET/SSE endpoint announcement.
+        if event.event.as_deref() == Some("endpoint") {
+          return Err(bad(Reason::SseFrame));
+        }
         let Some(data) = event.data else { continue };
         if data.trim().is_empty() {
           continue;
         }
         if let Some(result) =
-          rpc(serde_json::from_str(&data).map_err(|_| malformed())?, id, method != "tools/call")?
+          rpc(serde_json::from_str(&data).map_err(|_| bad(Reason::Json))?, id, stage)?
         {
           return Ok(result);
         }
       }
-      return Err(malformed());
+      return Err(bad(Reason::SseMissingReply));
     }
     if !media.eq_ignore_ascii_case("application/json") {
-      return Err(malformed());
+      return Err(bad(Reason::MediaType));
     }
     let mut body = Vec::new();
     let mut chunks = response.bytes_stream();
@@ -273,45 +308,46 @@ impl Exchange<'_> {
       let chunk = chunk
         .map_err(|_| network("Coding Plan MCP response was interrupted; no call was retried"))?;
       if body.len().saturating_add(chunk.len()) > MAX_WIRE {
-        return Err(malformed());
+        return Err(bad(Reason::BodyTooLarge));
       }
       body.extend(chunk);
     }
-    rpc(serde_json::from_slice(&body).map_err(|_| malformed())?, id, method != "tools/call")?
-      .ok_or_else(malformed)
+    rpc(serde_json::from_slice(&body).map_err(|_| bad(Reason::Json))?, id, stage)?
+      .ok_or_else(|| bad(Reason::RpcEnvelope))
   }
 }
-fn rpc(mut value: Value, id: u64, before_call: bool) -> Result<Option<Value>, Error> {
+fn rpc(mut value: Value, id: u64, stage: Stage) -> Result<Option<Value>, Error> {
   if value["jsonrpc"] != "2.0" {
-    return Err(malformed());
+    return Err(malformed(stage, Reason::RpcVersion));
   }
   if value.get("id").is_none() && value["method"].is_string() {
     return Ok(None);
   }
   if value["id"].as_u64() != Some(id) {
-    return Err(malformed());
+    return Err(malformed(stage, Reason::RpcId));
   }
   match (value.get("result").is_some(), value.get("error")) {
     (true, None) => Ok(Some(value["result"].take())),
-    (false, Some(error)) => Err(refused(error, before_call)),
-    _ => Err(malformed()),
+    (false, Some(error)) => Err(refused(error, stage != Stage::ToolsCall)),
+    _ => Err(malformed(stage, Reason::RpcEnvelope)),
   }
 }
 
 // Compiled out entirely in production. Even in this test build only raw loopback IPs are allowed.
 #[cfg(feature = "mcp-read-test-fixtures")]
 fn fixture_endpoint(endpoint: &str) -> Result<String, Error> {
-  let production = reqwest::Url::parse(endpoint).map_err(|_| malformed())?;
+  let bad = || Error::Build("invalid MCP test endpoint".into());
+  let production = reqwest::Url::parse(endpoint).map_err(|_| bad())?;
   const CN: &str = "WISH_TEST_MCP_READ_CN_LOOPBACK";
   const GLOBAL: &str = "WISH_TEST_MCP_READ_GLOBAL_LOOPBACK";
   let (env, peer) = match production.host_str() {
     Some("open.bigmodel.cn") => (CN, GLOBAL),
     Some("api.z.ai") => (GLOBAL, CN),
-    _ => return Err(malformed()),
+    _ => return Err(bad()),
   };
   let origin = std::env::var(env)
     .map_err(|_| Error::Build("regional MCP test origin is required in fixture builds".into()))?;
-  let mut origin = reqwest::Url::parse(&origin).map_err(|_| malformed())?;
+  let mut origin = reqwest::Url::parse(&origin).map_err(|_| bad())?;
   if origin.scheme() != "http"
     || origin.host_str() != Some("127.0.0.1")
     || origin.port().is_none()

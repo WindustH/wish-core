@@ -17,21 +17,7 @@ pub fn fetch_status(app: &App) -> Value {
 pub async fn check_fetch(app: &App, id: &str) -> Result<Value, ApplicationError> {
   app.lifecycle.require_open()?;
   let accounts = app.get_service_accounts();
-  let page = app
-    .lifecycle
-    .until_shutdown(app.fetch.fetch(
-      "https://example.com",
-      false,
-      &uuid::Uuid::new_v4().to_string(),
-      &accounts,
-      None,
-      Some(id),
-    ))
-    .await?
-    .map_err(|_| {
-      ApplicationError::invalid("The configured fetch provider could not complete the check")
-        .with_code("fetch.check_failed")
-    })?;
+  let page = app.lifecycle.until_shutdown(app.fetch.check(id, &accounts)).await??;
   Ok(json!(page))
 }
 

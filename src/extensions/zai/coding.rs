@@ -1,8 +1,11 @@
 //! The two Coding Plan products share an MCP wire, not credentials or destinations.
 use crate::{
   extensions::shared::web_search::{SearchQuery, SearchResult},
-  mcp::read::{Client, refused},
-  protocol::error::Error,
+  mcp::read::{Client, MAX_WIRE, Tool, refused},
+  protocol::error::{
+    Error,
+    mcp_read::{Diagnostic, Reason, Stage},
+  },
 };
 use serde_json::{Value, json};
 
@@ -54,8 +57,15 @@ impl Region {
     if !(1..=400).contains(&query.query.chars().count()) || query.query.trim().is_empty() {
       return Err(Error::Build("search query must contain 1–400 characters".into()));
     }
+    let tool = match self {
+      // Verified on the fixed CN Streamable HTTP endpoint, not the legacy GET/SSE transport.
+      Self::China => {
+        Tool { names: &["webSearchPrime", "web_search_prime"], allow_2024_11_05: true }
+      }
+      Self::Global => Tool { names: &["webSearchPrime"], allow_2024_11_05: false },
+    };
     let reply = client
-      .call(self.search_endpoint(), key, "webSearchPrime", |schema| {
+      .call(self.search_endpoint(), key, tool, |schema| {
         arguments(schema, &["query", "search_query"], &query.query, false)
       })
       .await?;
@@ -68,29 +78,30 @@ impl Region {
     url: &str,
     refresh: bool,
   ) -> Result<(String, String), Error> {
+    let tool = Tool { names: &["webReader"], allow_2024_11_05: matches!(self, Self::China) };
     let reply = client
-      .call(self.fetch_endpoint(), key, "webReader", |schema| {
-        arguments(schema, &["url"], url, refresh)
-      })
+      .call(self.fetch_endpoint(), key, tool, |schema| arguments(schema, &["url"], url, refresh))
       .await?;
     let page = payload(reply, key)?;
     let page = page.get("reader_result").unwrap_or(&page);
-    let body = field(page, &["content", "markdown"])?
+    if !page.is_object() {
+      return Err(invalid_result(Reason::ReaderShape));
+    }
+    let body = field(page, &["content", "markdown"], Reason::ReaderBody)?
       .filter(|s| !s.trim().is_empty())
-      .ok_or_else(malformed)?;
-    Ok((field(page, &["title"])?.unwrap_or_default(), body))
+      .ok_or_else(|| invalid_result(Reason::ReaderBody))?;
+    Ok((field(page, &["title"], Reason::ReaderShape)?.unwrap_or_default(), body))
   }
 }
 
-fn malformed() -> Error {
-  Error::Malformed("Coding Plan MCP returned an invalid or unsupported tool result".into())
+fn schema_error(reason: Reason) -> Error {
+  Error::McpRead(Diagnostic::new(Stage::ToolsList, reason))
 }
-fn schema_error() -> Error {
-  Error::build_unsupported(
-    "tool arguments",
-    "Coding Plan MCP",
-    "the declared input schema is not supported; no tool call was sent",
-  )
+fn decode_error(reason: Reason) -> Error {
+  Error::McpRead(Diagnostic::new(Stage::ResultDecode, reason))
+}
+fn invalid_result(reason: Reason) -> Error {
+  Error::McpRead(Diagnostic::new(Stage::ResultValidate, reason))
 }
 /// Build only an unambiguous request supported by the advertised input schema. Metadata is
 /// ignored; object constraints we cannot interpret, alternate required fields, and property
@@ -113,42 +124,46 @@ fn arguments(
     "default",
   ];
   if schema["type"] != "object" || !keys_allowed(schema, OBJECT_FIELDS) {
-    return Err(schema_error());
+    return Err(schema_error(Reason::InputSchema));
   }
-  let properties = schema["properties"].as_object().ok_or_else(schema_error)?;
+  let properties =
+    schema["properties"].as_object().ok_or_else(|| schema_error(Reason::InputSchema))?;
   let required = match schema.get("required") {
     None => &[][..],
-    Some(list) => list.as_array().ok_or_else(schema_error)?.as_slice(),
+    Some(list) => {
+      list.as_array().ok_or_else(|| schema_error(Reason::RequiredArguments))?.as_slice()
+    }
   };
   let mut known = target_names.iter().copied().filter(|name| properties.contains_key(*name));
   let target = match required {
-    [required] => {
-      required.as_str().filter(|name| target_names.contains(name)).ok_or_else(schema_error)?
-    }
+    [required] => required
+      .as_str()
+      .filter(|name| target_names.contains(name))
+      .ok_or_else(|| schema_error(Reason::RequiredArguments))?,
     [] => {
-      let target = known.next().ok_or_else(schema_error)?;
+      let target = known.next().ok_or_else(|| schema_error(Reason::RequiredArguments))?;
       if known.next().is_some() {
-        return Err(schema_error());
+        return Err(schema_error(Reason::RequiredArguments));
       }
       target
     }
-    _ => return Err(schema_error()),
+    _ => return Err(schema_error(Reason::RequiredArguments)),
   };
-  let string = properties.get(target).ok_or_else(schema_error)?;
+  let string = properties.get(target).ok_or_else(|| schema_error(Reason::ArgumentSchema))?;
   if !keys_allowed(
     string,
     &["type", "description", "title", "examples", "default", "minLength", "maxLength", "format"],
   ) || string["type"] != "string"
     || string.get("format").is_some_and(|f| target != "url" || f != "uri")
   {
-    return Err(schema_error());
+    return Err(schema_error(Reason::ArgumentSchema));
   }
   for (field, min) in [("minLength", true), ("maxLength", false)] {
     if let Some(bound) = string.get(field) {
-      let bound = bound.as_u64().ok_or_else(schema_error)?;
+      let bound = bound.as_u64().ok_or_else(|| schema_error(Reason::ArgumentSchema))?;
       let len = value.chars().count() as u64;
       if (min && len < bound) || (!min && len > bound) {
-        return Err(schema_error());
+        return Err(schema_error(Reason::ArgumentSchema));
       }
     }
   }
@@ -160,56 +175,65 @@ fn arguments(
       .filter(|name| properties.contains_key(*name))
       .collect::<Vec<_>>();
     let [name] = options.as_slice() else {
-      return Err(refresh_error());
+      return Err(schema_error(Reason::RefreshUnsupported));
     };
     let prop = &properties[*name];
     if prop["type"] != "boolean"
       || !keys_allowed(prop, &["type", "title", "description", "default", "examples"])
     {
-      return Err(refresh_error());
+      return Err(schema_error(Reason::RefreshUnsupported));
     }
     args[*name] = Value::Bool(true);
   }
   Ok(args)
 }
-fn refresh_error() -> Error {
-  Error::build_unsupported(
-    "upstream cache bypass",
-    "Coding Plan MCP",
-    "the reader did not advertise a supported refresh option; no tool call was sent",
-  )
-}
 fn keys_allowed(obj: &Value, keys: &[&str]) -> bool {
   obj.as_object().is_some_and(|fields| fields.keys().all(|field| keys.contains(&field.as_str())))
 }
 
-/// The vendor docs describe fields, not wire schemas. Decode only these narrow compatibility
-/// shapes, from MCP structuredContent or a single JSON text block. Unknown shapes stay errors.
+/// Decode only structuredContent or a single JSON text block, optionally wrapped once in a
+/// JSON string. Never join text blocks, guess at prose, or recurse through string wrappers.
 fn payload(mut reply: Value, key: &str) -> Result<Value, Error> {
   if !reply.is_object() {
-    return Err(malformed());
+    return Err(decode_error(Reason::ToolResult));
   }
   match reply.get("isError") {
     Some(Value::Bool(true)) => return Err(refused(&reply["structuredContent"], false)),
     None | Some(Value::Bool(false)) => (),
-    _ => return Err(malformed()),
+    _ => return Err(decode_error(Reason::ToolResult)),
   }
   let value = if reply.get("structuredContent").is_some() {
     if !reply["structuredContent"].is_object() {
-      return Err(malformed());
+      return Err(decode_error(Reason::StructuredContent));
     }
     reply["structuredContent"].take()
   } else {
-    let content = reply["content"].as_array().ok_or_else(malformed)?;
-    let [block] = content.as_slice() else {
-      return Err(malformed());
-    };
+    let bad_block = || decode_error(Reason::TextBlock);
+    let content = reply["content"].as_array().ok_or_else(bad_block)?;
+    let [block] = content.as_slice() else { return Err(bad_block()) };
     if block["type"] != "text" {
-      return Err(malformed());
+      return Err(bad_block());
     }
-    serde_json::from_str(block["text"].as_str().ok_or_else(malformed)?).map_err(|_| malformed())?
+    let raw = block["text"].as_str().ok_or_else(bad_block)?;
+    check_text(raw, key)?;
+    let first: Value = serde_json::from_str(raw).map_err(|_| decode_error(Reason::TextNotJson))?;
+    let value = if let Value::String(inner) = first {
+      check_text(&inner, key)?;
+      let value: Value =
+        serde_json::from_str(&inner).map_err(|_| decode_error(Reason::NestedTextNotJson))?;
+      if value.is_string() {
+        return Err(decode_error(Reason::TextNestingLimit));
+      }
+      value
+    } else {
+      first
+    };
+    if !value.is_object() && !value.is_array() {
+      return Err(decode_error(Reason::TextValueType));
+    }
+    value
   };
-  // Don't relay an upstream echo of the authorization secret (including in key names).
+  // Detect echoes in decoded strings, including JSON-escaped values and member names.
   fn reflects(v: &Value, key: &str) -> bool {
     match v {
       Value::String(s) => s.contains(key),
@@ -219,19 +243,25 @@ fn payload(mut reply: Value, key: &str) -> Result<Value, Error> {
     }
   }
   if reflects(&value, key) {
-    return Err(malformed());
+    return Err(decode_error(Reason::CredentialReflection));
   }
   Ok(value)
 }
-fn field(item: &Value, keys: &[&str]) -> Result<Option<String>, Error> {
-  if !item.is_object() {
-    return Err(malformed());
+fn check_text(text: &str, key: &str) -> Result<(), Error> {
+  if text.len() > MAX_WIRE {
+    return Err(decode_error(Reason::BodyTooLarge));
   }
+  if text.contains(key) {
+    return Err(decode_error(Reason::CredentialReflection));
+  }
+  Ok(())
+}
+fn field(item: &Value, keys: &[&str], reason: Reason) -> Result<Option<String>, Error> {
   for name in keys {
     match item.get(*name) {
       Some(Value::String(s)) => return Ok(Some(s.clone())),
       None | Some(Value::Null) => continue,
-      _ => return Err(malformed()),
+      _ => return Err(invalid_result(reason)),
     }
   }
   Ok(None)
@@ -242,25 +272,29 @@ fn search_results(value: Value) -> Result<Vec<SearchResult>, Error> {
     .or_else(|| {
       value.get("results").or_else(|| value.get("search_result")).and_then(Value::as_array)
     })
-    .ok_or_else(malformed)?;
+    .ok_or_else(|| invalid_result(Reason::SearchResultList))?;
   hits
     .iter()
     .map(|item| {
-      let url = field(item, &["url", "link"])?.ok_or_else(malformed)?;
-      let parsed = reqwest::Url::parse(&url).map_err(|_| malformed())?;
+      if !item.is_object() {
+        return Err(invalid_result(Reason::SearchEntry));
+      }
+      let bad_url = || invalid_result(Reason::SearchEntryUrl);
+      let url = field(item, &["url", "link"], Reason::SearchEntryUrl)?.ok_or_else(bad_url)?;
+      let parsed = reqwest::Url::parse(&url).map_err(|_| bad_url())?;
       if !matches!(parsed.scheme(), "http" | "https")
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
       {
-        return Err(malformed());
+        return Err(bad_url());
       }
       Ok(SearchResult {
         url,
-        title: field(item, &["title"])?.unwrap_or_default(),
-        snippet: field(item, &["snippet", "summary", "content"])?,
-        site: field(item, &["site", "site_name", "media"])?,
-        published: field(item, &["published", "publish_date"])?,
+        title: field(item, &["title"], Reason::SearchEntry)?.unwrap_or_default(),
+        snippet: field(item, &["snippet", "summary", "content"], Reason::SearchEntry)?,
+        site: field(item, &["site", "site_name", "media"], Reason::SearchEntry)?,
+        published: field(item, &["published", "publish_date"], Reason::SearchEntry)?,
       })
     })
     .collect()

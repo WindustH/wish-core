@@ -268,7 +268,20 @@ impl From<crate::protocol::error::Error> for ApplicationError {
         Some(json!({"Unsupported":{"feature":feature}})),
       ),
       Error::Malformed(_) => (ErrorKind::Upstream, "upstream.malformed", None),
+      Error::McpRead(diagnostic) => match diagnostic.unsupported_feature() {
+        Some(feature) => (
+          ErrorKind::Unsupported,
+          "upstream.unsupported",
+          Some(json!({"Unsupported":{"feature":feature}, "mcp_read":diagnostic})),
+        ),
+        None => (ErrorKind::Upstream, "upstream.malformed", Some(json!({"mcp_read":diagnostic}))),
+      },
       Error::Upstream { status, retry_after_ms, .. } => (
+        ErrorKind::Upstream,
+        "upstream.failed",
+        Some(json!({"status":status,"retry_after_ms":retry_after_ms})),
+      ),
+      Error::McpCallHttp { status, retry_after_ms } => (
         ErrorKind::Upstream,
         "upstream.failed",
         Some(json!({"status":status,"retry_after_ms":retry_after_ms})),

@@ -196,6 +196,9 @@ impl<'a> Route<'a> {
           } else if !(self.replay_transport_failure && matches!(e, Error::Transport(_))) {
             return Err(e);
           }
+          if matches!(e, Error::McpCallHttp { .. }) {
+            return Err(e);
+          }
           last = Some(e);
         }
       }
