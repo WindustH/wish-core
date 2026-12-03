@@ -7,6 +7,8 @@ pub enum RepositoryError {
   Conflict(String),
   #[error("session has subagents; archive the group instead")]
   SessionHasSubagents,
+  #[error("{1}")]
+  RestoreConflict(&'static str, &'static str),
   #[error("session subagents changed; review and try again")]
   SessionTreeChanged,
   #[error("folder contents changed; review and try again")]

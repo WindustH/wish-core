@@ -1,0 +1,407 @@
+//! Operator restoration of full, already cataloged durable archives.
+mod files;
+mod package;
+use super::{App, Error, blocking, package_lock};
+use crate::{
+  application::session::{Descriptor, status::StatusView},
+  session::Session,
+  storage::{
+    StorageError,
+    management::restore::{Consumption, Destination, Placement, RestoreIntent},
+  },
+};
+use package::{Package, Warnings, canonical_uuid, warn};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{sync::Arc, time::Duration};
+
+static RESTORE_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const PARENT_FOLDER: &str = "archive.parent_folder_missing";
+const PROVIDER: &str = "archive.provider_unavailable";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+  request_id: uuid::Uuid,
+  preview_token: String,
+  #[serde(default)]
+  confirm_top_level: bool,
+}
+fn conflict() -> Error {
+  Error::conflict("At least one original destination ID is occupied")
+    .with_code("archive.restore_conflict")
+}
+fn stale() -> Error {
+  Error::conflict("The restoration plan changed; review a new preview")
+    .with_code("archive.restore_preview_stale")
+}
+fn busy() -> Error {
+  Error::conflict("Restoration inspection capacity is busy; try again")
+    .with_code("archive.restore_busy")
+}
+fn codified(error: &Error) -> Value {
+  json!({"code":error.code(),"message":error.public_message(),"details":error.details})
+}
+fn interrupted() -> Error {
+  Error::conflict("Restoration stopped before publication; the archive was not consumed")
+    .with_code("archive.restore_interrupted")
+}
+fn digest(value: &impl Serialize) -> Result<String, Error> {
+  let mut digest = Sha256::new();
+  serde_json::to_writer(&mut digest, value).map_err(Error::internal)?;
+  Ok(hex::encode(digest.finalize()))
+}
+struct Plan {
+  package: Package,
+  destination: Destination,
+  warnings: Warnings,
+  result: Value,
+  token: String,
+}
+fn sources(app: &App, id: &str) -> Result<Value, Error> {
+  match app.management.restore_source(id) {
+    Ok(manifest) => Ok(manifest),
+    Err(crate::storage::repository_error::RepositoryError::Missing) => {
+      if app.management.package(id, true, crate::utils::time::Timestamp::now().0).is_ok() {
+        Err(package::unsupported())
+      } else {
+        Err(Error::not_found())
+      }
+    }
+    Err(error) => Err(error.into()),
+  }
+}
+fn plan(app: &App, id: &str) -> Result<Plan, Error> {
+  let catalog = sources(app, id)?;
+  let mut package = Package::read(app, id, &catalog)?;
+  let placements = package
+    .members
+    .iter()
+    .map(|(id, member)| Placement {
+      id: id.clone(),
+      folder: member.folder.clone(),
+      parent: member.descriptor.parent_id.clone(),
+      pinned: member.pinned,
+    })
+    .collect::<Vec<_>>();
+  let destination = app.management.restore_destination(&placements, &package.folders)?;
+  for target in placements.iter().map(|p| &p.id).chain(package.folders.iter().map(|f| &f.id)) {
+    check_target(app, target)?;
+  }
+  let mut warnings = package.validate_engine(app)?;
+  warn(&mut warnings, PARENT_FOLDER, destination.detach.len() as u64);
+  let token = token(id, &package, &destination, &warnings)?;
+  let summary =
+    warnings.iter().map(|(code, count)| json!({"code":code,"count":count})).collect::<Vec<_>>();
+  let result = json!({"kind":package.kind,"root":package.root,"session_count":package.members.len(),"folder_count":package.folders.len(),"warnings":summary});
+  Ok(Plan { package, destination, warnings, result, token })
+}
+fn token(
+  id: &str,
+  package: &Package,
+  destination: &Destination,
+  warnings: &Warnings,
+) -> Result<String, Error> {
+  digest(&("wish-archive-restore-v1", id, &package.digest, &package.folders, destination, warnings))
+}
+fn verify_plan(app: &App, id: &str, plan: &Plan) -> Result<(), Error> {
+  let dest =
+    app.management.restore_destination(&plan.destination.placements, &plan.package.folders)?;
+  let mut warnings = plan.warnings.clone();
+  warnings.remove(PROVIDER);
+  warn(
+    &mut warnings,
+    PROVIDER,
+    plan
+      .package
+      .members
+      .values()
+      .filter(|member| app.get_provider(&member.descriptor.provider).is_err())
+      .count() as u64,
+  );
+  warnings.remove(PARENT_FOLDER);
+  warn(&mut warnings, PARENT_FOLDER, dest.detach.len() as u64);
+  if token(id, &plan.package, &dest, &warnings)? != plan.token {
+    return Err(stale());
+  }
+  Ok(())
+}
+fn check_target(app: &App, id: &str) -> Result<(), Error> {
+  if Session::restore_collision(&app.storage, id)?
+    || files::exists(&app.data_dir.blobs(id))?
+    || files::exists(&app.data_dir.shell(id))?
+  {
+    return Err(conflict());
+  }
+  Ok(())
+}
+fn check_cached(app: &App, id: &str) -> Result<(), Error> {
+  // Engine owner claims are the final check and cover both live and retired slots. Session
+  // admission locks are held on the mutation path, not by unattended preview.
+  if Session::restore_collision(&app.storage, id)? {
+    return Err(conflict());
+  }
+  Ok(())
+}
+
+pub async fn preview(app: &Arc<App>, id: String) -> Result<Value, Error> {
+  if !canonical_uuid(&id) {
+    return Err(Error::not_found());
+  }
+  let _permit = RESTORE_WORK.try_acquire().map_err(|_| busy())?;
+  let app = app.clone();
+  crate::application::error::package_work(true, move || {
+    let mut plan = plan(&app, &id)?;
+    plan.result["archive_id"] = json!(id);
+    plan.result["preview_token"] = json!(plan.token);
+    plan.result["requires_top_level_confirmation"] = json!(!plan.destination.detach.is_empty());
+    Ok(plan.result)
+  })
+  .await
+}
+pub async fn status(app: &Arc<App>, request_id: String) -> Result<Value, Error> {
+  let id = uuid::Uuid::parse_str(&request_id).map_err(|_| Error::not_found())?.to_string();
+  let db = app.management.clone();
+  blocking(move || Ok(db.restore_status(&id)?)).await
+}
+pub async fn submit(app: &Arc<App>, id: String, request: Request) -> Result<Value, Error> {
+  if !canonical_uuid(&id) {
+    return Err(Error::not_found());
+  }
+  if request.preview_token.len() != 64
+    || !request.preview_token.bytes().all(|c| c.is_ascii_hexdigit())
+  {
+    return Err(stale());
+  }
+  let owner = app.clone();
+  app
+    .lifecycle
+    .while_open(|| app.lifecycle.tasks.spawn(async move { execute(owner, id, request).await }))
+    .ok_or_else(Error::shutting_down)?
+    .await
+    .map_err(Error::internal)?
+}
+async fn execute(app: Arc<App>, id: String, request: Request) -> Result<Value, Error> {
+  let request_id = request.request_id.to_string();
+  let fingerprint = digest(&(&id, &request))?;
+  let db = app.management.clone();
+  let replay = (id.clone(), request_id.clone(), fingerprint.clone());
+  if let Some(record) =
+    blocking(move || Ok(db.restore_replay(&replay.0, &replay.1, &replay.2)?)).await?
+  {
+    return Ok(record);
+  }
+  let _permit = RESTORE_WORK.try_acquire().map_err(|_| busy())?;
+  let archive = id.clone();
+  let owner = app.clone();
+  let plan = crate::application::error::package_work(true, move || plan(&owner, &archive)).await?;
+  if plan.token != request.preview_token {
+    return Err(stale());
+  }
+  if !plan.destination.detach.is_empty() && !request.confirm_top_level {
+    return Err(
+      Error::conflict("Confirm the affected placements at top level")
+        .with_code("archive.restore_confirmation_required"),
+    );
+  }
+  let targets = plan.package.members.keys().cloned().collect::<Vec<_>>();
+  // Same sorted draft -> open order as a group release. Creations and draft upload lock those
+  // same namespaces; the management transaction serializes folder edits and external parents.
+  let mut guards = Vec::with_capacity(targets.len());
+  for target in &targets {
+    let locked = async {
+      let draft = crate::application::draft_uploads::lock_owner(&app, target).await;
+      let opening = app.lock_session_open(target).await;
+      (draft, opening)
+    };
+    guards
+      .push(tokio::time::timeout(Duration::from_secs(15), locked).await.map_err(|_| conflict())?);
+  }
+  let intent =
+    RestoreIntent { archive_id: id, request_id, targets, nonce: uuid::Uuid::new_v4().to_string() };
+  crate::application::error::package_work(true, move || {
+    let _guards = guards;
+    let lock = package_lock(&intent.archive_id);
+    {
+      let _package = lock.lock().map_err(Error::internal)?;
+      if let Some(value) =
+        app.management.restore_replay(&intent.archive_id, &intent.request_id, &fingerprint)?
+      {
+        return Ok(value);
+      }
+      verify_plan(&app, &intent.archive_id, &plan)?;
+      for target in &intent.targets {
+        check_target(&app, target)?;
+      }
+      if let Some(replay) = app.management.begin_restore(
+        &intent,
+        &fingerprint,
+        &plan.package.digest,
+        plan.package.size,
+      )? {
+        return Ok(replay);
+      }
+    }
+    // While staging the durable intent excludes another restore or DELETE, without blocking
+    // receipt polling or precommit downloads. Reacquire the package lock before consuming.
+    let outcome = install(&app, &intent, plan);
+    if let Err(error) = outcome {
+      // If the SQLite commit result itself was uncertain, consult the durable state before any
+      // rollback. Leave an unclassifiable journal for startup rather than deleting guessed data.
+      let current = app.management.restore_status(&intent.request_id)?;
+      if current["state"] == "restored" {
+        return Ok(current);
+      }
+      if current["state"] == "in_progress" {
+        rollback(&app, &intent)?;
+        app.management.fail_restore(&intent.request_id, &codified(&error))?;
+      }
+      return Err(error);
+    }
+    Ok(app.management.restore_status(&intent.request_id)?)
+  })
+  .await
+}
+fn install(app: &App, intent: &RestoreIntent, mut plan: Plan) -> Result<(), Error> {
+  let stage = files::create_stage(app, intent)?;
+  plan.package.materialize(app, &stage)?;
+  files::prepare(app, intent, &stage)?;
+  fault("staged");
+  let lock = package_lock(&intent.archive_id);
+  let _package = lock.lock().map_err(Error::internal)?;
+  verify_plan(app, &intent.archive_id, &plan)?;
+  plan.package.recheck_file(app, &intent.archive_id)?;
+  for id in &intent.targets {
+    check_cached(app, id)?;
+  }
+  let rows = std::mem::take(&mut plan.package.rows);
+  Session::restore_rows(&app.storage, rows, Some(intent.nonce.clone())).map_err(
+    |error| match error {
+      crate::session::SessionError::Storage(
+        StorageError::AlreadyExists(_) | StorageError::AlreadyOpen(_),
+      ) => conflict(),
+      other => Error::internal(other),
+    },
+  )?;
+  files::install(app, intent, &stage)?;
+  let mut sessions = Vec::with_capacity(intent.targets.len());
+  for (id, member) in &plan.package.members {
+    let descriptor = safe_descriptor(app, member.descriptor.clone(), &plan.package);
+    let mut session = Session::load(app.storage.clone(), id).map_err(Error::internal)?;
+    let mut config = session.get_config().clone();
+    config.tools.clear();
+    config.run.background_tools_on_input = false;
+    // New managed system instruction/generation; historical text and its old list remain intact.
+    session.set_system_instruction_config("wish_environment".into(),
+      "This session was restored. Its historical shell, working directory and external links were not reactivated. Use only explicitly configured current resources.".into(),config,
+    ).map_err(Error::internal)?;
+    sessions
+      .push((id.clone(), json!({"session":descriptor,"status":StatusView::restored(&session)})));
+  }
+  // FULL checkpoint syncs the engine WAL and database, even though ordinary commits use NORMAL.
+  // The filesystem side has synced payloads and affected directories before this barrier.
+  app.storage.restore_flush()?;
+  files::remove_stage(app, intent)?;
+  if app.lifecycle.stop.is_cancelled() {
+    return Err(interrupted());
+  }
+  fault("before_publish");
+  verify_plan(app, &intent.archive_id, &plan)?;
+  app.management.publish_restore(
+    intent,
+    &plan.package.digest,
+    plan.package.size,
+    &plan.destination,
+    &plan.package.folders,
+    &sessions,
+    &plan.result,
+  )?;
+  fault("published");
+  let _ = app.events.send(json!({"type":"list_changed"}));
+  let _=app.events.send(json!({"type":"archive_restored","archive_id":intent.archive_id,"request_id":intent.request_id}));
+  let item = Consumption {
+    archive_id: intent.archive_id.clone(),
+    request_id: intent.request_id.clone(),
+    sha256: plan.package.digest,
+    bytes: plan.package.size,
+  };
+  if let Err(error) = files::consume(app, &item) {
+    eprintln!("archive restore cleanup pending {}: {error}", item.archive_id);
+  }
+  Ok(())
+}
+fn safe_descriptor(app: &App, mut desc: Descriptor, package: &Package) -> Descriptor {
+  desc.initial_input_digest = None;
+  desc.pending_selection = None;
+  desc.shell_override = None;
+  if desc.created_by.as_ref().is_some_and(|id| !package.members.contains_key(id)) {
+    desc.created_by = None;
+  }
+  desc.cwd = app.data_dir.shell(&desc.id).join(".restore-workdir");
+  desc.temp_dir = Some(desc.cwd.join("wish-core").join(&desc.id));
+  for switch in [
+    &mut desc.tools.shell,
+    &mut desc.tools.browser,
+    &mut desc.tools.mcp,
+    &mut desc.tools.web_fetch,
+    &mut desc.tools.web_search,
+    &mut desc.tools.sessions,
+    &mut desc.tools.skills,
+    &mut desc.tools.image_generate,
+    &mut desc.tools.video_generate,
+    &mut desc.tools.audio_generate,
+    &mut desc.tools.audio_transcribe,
+    &mut desc.tools.blob,
+  ] {
+    *switch = false;
+  }
+  desc
+}
+fn rollback(app: &App, intent: &RestoreIntent) -> Result<(), Error> {
+  files::assert_intent(intent)?;
+  // Never replay an archival/deletion journal over published sessions; an unpublished staging
+  // record only authorizes deleting the engine namespace and FS directories marked by its nonce.
+  for id in &intent.targets {
+    if app.management.exists(id)? {
+      return Err(Error::internal("restore stage overlaps a live session"));
+    }
+  }
+  Session::discard_restore(&app.storage, intent.targets.clone(), intent.nonce.clone())?;
+  app.storage.restore_flush()?;
+  files::rollback(app, intent)
+}
+pub(super) async fn recover(app: &Arc<App>) -> Result<(), Error> {
+  let app = app.clone();
+  blocking(move || {
+    for intent in app.management.restore_intents()? {
+      rollback(&app, &intent)?;
+      app.management.fail_restore(&intent.request_id, &codified(&interrupted()))?;
+    }
+    retry_cleanup(&app)
+  })
+  .await
+}
+fn retry_cleanup(app: &App) -> Result<(), Error> {
+  for item in app.management.restore_cleanups()? {
+    let lock = package_lock(&item.archive_id);
+    let _package = lock.lock().map_err(Error::internal)?;
+    if let Err(error) = files::consume(app, &item) {
+      eprintln!("archive restore cleanup pending {}: {error}", item.archive_id);
+    }
+  }
+  Ok(())
+}
+pub(super) async fn reap(app: &Arc<App>) -> Result<(), Error> {
+  let app = app.clone();
+  blocking(move || retry_cleanup(&app)).await
+}
+
+// Explicitly opted-in test binaries only. The environment cannot engage a failpoint in production.
+fn fault(point: &str) {
+  #[cfg(feature = "restore-test-faults")]
+  if std::env::var("WISH_RESTORE_TEST_FAULT").as_deref() == Ok(point) {
+    std::process::exit(91);
+  }
+  let _ = point;
+}

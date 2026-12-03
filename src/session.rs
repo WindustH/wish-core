@@ -9,6 +9,7 @@ mod persistence;
 mod queue;
 mod reader;
 pub mod resources;
+mod restore;
 pub mod statistics;
 mod tool;
 
@@ -25,6 +26,7 @@ pub(crate) use machine::SessionAction;
 pub use machine::{RunOutcome, SessionPhase, SessionState};
 pub use queue::SessionSender;
 pub use reader::{GenerationStructure, SessionReader};
+pub(crate) use restore::RestoreSession;
 pub use tool::{ToolCall, ToolOutcome};
 
 use crate::storage::{OwnerGuard, Storage};

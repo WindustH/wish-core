@@ -7,10 +7,10 @@
 use super::ManagementStore;
 use crate::storage::repository_error::RepositoryError;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// A persisted folder and its placement.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FolderRecord {
   pub id: String,
   pub name: String,
@@ -21,13 +21,13 @@ pub struct FolderRecord {
 }
 
 /// A consistent snapshot for packaging and for the final compare-and-delete transaction.
-#[derive(PartialEq, Serialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 pub struct FolderTree {
   pub root: String,
   pub folders: Vec<FolderRecord>,
   pub sessions: Vec<FolderMember>,
 }
-#[derive(PartialEq, Serialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 pub struct FolderMember {
   pub id: String,
   pub folder: String,

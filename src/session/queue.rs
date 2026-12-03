@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct InputReceipt {
+pub(super) struct InputReceipt {
   digest: String,
   entry: EntryId,
 }

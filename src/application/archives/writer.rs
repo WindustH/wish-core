@@ -165,7 +165,11 @@ impl Writer {
         if name.contains(['\\', '\0']) {
           return Err(Error::invalid("unsafe archive filename"));
         }
-        if name.ends_with(".tmp") || name.starts_with("terminal-login-") && name.ends_with(".sh") {
+        if name.ends_with(".tmp")
+          || name.starts_with("terminal-login-") && name.ends_with(".sh")
+          || (relative.as_os_str().is_empty()
+            && (name == ".restore-owner" || (prefix == "shell" && name == ".restore-workdir")))
+        {
           continue;
         }
         self.tree(root, &relative.join(name), prefix)?;
@@ -309,7 +313,7 @@ impl Writer {
 // Anchor each path component to the preceding open directory. A concurrent rename
 // cannot redirect an archive read through a link to a file outside the session.
 #[cfg(unix)]
-fn open_owned(root: &Path, relative: &Path) -> io::Result<File> {
+pub(super) fn open_owned(root: &Path, relative: &Path) -> io::Result<File> {
   use std::os::{
     fd::{AsRawFd, FromRawFd},
     unix::{ffi::OsStrExt, fs::OpenOptionsExt},
@@ -336,7 +340,7 @@ fn open_owned(root: &Path, relative: &Path) -> io::Result<File> {
   Ok(dir)
 }
 #[cfg(not(unix))]
-fn open_owned(root: &Path, relative: &Path) -> io::Result<File> {
+pub(super) fn open_owned(root: &Path, relative: &Path) -> io::Result<File> {
   let path = root.join(relative);
   if !path.canonicalize()?.starts_with(root.canonicalize()?) {
     return Err(io::Error::other("archive input outside owner directory"));

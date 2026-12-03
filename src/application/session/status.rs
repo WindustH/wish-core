@@ -344,3 +344,15 @@ fn latest_context_tokens(
   }
   None
 }
+
+impl StatusView {
+  pub(in crate::application) fn restored(session: &Session) -> Self {
+    Self {
+      status: SessionStatus::read(session),
+      queue_count: 0,
+      pending_questions: vec![],
+      background_tools: vec![],
+      selection_pending: false,
+    }
+  }
+}

@@ -239,6 +239,7 @@ impl App {
             if reclaimed_at.elapsed() >= std::time::Duration::from_secs(60) {
               reclaimed_at = std::time::Instant::now();
               reaper.previews.reap().await;
+              if let Err(e)=super::archives::reap_restores(&reaper).await {eprintln!("archive restore cleanup: {e}");}
               if let Err(e)=super::archives::expire(&reaper,crate::utils::time::Timestamp::now().0).await {eprintln!("export cleanup: {e}");}
               let slots: Vec<_> = reaper.sessions.lock().await.values().cloned().collect();
               futures_util::future::join_all(slots.iter().map(|slot| slot.tools.browser.reap_idle())).await;

@@ -8,6 +8,7 @@ pub const BROWSER_CLIENT_ALREADY_CONNECTED: &str = "browser.client_already_conne
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
   InvalidInput,
+  TooLarge,
   Conflict,
   NotFound,
   Unauthorized,
@@ -22,6 +23,7 @@ impl ErrorKind {
   fn code(self) -> &'static str {
     match self {
       Self::InvalidInput => "request.invalid",
+      Self::TooLarge => "request.too_large",
       Self::Conflict => "request.conflict",
       Self::NotFound => "request.not_found",
       Self::Unauthorized => "auth.unauthorized",
@@ -36,6 +38,7 @@ impl ErrorKind {
   pub fn http_status(self) -> u16 {
     match self {
       Self::InvalidInput => 400,
+      Self::TooLarge => 413,
       Self::Conflict => 409,
       Self::NotFound => 404,
       Self::Unauthorized => 401,
@@ -59,6 +62,10 @@ impl ApplicationError {
   /// Set at the typed failure source; diagnostic wording never determines the code.
   pub fn with_code(mut self, code: &'static str) -> Self {
     self.code = Some(code);
+    self
+  }
+  pub(crate) fn with_kind(mut self, kind: ErrorKind) -> Self {
+    self.kind = kind;
     self
   }
   pub fn code(&self) -> &'static str {
@@ -311,6 +318,7 @@ impl From<crate::storage::repository_error::RepositoryError> for ApplicationErro
     use crate::storage::repository_error::RepositoryError;
     match error {
       RepositoryError::Conflict(message) => Self::conflict(message),
+      RepositoryError::RestoreConflict(code, message) => Self::conflict(message).with_code(code),
       RepositoryError::Invalid(message) => Self::invalid(message),
       RepositoryError::SessionHasSubagents => {
         Self::conflict(error.to_string()).with_code("session.has_subagents")

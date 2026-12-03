@@ -302,6 +302,10 @@ impl Storage {
     result.recv().map_err(|_| StorageError::Closed)?
   }
 
+  pub(crate) fn restore_flush(&self) -> Result<(), StorageError> {
+    self.dispatch(Database::flush)?
+  }
+
   pub(crate) fn claim_owner(&self, name: &str) -> Result<OwnerGuard, StorageError> {
     let name = name.to_owned();
     if self.worker.thread.as_ref().is_none_or(|thread| thread.is_finished()) {

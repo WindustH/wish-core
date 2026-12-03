@@ -1,7 +1,7 @@
 //! Complete message/event history, independent of the active context.
 mod entry;
 mod event;
-mod index;
+pub(super) mod index;
 mod prune;
 pub mod query;
 mod reader;

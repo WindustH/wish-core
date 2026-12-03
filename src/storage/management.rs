@@ -5,6 +5,7 @@
 //! - `usage`: every session's model calls and one-second stream samples, for the statistics.
 pub mod archives;
 mod folders;
+pub(crate) mod restore;
 pub mod sampling;
 mod sessions;
 mod usage;
@@ -53,9 +54,12 @@ impl ManagementStore {
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     // Incremental auto-vacuum lets what is deleted leave the file ([`shrink`]). It takes hold on a
     // new file; format migration 8 rebuilds an older one in it.
-    db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;")?;
+    db.execute_batch(
+      "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
+    )?;
     db.execute_batch(SCHEMA)?;
     db.execute_batch(archives::SCHEMA)?;
+    db.execute_batch(restore::SCHEMA)?;
     Ok(Self { db: Mutex::new(db), sample_limit: AtomicU64::new(0) })
   }
   /// How the index's file is used: its pages by table and index, and what is free.

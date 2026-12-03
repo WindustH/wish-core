@@ -539,3 +539,25 @@ pub async fn shorten_outcome(
   .await;
   result.unwrap_or_else(|error| ToolOutcome::Failed(error.to_string()))
 }
+
+pub(super) fn validate_archive(
+  value: &serde_json::Value,
+  owner: &str,
+) -> Result<(), ApplicationError> {
+  let invalid = || {
+    ApplicationError::invalid("Invalid archive alias registry")
+      .with_kind(super::error::ErrorKind::Rejected)
+      .with_code("archive.restore_invalid")
+  };
+  let names: Names = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+  if names.version != 1
+    || names.sessions.first().map(String::as_str) != Some(owner)
+    || names.blobs.iter().any(|id| !blobs::is_blob_id(id))
+    || names.sessions.iter().any(|id| uuid::Uuid::parse_str(id).is_err())
+    || names.blobs.iter().collect::<HashSet<_>>().len() != names.blobs.len()
+    || names.sessions.iter().collect::<HashSet<_>>().len() != names.sessions.len()
+  {
+    return Err(invalid());
+  }
+  Ok(())
+}

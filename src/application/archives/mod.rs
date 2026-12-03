@@ -1,6 +1,7 @@
 //! Verified packages for temporary exports and durable cleanup snapshots.
 pub(crate) mod folder;
 mod group;
+pub(crate) mod restore;
 pub(super) mod session;
 mod writer;
 use super::{
@@ -118,6 +119,37 @@ pub async fn download(
   id: &str,
   export: bool,
 ) -> Result<(super::attachments::BlobReader, String), Error> {
+  if !export {
+    let app = app.clone();
+    let id = id.to_owned();
+    return blocking(move || {
+      let lock = package_lock(&id);
+      let _guard = lock.lock().map_err(Error::internal)?;
+      let m = app.management.package(&id, false, 0)?;
+      let relative = format!("{id}.zip");
+      let root = app.data_dir.packages(false);
+      let file = writer::open_owned(&root, Path::new(&relative)).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+          Error::not_found()
+        } else {
+          Error::internal(error)
+        }
+      })?;
+      let length = file.metadata().map_err(Error::internal)?.len();
+      let name = filename(&m)?;
+      Ok((
+        super::attachments::BlobReader {
+          length,
+          file: tokio::fs::File::from_std(file),
+          path: root.join(relative),
+          mime_type: "application/zip".into(),
+          version: format!("\"{}\"", m["sha256"].as_str().unwrap_or(&id)),
+        },
+        name,
+      ))
+    })
+    .await;
+  }
   let m = detail(app, id, export).await?;
   let path = app.data_dir.packages(export).join(format!("{id}.zip"));
   let file = tokio::fs::File::open(&path).await.map_err(|e| {
@@ -141,6 +173,9 @@ pub async fn remove(app: &Arc<App>, id: String, export: bool) -> Result<(), Erro
   blocking(move || {
     let lock = package_lock(&id);
     let _guard = lock.lock().map_err(Error::internal)?;
+    if !export {
+      db.protect_archive_delete(&id)?;
+    }
     match db.require_removable(&id, export) {
       Err(crate::storage::repository_error::RepositoryError::Missing) if export => return Ok(()),
       result => {
@@ -178,6 +213,7 @@ pub async fn expire(app: &Arc<App>, now: u64) -> Result<(), Error> {
   Ok(())
 }
 pub async fn recover(app: &Arc<App>) -> Result<(), Error> {
+  restore::recover(app).await?;
   let db = app.management.clone();
   let (archived, deleted) =
     blocking(move || Ok((db.pending_releases()?, db.pending_deletes()?))).await?;
@@ -255,6 +291,13 @@ pub async fn recover(app: &Arc<App>) -> Result<(), Error> {
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        // Neither legacy .removing repair nor orphan .zip adoption can resurrect a consumed ID.
+        if !export
+          && let Some(id) = name.strip_suffix(".zip").or_else(|| name.strip_suffix(".removing"))
+          && worker.management.archive_consumed(id)?
+        {
+          continue;
+        }
         if let Some(id) =
           name.strip_suffix(".removing").filter(|id| uuid::Uuid::parse_str(id).is_ok())
         {
@@ -299,6 +342,9 @@ pub async fn recover(app: &Arc<App>) -> Result<(), Error> {
   })
   .await?;
   expire(app, i64::MAX as u64).await
+}
+pub(super) async fn reap_restores(app: &Arc<App>) -> Result<(), Error> {
+  restore::reap(app).await
 }
 pub(super) fn library_files(w: &mut Writer, dir: &Path, ids: &[String]) -> Result<(), Error> {
   let meta = match std::fs::symlink_metadata(dir.join(".library.json")) {

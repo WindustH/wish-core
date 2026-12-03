@@ -10,7 +10,7 @@
 mod live;
 mod run;
 pub mod selection;
-mod status;
+pub(super) mod status;
 mod tools;
 mod working_directory;
 pub(crate) use tools::{BlobPublication, PublishedOutcome};

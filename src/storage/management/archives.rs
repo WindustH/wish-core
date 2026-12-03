@@ -12,6 +12,17 @@ CREATE INDEX IF NOT EXISTS archive_time ON archives(archived_at DESC,id);
 CREATE INDEX IF NOT EXISTS archive_session ON archives(session_id,archived_at DESC);
 CREATE INDEX IF NOT EXISTS archive_batch ON archives(batch_id);
 ";
+fn restore_capability(manifest: &mut Value, pending: bool) {
+  let reason = if !matches!(manifest["kind"].as_str(), Some("session" | "session_group" | "folder"))
+  {
+    Some("archive.restore_not_supported")
+  } else if pending {
+    Some("archive.release_pending")
+  } else {
+    None
+  };
+  manifest["restore"] = json!({"can_preview":reason.is_none(),"reason_code":reason});
+}
 #[derive(Default, Deserialize)]
 pub struct Filter {
   pub kind: Option<String>,
@@ -48,6 +59,9 @@ pub fn insert(
   pending: Option<&PendingRelease>,
 ) -> Result<(), RepositoryError> {
   let fields = CatalogFields::deserialize(manifest).map_err(RepositoryError::internal)?;
+  if super::restore::is_consumed(db, fields.archive_id)? {
+    return Err(RepositoryError::Conflict("archive identity was consumed".into()));
+  }
   let journal =
     pending.map(serde_json::to_string).transpose().map_err(RepositoryError::internal)?;
   db.execute("INSERT INTO archives(id,kind,session_id,batch_id,name,archived_at,bytes,manifest,expires,pending) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -56,13 +70,13 @@ pub fn insert(
 }
 /// The structural release set, read from the index before taking any session locks.
 /// Ignore status, names and other edits that are unrelated to membership or authorization.
-#[derive(PartialEq, Eq, Serialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionTree {
   pub root: String,
   /// Session ID order is also the lock order shared by group and folder releases.
   pub members: Vec<SessionMember>,
 }
-#[derive(PartialEq, Eq, Serialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionMember {
   pub id: String,
   pub parent_id: Option<String>,
@@ -288,13 +302,13 @@ impl ManagementStore {
       Some("size") => "bytes",
       _ => return Err(RepositoryError::invalid("invalid archive order")),
     };
-    let filter = "expires IS NULL AND (?1 IS NULL OR kind=?1) AND (?2 IS NULL OR session_id=?2) AND (?3 IS NULL OR batch_id=?3) AND (?4 IS NULL OR instr(lower(name),lower(?4))>0)";
+    let filter = "expires IS NULL AND NOT EXISTS(SELECT 1 FROM archive_consumptions WHERE archive_id=archives.id) AND (?1 IS NULL OR kind=?1) AND (?2 IS NULL OR session_id=?2) AND (?3 IS NULL OR batch_id=?3) AND (?4 IS NULL OR instr(lower(name),lower(?4))>0)";
     let total: i64 = db.query_row(
       &format!("SELECT count(*) FROM archives WHERE {filter}"),
       params![f.kind, f.session_id, f.batch_id, f.q],
       |r| r.get(0),
     )?;
-    let mut q = db.prepare(&format!("SELECT manifest FROM archives WHERE {filter} AND (?5 IS NULL OR {sort}<?5 OR ({sort}=?5 AND id>?6)) ORDER BY {sort} DESC,id LIMIT ?7"))?;
+    let mut q = db.prepare(&format!("SELECT manifest, pending IS NOT NULL OR EXISTS(SELECT 1 FROM session_releases WHERE json_extract(pending,'$.archive_id')=archives.id) FROM archives WHERE {filter} AND (?5 IS NULL OR {sort}<?5 OR ({sort}=?5 AND id>?6)) ORDER BY {sort} DESC,id LIMIT ?7"))?;
     let mut rows = q.query(params![
       f.kind,
       f.session_id,
@@ -306,8 +320,10 @@ impl ManagementStore {
     ])?;
     let mut items = Vec::<Value>::new();
     while let Some(row) = rows.next()? {
-      items
-        .push(serde_json::from_str(&row.get::<_, String>(0)?).map_err(RepositoryError::internal)?);
+      let mut manifest =
+        serde_json::from_str(&row.get::<_, String>(0)?).map_err(RepositoryError::internal)?;
+      restore_capability(&mut manifest, row.get(1)?);
+      items.push(manifest);
     }
     let next = if items.len() > limit {
       items.pop();
@@ -323,8 +339,15 @@ impl ManagementStore {
     Ok(json!({"items":items,"next":next,"total":total}))
   }
   pub fn package(&self, id: &str, export: bool, now: u64) -> Result<Value, RepositoryError> {
-    let raw:String=self.lock()?.query_row("SELECT manifest FROM archives WHERE id=?1 AND ((?2 AND expires>?3) OR (NOT ?2 AND expires IS NULL))",params![id,export,now as i64],|r|r.get(0)).optional()?.ok_or(RepositoryError::Missing)?;
-    serde_json::from_str(&raw).map_err(RepositoryError::internal)
+    let (raw,pending):(String,bool)=self.lock()?.query_row(
+      "SELECT manifest,pending IS NOT NULL OR EXISTS(SELECT 1 FROM session_releases WHERE json_extract(pending,'$.archive_id')=archives.id) FROM archives WHERE id=?1 AND ((?2 AND expires>?3) OR (NOT ?2 AND expires IS NULL AND NOT EXISTS(SELECT 1 FROM archive_consumptions WHERE archive_id=archives.id)))",
+      params![id,export,now as i64],|r|Ok((r.get(0)?,r.get(1)?)),
+    ).optional()?.ok_or(RepositoryError::Missing)?;
+    let mut manifest = serde_json::from_str(&raw).map_err(RepositoryError::internal)?;
+    if !export {
+      restore_capability(&mut manifest, pending);
+    }
+    Ok(manifest)
   }
   pub fn require_removable(&self, id: &str, export: bool) -> Result<(), RepositoryError> {
     match self

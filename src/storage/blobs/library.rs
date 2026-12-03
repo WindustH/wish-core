@@ -406,3 +406,35 @@ pub fn display_name(value: &str) -> Result<String, RepositoryError> {
   }
   Ok(value.to_owned())
 }
+
+pub(crate) fn validate_archive(value: &serde_json::Value) -> Result<(), RepositoryError> {
+  let library: Library =
+    serde_json::from_value(value.clone()).map_err(RepositoryError::internal)?;
+  if library.version != 1 || library.folders.iter().any(|(id, folder)| id != &folder.id) {
+    return Err(RepositoryError::invalid("invalid archive Library"));
+  }
+  for folder in library.folders.values() {
+    let mut next = folder.parent.as_deref();
+    for _ in 0..=library.folders.len() {
+      let Some(id) = next else {
+        break;
+      };
+      if id == folder.id {
+        return Err(RepositoryError::invalid("archive Library folder cycle"));
+      }
+      next = library
+        .folders
+        .get(id)
+        .ok_or_else(|| RepositoryError::invalid("invalid archive Library folder"))?
+        .parent
+        .as_deref();
+    }
+    if next.is_some() {
+      return Err(RepositoryError::invalid("archive Library folder cycle"));
+    }
+  }
+  if library.locations.values().any(|id| !library.folders.contains_key(id)) {
+    return Err(RepositoryError::invalid("invalid archive Library location"));
+  }
+  Ok(())
+}

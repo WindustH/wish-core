@@ -8,7 +8,7 @@ use crate::{
 };
 
 /// Indexes `record`, about what `fact` holds, in the index of the history list `history`.
-pub(super) fn index_record(
+pub(in crate::session) fn index_record(
   store: &mut Transaction<'_>,
   history: &ListId,
   record: &HistoryRecord,

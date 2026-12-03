@@ -231,7 +231,7 @@ impl SessionTransaction<'_, '_> {
   }
   /// Ends the run with `outcome`: idle when it completed, otherwise suspended on the `Finished`
   /// event that holds the outcome. A call still running ends with it.
-  fn finish_run(&mut self, outcome: RunOutcome) -> Result<(), SessionError> {
+  pub(super) fn finish_run(&mut self, outcome: RunOutcome) -> Result<(), SessionError> {
     self.abandon_running_call(&outcome)?;
     if matches!(outcome, RunOutcome::Completed) {
       self.transition_to(SessionState::Idle)?;

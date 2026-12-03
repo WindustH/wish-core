@@ -66,3 +66,61 @@ impl ArchiveReader {
     Ok(out)
   }
 }
+
+/// Archive list keys are physical row IDs in the source database. The inverse path allocates
+/// fresh ones; list names, lengths and all logical positions (including releases) are stable.
+#[derive(Default, Clone)]
+pub(crate) struct ArchiveRows {
+  pub objects: Vec<(String, String, Vec<u8>)>,
+  pub lists: std::collections::BTreeMap<String, ArchiveList>,
+}
+#[derive(Clone)]
+pub(crate) struct ArchiveList {
+  pub kind: String,
+  pub length: u64,
+  pub items: Vec<Vec<u8>>,
+}
+
+impl super::Transaction<'_> {
+  pub(crate) fn archive_namespace_exists(&self, key: &str) -> Result<bool, StorageError> {
+    let from = format!("{key}/");
+    let to = format!("{key}0");
+    Ok(self.sql.query_row(
+      "SELECT EXISTS(SELECT 1 FROM wish_objects WHERE name=?1 OR (name>=?2 AND name<?3)
+        UNION ALL SELECT 1 FROM wish_lists WHERE name=?1 OR (name>=?2 AND name<?3)
+        UNION ALL SELECT 1 FROM wish_list_keys WHERE name=?1 OR (name>=?2 AND name<?3))",
+      params![key, from, to],
+      |r| r.get(0),
+    )?)
+  }
+  pub(crate) fn insert_archive_rows(
+    &mut self,
+    key: &str,
+    rows: ArchiveRows,
+  ) -> Result<(), StorageError> {
+    if self.archive_namespace_exists(key)? {
+      return Err(StorageError::AlreadyExists(key.into()));
+    }
+    for (name, kind, value) in rows.objects {
+      self.sql.execute(
+        "INSERT INTO wish_objects(name,kind,value) VALUES(?,?,?)",
+        params![name, kind, value],
+      )?;
+      self.dirty.insert(super::cache::CacheKey::Object(name));
+    }
+    for (name, list) in rows.lists {
+      self.sql.execute(
+        "INSERT INTO wish_lists(name,kind,length) VALUES(?,?,?)",
+        params![name, list.kind, list.length as i64],
+      )?;
+      self.sql.execute("INSERT INTO wish_list_keys(name) VALUES(?)", [&name])?;
+      let id = self.sql.last_insert_rowid();
+      let mut insert =
+        self.sql.prepare("INSERT INTO wish_items(list,position,value) VALUES(?,?,?)")?;
+      for (position, bytes) in list.items.into_iter().enumerate() {
+        insert.execute(params![id, position as i64, bytes])?;
+      }
+    }
+    Ok(())
+  }
+}
