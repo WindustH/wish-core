@@ -245,7 +245,7 @@ impl MediaHub {
     let (service, call, timed_audio, buffered_audio) = self
       .pools
       .route(
-        ("media", &format!("{category}:{selected}")),
+        ("media", &format!("{category}:{selected}"), true),
         format!("media:{category}:{}:{}", service.preset, service.model),
         service.effective_credential_ids(),
         accounts,

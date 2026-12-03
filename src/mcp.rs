@@ -5,6 +5,7 @@
 //! surface the application uses: list the tools, call one, close.
 
 mod http;
+pub(crate) mod read;
 
 use crate::transport::Proxy;
 use reqwest::header::{HeaderName, HeaderValue};

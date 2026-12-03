@@ -510,7 +510,7 @@ impl ImageHub {
       let (credentials, initial) = self
         .pools
         .route(
-          ("image", id),
+          ("image", id, true),
           format!("image:{}:{}", service.config.preset, service.config.model),
           bindings,
           accounts,

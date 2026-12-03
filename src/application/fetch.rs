@@ -9,7 +9,7 @@ use super::{
 use crate::extension_host::fetch::{FetchProtocol, FetchRequest};
 use crate::{
   client::RetryObserver,
-  extensions::shared::read::ReadClient,
+  extensions::{package::CodingRegion as Region, shared::read::ReadClient},
   protocol::{
     attempt::Limits,
     endpoint::{AuthScheme, Endpoint},
@@ -70,6 +70,15 @@ impl FetchConfig {
     for p in self.providers.values() {
       let spec = preset(&p.preset)?;
       let ids = p.validate_binding(accounts)?;
+      if let Some(region) = Region::for_fetch(&p.preset) {
+        if p.base_url.is_some() || !p.headers.is_empty() {
+          return Err(ApplicationError::invalid(
+            "Coding Plan fetch has a fixed endpoint and takes no custom headers",
+          ));
+        }
+        super::coding_plan::validate_binding(region, &ids, accounts)?;
+        continue;
+      }
       if spec["key"] == "required" && ids.is_empty() {
         return Err(ApplicationError::invalid("fetch provider requires an account"));
       }
@@ -90,9 +99,23 @@ impl FetchConfig {
 }
 struct BuiltProvider {
   config: FetchProvider,
-  protocol: FetchProtocol,
+  backend: Backend,
   requires_key: bool,
-  transport: ReqwestTransport,
+}
+enum Backend {
+  Rest(FetchProtocol, ReqwestTransport),
+  CodingPlan(Region, crate::mcp::read::Client),
+}
+impl BuiltProvider {
+  fn coding_plan(&self) -> bool {
+    matches!(self.backend, Backend::CodingPlan(..))
+  }
+  fn ready(&self, a: &AccountRuntime) -> bool {
+    match self.backend {
+      Backend::CodingPlan(region, _) => super::coding_plan::ready(region, a),
+      Backend::Rest(..) => !self.requires_key || !a.client.get_api_key().is_empty(),
+    }
+  }
 }
 struct State {
   order: Vec<String>,
@@ -119,23 +142,26 @@ impl FetchHub {
     let mut providers = BTreeMap::new();
     for (id, config) in &config.providers {
       let spec = preset(&config.preset)?;
-      let transport = ReqwestTransport::new(
-        Limits {
-          max_response_bytes: 8 * 1024 * 1024,
-          total: Duration::from_secs(60),
-          first_byte: Duration::from_secs(30),
-          ..Default::default()
-        },
-        proxy.policy(config.proxy_enabled),
-      )?;
+      let backend = if let Some(region) = Region::for_fetch(&config.preset) {
+        Backend::CodingPlan(
+          region,
+          crate::mcp::read::Client::new(proxy.policy(config.proxy_enabled))?,
+        )
+      } else {
+        let transport = ReqwestTransport::new(
+          Limits {
+            max_response_bytes: 8 * 1024 * 1024,
+            total: Duration::from_secs(60),
+            first_byte: Duration::from_secs(30),
+            ..Default::default()
+          },
+          proxy.policy(config.proxy_enabled),
+        )?;
+        Backend::Rest(spec["protocol"].as_str().unwrap().parse()?, transport)
+      };
       providers.insert(
         id.clone(),
-        BuiltProvider {
-          config: config.clone(),
-          protocol: spec["protocol"].as_str().unwrap().parse()?,
-          requires_key: spec["key"] == "required",
-          transport,
-        },
+        BuiltProvider { config: config.clone(), backend, requires_key: spec["key"] == "required" },
       );
     }
     Ok(PreparedFetch(State { order: config.order.clone(), providers }))
@@ -176,7 +202,7 @@ impl FetchHub {
         built.config.effective_credential_ids(),
         format!("fetch:{}", built.config.preset),
         accounts,
-        |a| !built.requires_key || !a.client.get_api_key().is_empty(),
+        |a| built.ready(a),
       )
     })
   }
@@ -189,7 +215,15 @@ impl FetchHub {
         .providers
         .iter()
         .map(|(id, built)| {
-          let ready = built.config.ready_account(accounts, |c| !c.api_key.is_empty());
+          let ready = if built.coding_plan() {
+            built
+              .config
+              .effective_credential_ids()
+              .iter()
+              .any(|id| accounts.get(&format!("account:{id}")).is_some_and(|a| built.ready(a)))
+          } else {
+            built.config.ready_account(accounts, |c| !c.api_key.is_empty())
+          };
           crate::tool::providers::Provider {
             id: id.clone(),
             name: preset(&built.config.preset)
@@ -267,11 +301,11 @@ impl FetchHub {
       match self
         .pools
         .route(
-          ("fetch", &id),
+          ("fetch", &id, !service.coding_plan()),
           format!("fetch:{}", service.config.preset),
           service.config.effective_credential_ids(),
           accounts,
-          |a| !service.requires_key || !a.client.get_api_key().is_empty(),
+          |a| service.ready(a),
           |slot, pooled| {
             read(service, slot.map(|s| s.1), url, refresh, conversation, observer.clone(), pooled)
           },
@@ -290,6 +324,9 @@ impl FetchHub {
         Ok(_) => failures.push(format!("{id}: empty page")),
         Err(error) => failures.push(format!("{id}: {error}")),
       }
+      if service.coding_plan() {
+        break;
+      }
     }
     Err(if failures.is_empty() {
       "no enabled web fetch provider".into()
@@ -307,6 +344,13 @@ async fn read(
   observer: Option<RetryObserver>,
   pooled: bool,
 ) -> Result<(String, String), crate::protocol::error::Error> {
+  let (protocol, transport) = match &service.backend {
+    Backend::CodingPlan(region, client) => {
+      let key = super::coding_plan::key(*region, account)?;
+      return region.fetch(client, key, url, refresh).await;
+    }
+    Backend::Rest(protocol, transport) => (*protocol, transport),
+  };
   let p = &service.config;
   let credentials = account.map(|a| a.client.get_credentials().clone()).unwrap_or_default();
   if service.requires_key && credentials.api_key.is_empty() {
@@ -314,7 +358,6 @@ async fn read(
       "fetch account has no API key or active login".into(),
     ));
   }
-  let protocol = service.protocol;
   let mut headers: Vec<(String, String)> =
     p.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
   let user_agent = account.and_then(|a| a.get_user_agent());
@@ -324,7 +367,6 @@ async fn read(
   ));
   let request =
     FetchRequest { url: url.into(), refresh, conversation: Some(conversation.into()), model: None };
-  let transport = &service.transport;
   let client = ReadClient::new(
     transport.clone(),
     credentials,

@@ -16,7 +16,7 @@ use crate::application::{
 };
 use crate::client::RetryObserver;
 use crate::extension_host::search::{SearchProtocol, SearchQuery, SearchResults};
-use crate::extensions::shared::read::ReadClient;
+use crate::extensions::{package::CodingRegion as Region, shared::read::ReadClient};
 use crate::protocol::endpoint::Credentials;
 use crate::transport::ReqwestTransport;
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,24 @@ pub struct SearchProviderConfig {
   pub headers: BTreeMap<String, String>,
 }
 crate::application::accounts::binding!(SearchProviderConfig, "search provider");
+
+impl SearchProviderConfig {
+  // Called before legacy search normalization can copy a model binding or mutate an account key.
+  pub(super) fn validate_coding_overrides(&self) -> Result<(), ApplicationError> {
+    if Region::for_search(&self.preset).is_some()
+      && (self.api_key.is_some()
+        || self.api_key_env.is_some()
+        || self.auth_provider.is_some()
+        || self.base_url.is_some()
+        || !self.headers.is_empty())
+    {
+      return Err(ApplicationError::invalid(
+        "Coding Plan search takes only explicitly bound account credentials and a fixed endpoint",
+      ));
+    }
+    Ok(())
+  }
+}
 
 impl SearchConfig {
   /// Refuses what could never search: an unknown preset, a borrowed account that does not exist
@@ -187,8 +205,25 @@ struct OwnAccount {
 struct Built {
   config: SearchProviderConfig,
   preset: &'static Value,
-  protocol: SearchProtocol,
-  account: Account,
+  backend: Backend,
+}
+
+enum Backend {
+  Rest(SearchProtocol, Account),
+  CodingPlan(Region, crate::mcp::read::Client),
+}
+impl Built {
+  fn coding_plan(&self) -> bool {
+    matches!(self.backend, Backend::CodingPlan(..))
+  }
+  fn base_url(&self) -> Option<&str> {
+    match self.backend {
+      Backend::Rest(protocol, _) => {
+        self.config.base_url.as_deref().or(protocol.get_default_base_url())
+      }
+      Backend::CodingPlan(region, _) => Some(region.search_endpoint()),
+    }
+  }
 }
 
 #[derive(Default)]
@@ -250,8 +285,8 @@ impl SearchHub {
           "id": id,
           "preset": built.config.preset,
           "name": built.preset["name"],
-          "protocol": built.protocol.get_id(),
-          "base_url": built.config.base_url.as_deref().or(built.protocol.get_default_base_url()),
+          "protocol": built.preset["protocol"],
+          "base_url": built.base_url(),
           "auth_provider": built.config.auth_provider,
           "enabled": built.config.enabled,
           "ordered": state.order.contains(id),
@@ -354,7 +389,12 @@ impl SearchHub {
             results,
           });
         }
-        Err(reason) => failures.push(format!("{id}: {reason}")),
+        Err(reason) => {
+          failures.push(format!("{id}: {reason}"));
+          if built.coding_plan() {
+            break;
+          }
+        }
       }
     }
     if failures.is_empty() {
@@ -413,6 +453,14 @@ fn build(config: &SearchConfig, proxy: &ProxyConfig) -> Result<State, Applicatio
   let mut providers = BTreeMap::new();
   for (id, provider) in &config.providers {
     let preset = find_preset(provider)?;
+    if let Some(region) = Region::for_search(&provider.preset) {
+      let client = crate::mcp::read::Client::new(proxy.policy(provider.proxy_enabled))?;
+      providers.insert(
+        id.clone(),
+        Built { config: provider.clone(), preset, backend: Backend::CodingPlan(region, client) },
+      );
+      continue;
+    }
     let protocol = parse_protocol(preset)?;
     let account = match &provider.auth_provider {
       Some(lender) => Account::Borrowed(
@@ -444,7 +492,10 @@ fn build(config: &SearchConfig, proxy: &ProxyConfig) -> Result<State, Applicatio
         Account::Own(Box::new(OwnAccount { transport, credentials }))
       }
     };
-    providers.insert(id.clone(), Built { config: provider.clone(), preset, protocol, account });
+    providers.insert(
+      id.clone(),
+      Built { config: provider.clone(), preset, backend: Backend::Rest(protocol, account) },
+    );
   }
   Ok(State { order: config.order.clone(), providers })
 }
@@ -453,6 +504,21 @@ fn build(config: &SearchConfig, proxy: &ProxyConfig) -> Result<State, Applicatio
 fn usable(built: &Built, accounts: &AccountRegistry) -> Result<(), ApplicationError> {
   if !built.config.enabled {
     return Err(ApplicationError::invalid("switched off").with_code("search.disabled"));
+  }
+  if built.coding_plan() {
+    return if built
+      .config
+      .effective_credential_ids()
+      .iter()
+      .any(|id| accounts.get(&format!("account:{id}")).is_some_and(|a| ready(built, a)))
+    {
+      Ok(())
+    } else {
+      Err(
+        ApplicationError::invalid("no available Coding Plan search account")
+          .with_code("search.no_available_account"),
+      )
+    };
   }
   if !built.config.credential_ids.is_empty() {
     return if built.config.ready_account(accounts, |c| {
@@ -467,32 +533,38 @@ fn usable(built: &Built, accounts: &AccountRegistry) -> Result<(), ApplicationEr
       )
     };
   }
-  match &built.account {
-    Account::Borrowed(lender, _) => match accounts.get(lender) {
-      None => Err(
-        ApplicationError::invalid("its account no longer exists")
-          .with_code("search.account_missing"),
-      ),
-      Some(account) if !account.enabled => {
-        Err(ApplicationError::invalid("its account is off").with_code("search.account_disabled"))
+  match &built.backend {
+    Backend::CodingPlan(_, _) => unreachable!("handled above"),
+    Backend::Rest(_, account) => match account {
+      Account::Borrowed(lender, _) => match accounts.get(lender) {
+        None => Err(
+          ApplicationError::invalid("its account no longer exists")
+            .with_code("search.account_missing"),
+        ),
+        Some(account) if !account.enabled => {
+          Err(ApplicationError::invalid("its account is off").with_code("search.account_disabled"))
+        }
+        Some(account) if account.client.get_api_key().is_empty() => Err(
+          ApplicationError::invalid("its account is not signed in")
+            .with_code("search.account_signed_out"),
+        ),
+        Some(_) => Ok(()),
+      },
+      Account::Own(own) => {
+        if built.preset["key"] == "required" && own.credentials.api_key.is_empty() {
+          Err(ApplicationError::invalid("it has no API key").with_code("search.api_key_required"))
+        } else {
+          Ok(())
+        }
       }
-      Some(account) if account.client.get_api_key().is_empty() => Err(
-        ApplicationError::invalid("its account is not signed in")
-          .with_code("search.account_signed_out"),
-      ),
-      Some(_) => Ok(()),
     },
-    Account::Own(own) => {
-      if built.preset["key"] == "required" && own.credentials.api_key.is_empty() {
-        Err(ApplicationError::invalid("it has no API key").with_code("search.api_key_required"))
-      } else {
-        Ok(())
-      }
-    }
   }
 }
 
 fn ready(built: &Built, a: &super::accounts::AccountRuntime) -> bool {
+  if let Backend::CodingPlan(region, _) = built.backend {
+    return super::coding_plan::ready(region, a);
+  }
   a.enabled
     && (built.preset["key"] != "required" && built.config.auth_provider.is_none()
       || !a.client.get_api_key().is_empty())
@@ -522,7 +594,7 @@ impl SearchHub {
     self
       .pools
       .route(
-        ("search", id),
+        ("search", id, !built.coding_plan()),
         format!("search:{}", built.config.preset),
         built.config.effective_credential_ids(),
         accounts,
@@ -530,10 +602,20 @@ impl SearchHub {
         |slot, pooled| {
           let observer = observer.clone();
           async move {
+            let (protocol, account) = match &built.backend {
+              Backend::CodingPlan(region, client) => {
+                let key = super::coding_plan::key(*region, slot.map(|s| s.1))?;
+                let found = region.search(client, key, query).await?;
+                return Ok(crate::extension_host::search::fetch::apply_local_filters(
+                  false, query, found,
+                ));
+              }
+              Backend::Rest(protocol, account) => (*protocol, account),
+            };
             let mut headers: Vec<_> =
               built.config.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             let mut base = built.config.base_url.clone().filter(|url| !url.is_empty());
-            let (transport, credentials) = match &built.account {
+            let (transport, credentials) = match account {
               Account::Borrowed(lender, t) => {
                 let a = slot
                   .map(|s| s.1)
@@ -571,7 +653,7 @@ impl SearchHub {
               observer,
             )
             .pooled(pooled)
-            .search(built.protocol, query, base.as_deref(), &headers)
+            .search(protocol, query, base.as_deref(), &headers)
             .await
           }
         },

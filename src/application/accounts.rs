@@ -182,6 +182,7 @@ impl Config {
       }
     }
     for (id, service) in &mut self.search.providers {
+      service.validate_coding_overrides()?;
       if !service.credential_ids.is_empty() {
         service.validate_binding(&self.accounts)?;
         if service.api_key.is_some()
@@ -374,7 +375,11 @@ impl Config {
   pub fn resolved_search(&self) -> Result<super::search::SearchConfig, ApplicationError> {
     let mut search = self.search.clone();
     for provider in search.providers.values_mut() {
+      provider.validate_coding_overrides()?;
       let ids = provider.validate_binding(&self.accounts)?;
+      if let Some(region) = crate::extensions::package::CodingRegion::for_search(&provider.preset) {
+        super::coding_plan::validate_binding(region, &ids, &self.accounts)?;
+      }
       if let Some(id) = ids.first().map(|id| id.to_string()) {
         let account = self
           .accounts

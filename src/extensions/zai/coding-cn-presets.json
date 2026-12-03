@@ -1,0 +1,35 @@
+{
+  "search": [
+    {
+      "id": "zhipu_coding_search",
+      "name": "Zhipu GLM Coding Plan (China)",
+      "name_zh": "智谱 GLM Coding Plan（中国）",
+      "protocol": "coding_plan_mcp",
+      "key": "required",
+      "region": "cn",
+      "brand": "Zhipu",
+      "docs_url": "https://docs.bigmodel.cn/cn/coding-plan/mcp/search-mcp-server",
+      "fixed_endpoint": true,
+      "borrows_from": [
+        "zhipu_coding_cn"
+      ],
+      "base_url": "https://open.bigmodel.cn/api/mcp/web_search_prime/mcp"
+    }
+  ],
+  "fetch": [
+    {
+      "id": "zhipu_coding_fetch",
+      "name": "Zhipu GLM Coding Plan (China)",
+      "name_zh": "智谱 GLM Coding Plan（中国）",
+      "protocol": "coding_plan_mcp",
+      "key": "required",
+      "region": "cn",
+      "brand": "Zhipu",
+      "docs_url": "https://docs.bigmodel.cn/cn/coding-plan/mcp/reader-mcp-server",
+      "fixed_endpoint": true,
+      "account_preset": "zhipu_coding_cn",
+      "base_url": "https://open.bigmodel.cn",
+      "path": "/api/mcp/web_reader/mcp"
+    }
+  ]
+}

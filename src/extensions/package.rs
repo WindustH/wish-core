@@ -1,10 +1,12 @@
 //! Bundled package composition. Provider behavior is implemented by each package.
+pub(crate) use super::zai::coding::Region as CodingRegion;
 use super::{
   catalog::Registration,
   image_runtime::ImageDriver,
   media_runtime::MediaDriver,
   shared::read_codecs::{FetchCodec, SearchCodec},
 };
+
 pub struct Package {
   pub id: &'static str,
   pub tools: &'static [&'static Registration],
@@ -47,6 +49,8 @@ pub fn packages() -> &'static [Package] {
     super::xai::package::PACKAGE,
     super::xiaoyunque::package::PACKAGE,
     super::zai::package::PACKAGE,
+    super::zai::package::CODING_CN,
+    super::zai::package::CODING_GLOBAL,
   ]
 }
 pub fn presets(category: &str) -> Vec<serde_json::Value> {

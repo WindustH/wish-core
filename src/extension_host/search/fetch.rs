@@ -46,7 +46,7 @@ pub async fn search<T: Transport>(
   let delay = reply.get_retry_after_ms();
   let body = http_error::read_provider_json(reply, protocol.get_id())?;
   Ok(apply_local_filters(
-    protocol,
+    protocol.can_filter_recency(),
     query,
     protocol.parse_body(&body).map_err(|e| e.with_retry_after(delay))?,
   ))
@@ -54,8 +54,8 @@ pub async fn search<T: Transport>(
 
 /// Applies what the service could not be trusted with: the domain filters, the limit, and one
 /// entry per page; and says so when the period asked for could not be applied at all.
-fn apply_local_filters(
-  protocol: SearchProtocol,
+pub(crate) fn apply_local_filters(
+  can_filter_recency: bool,
   query: &SearchQuery,
   found: Vec<SearchResult>,
 ) -> SearchResults {
@@ -70,7 +70,7 @@ fn apply_local_filters(
     .filter(|result| !is_on_any(&result.url, &query.blocked_domains))
     .take(query.limit.max(1))
     .collect();
-  if query.recency.is_some() && !protocol.can_filter_recency() {
+  if query.recency.is_some() && !can_filter_recency {
     warnings.push(
       "This search service cannot limit results by date; check each result's date yourself."
         .to_owned(),

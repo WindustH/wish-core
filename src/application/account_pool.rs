@@ -123,6 +123,7 @@ pub(super) struct Route<'a> {
   key: String,
   scope: Scope,
   label: &'static str,
+  replay_transport_failure: bool,
 }
 impl<'a> Route<'a> {
   pub(super) fn model(
@@ -137,6 +138,7 @@ impl<'a> Route<'a> {
       cooldowns,
       key: format!("model:{provider_id}"),
       label: "provider",
+      replay_transport_failure: false,
     }
   }
   /// Record a failure while the caller still holds the credential check, when applicable.
@@ -191,7 +193,7 @@ impl<'a> Route<'a> {
         Err(e) => {
           if let Some(reason) = e.account_failure() {
             mark(i, before, reason, e.get_retry_after_ms());
-          } else if !(matches!(self.scope, Scope::Service(_)) && matches!(e, Error::Transport(_))) {
+          } else if !(self.replay_transport_failure && matches!(e, Error::Transport(_))) {
             return Err(e);
           }
           last = Some(e);
@@ -212,7 +214,7 @@ impl ExtensionPools {
   /// The closure performs only a read or a pre-submission step. Never enclose a paid POST.
   pub(super) async fn route<'a, T, F: Future<Output = Result<T, Error>>>(
     &self,
-    (label, service): (&'static str, &str),
+    (label, service, replay_transport_failure): (&'static str, &str, bool),
     bucket: String,
     ids: Vec<&'a str>,
     accounts: &'a super::accounts::AccountRegistry,
@@ -237,6 +239,7 @@ impl ExtensionPools {
       sticky: &self.sticky,
       key: format!("{label}:{service}"),
       label,
+      replay_transport_failure,
     };
     route
       .route_accounts(

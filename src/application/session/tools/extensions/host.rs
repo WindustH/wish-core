@@ -48,6 +48,19 @@ impl Adapter<'_> {
         match run(Some(id)).await {
           Ok(v) => return Ok(v),
           Err(e) => {
+            errors.push(e);
+            let coding_plan = self
+              .services
+              .iter()
+              .find(|s| s["id"] == id)
+              .and_then(|s| s["preset"].as_str())
+              .is_some_and(|preset| {
+                use crate::extensions::package::CodingRegion as Region;
+                Region::for_search(preset).is_some() || Region::for_fetch(preset).is_some()
+              });
+            if coding_plan {
+              break;
+            }
             let owner = self.tools.slot.upgrade().ok_or("session is closed")?;
             let app = owner.app.upgrade().ok_or("server is closed")?;
             let accounts = app.get_service_accounts();
@@ -56,7 +69,6 @@ impl Adapter<'_> {
               Permission::WebSearch => app.search.pool_cooling(id, &accounts),
               _ => false,
             };
-            errors.push(e);
             if !cooling {
               break;
             }

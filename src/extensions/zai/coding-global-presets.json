@@ -1,0 +1,35 @@
+{
+  "search": [
+    {
+      "id": "zai_coding_search",
+      "name": "Z.AI GLM Coding Plan (International)",
+      "name_zh": "Z.AI GLM Coding Plan（国际）",
+      "protocol": "coding_plan_mcp",
+      "key": "required",
+      "region": "global",
+      "brand": "Z.AI",
+      "docs_url": "https://docs.z.ai/devpack/mcp/search-mcp-server",
+      "fixed_endpoint": true,
+      "borrows_from": [
+        "zai_coding_global"
+      ],
+      "base_url": "https://api.z.ai/api/mcp/web_search_prime/mcp"
+    }
+  ],
+  "fetch": [
+    {
+      "id": "zai_coding_fetch",
+      "name": "Z.AI GLM Coding Plan (International)",
+      "name_zh": "Z.AI GLM Coding Plan（国际）",
+      "protocol": "coding_plan_mcp",
+      "key": "required",
+      "region": "global",
+      "brand": "Z.AI",
+      "docs_url": "https://docs.z.ai/devpack/mcp/reader-mcp-server",
+      "fixed_endpoint": true,
+      "account_preset": "zai_coding_global",
+      "base_url": "https://api.z.ai",
+      "path": "/api/mcp/web_reader/mcp"
+    }
+  ]
+}

@@ -100,7 +100,7 @@ async fn execute(
   let model = model_override.unwrap_or(&service.model);
   let call = pools
     .route(
-      ("media", &format!("transcription:{selected}")),
+      ("media", &format!("transcription:{selected}"), true),
       format!("media:transcription:{}:{model}", service.preset),
       service.effective_credential_ids(),
       accounts,
