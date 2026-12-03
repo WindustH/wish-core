@@ -3,6 +3,7 @@ use crate::{session::SessionError, storage::StorageError};
 use serde_json::json;
 
 pub const SESSION_ARCHIVING: &str = "session.archiving";
+pub(super) const SESSION_PROVIDER_UNAVAILABLE: &str = "session.provider_unavailable";
 pub const BROWSER_CLIENT_ALREADY_CONNECTED: &str = "browser.client_already_connected";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

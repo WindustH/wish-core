@@ -5,7 +5,11 @@
 //! provider that made the item has written the handoff.
 use super::{Descriptor, SessionSlot};
 use crate::application::{
-  app::App, compaction_item, error::ApplicationError, provider::Provider, sampling,
+  app::App,
+  compaction_item,
+  error::{ApplicationError, SESSION_PROVIDER_UNAVAILABLE},
+  provider::Provider,
+  sampling,
   session_model::SessionModel,
 };
 use crate::{
@@ -154,7 +158,7 @@ impl SessionSlot {
     app.get_provider(&id).map_err(|_| {
       ApplicationError::conflict(format!(
         "session provider '{id}' is unavailable; select an enabled provider and model for this session"
-      )).with_code("session.provider_unavailable")
+      )).with_code(SESSION_PROVIDER_UNAVAILABLE)
     })
   }
   /// The model this session calls a provider through: its client sampled into the index and

@@ -1,7 +1,7 @@
 //! Validate and create a session, including idempotent first-input submission.
 use super::{
   app::App,
-  error::{ApplicationError, blocking},
+  error::{ApplicationError, SESSION_PROVIDER_UNAVAILABLE, blocking},
   instructions::apply_agent_instructions,
   session::{CreateSession, Descriptor, SessionSlot, ToolSwitches},
 };
@@ -73,7 +73,10 @@ impl App {
     if input.metadata.to_string().len() > 64 * 1024 {
       return Err(ApplicationError::invalid("session metadata exceeds 64 KiB"));
     }
-    self.get_provider(&input.provider)?;
+    // Refuse the selected service without publishing the draft or changing the lookup's 404.
+    self
+      .get_provider(&input.provider)
+      .map_err(|error| error.with_code(SESSION_PROVIDER_UNAVAILABLE))?;
     input.config.validate()?;
     if !input.cwd.is_absolute() {
       return Err(ApplicationError::invalid("cwd must be absolute"));
