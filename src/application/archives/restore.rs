@@ -18,7 +18,7 @@ use std::{sync::Arc, time::Duration};
 
 static RESTORE_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 static REQUEST_KEYS: std::sync::LazyLock<
-  crate::utils::keyed_lock::KeyedLocks<String, tokio::sync::Mutex<()>>,
+  crate::utils::keyed_lock::KeyedLocks<String, tokio::sync::Mutex<bool>>,
 > = std::sync::LazyLock::new(Default::default);
 const PARENT_FOLDER: &str = "archive.parent_folder_missing";
 const PROVIDER: &str = "archive.provider_unavailable";
@@ -77,7 +77,10 @@ fn sources(app: &App, id: &str) -> Result<Value, Error> {
 }
 fn plan(app: &App, id: &str) -> Result<Plan, Error> {
   let catalog = sources(app, id)?;
-  let mut package = Package::read(app, id, &catalog)?;
+  if !crate::storage::management::restore::PLATFORM_SUPPORTED {
+    return Err(package::platform_unsupported());
+  }
+  let package = Package::read(app, id, &catalog)?;
   let placements = package
     .members
     .iter()
@@ -92,9 +95,11 @@ fn plan(app: &App, id: &str) -> Result<Plan, Error> {
   for target in placements.iter().map(|p| &p.id).chain(package.folders.iter().map(|f| &f.id)) {
     check_target(app, target)?;
   }
-  let mut warnings = package.validate_engine(app)?;
+  let unavailable = unavailable_providers(app, &package);
+  let mut warnings = package.validate_engine()?;
+  warn(&mut warnings, PROVIDER, unavailable.len() as u64);
   warn(&mut warnings, PARENT_FOLDER, destination.detach.len() as u64);
-  let token = token(id, &package, &destination, &warnings)?;
+  let token = token(id, &package, &destination, &warnings, &unavailable)?;
   let summary =
     warnings.iter().map(|(code, count)| json!({"code":code,"count":count})).collect::<Vec<_>>();
   let result = json!({"kind":package.kind,"root":package.root,"session_count":package.members.len(),"folder_count":package.folders.len(),"warnings":summary});
@@ -105,27 +110,39 @@ fn token(
   package: &Package,
   destination: &Destination,
   warnings: &Warnings,
+  unavailable: &[&str],
 ) -> Result<String, Error> {
-  digest(&("wish-archive-restore-v1", id, &package.digest, &package.folders, destination, warnings))
+  digest(&(
+    "wish-archive-restore-v1",
+    id,
+    &package.digest,
+    &package.folders,
+    destination,
+    warnings,
+    unavailable,
+  ))
+}
+fn unavailable_providers<'a>(app: &App, package: &'a Package) -> Vec<&'a str> {
+  let providers = app.get_providers();
+  package
+    .members
+    .iter()
+    .filter(|(_, member)| {
+      !providers.get(&member.descriptor.provider).is_some_and(|p| p.config.enabled)
+    })
+    .map(|(id, _)| id.as_str())
+    .collect()
 }
 fn verify_plan(app: &App, id: &str, plan: &Plan) -> Result<(), Error> {
   let dest =
     app.management.restore_destination(&plan.destination.placements, &plan.package.folders)?;
   let mut warnings = plan.warnings.clone();
+  let unavailable = unavailable_providers(app, &plan.package);
   warnings.remove(PROVIDER);
-  warn(
-    &mut warnings,
-    PROVIDER,
-    plan
-      .package
-      .members
-      .values()
-      .filter(|member| app.get_provider(&member.descriptor.provider).is_err())
-      .count() as u64,
-  );
+  warn(&mut warnings, PROVIDER, unavailable.len() as u64);
   warnings.remove(PARENT_FOLDER);
   warn(&mut warnings, PARENT_FOLDER, dest.detach.len() as u64);
-  if token(id, &plan.package, &dest, &warnings)? != plan.token {
+  if token(id, &plan.package, &dest, &warnings, &unavailable)? != plan.token {
     return Err(stale());
   }
   Ok(())
@@ -203,7 +220,7 @@ async fn execute(app: Arc<App>, id: String, request: Request) -> Result<Value, E
   // Same-key preflight and capacity admission are serialized until the receipt is durable.
   // An exact replay after that is independent of the semaphore and every destination lock.
   let key_lock = REQUEST_KEYS.get(request_id.clone());
-  let request_gate = match key_lock.clone().try_lock_owned() {
+  let mut request_gate = match key_lock.clone().try_lock_owned() {
     Ok(lock) => lock,
     Err(_) => {
       test_gate("key_waiting", &request_id);
@@ -223,7 +240,15 @@ async fn execute(app: Arc<App>, id: String, request: Request) -> Result<Value, E
   {
     return Err(stale());
   }
-  let _permit = RESTORE_WORK.try_acquire().map_err(|_| busy())?;
+  if *request_gate {
+    return Err(busy());
+  }
+  let _permit = RESTORE_WORK.try_acquire().map_err(|_| {
+    // Coalesce overlapping submissions of a refused key as well. The lock is weak-indexed;
+    // after this wave ends, it does not reserve anything or create a receipt.
+    *request_gate = true;
+    busy()
+  })?;
   let archive = id.clone();
   let owner = app.clone();
   let plan = match crate::application::error::package_work(true, move || {

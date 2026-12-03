@@ -6,6 +6,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+// Publication needs durable directory entries and an atomic no-replace rename of directories.
+// Do not accept operations on platforms without those implementations.
+pub(crate) const PLATFORM_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
 pub(super) const SCHEMA: &str = "
 CREATE INDEX IF NOT EXISTS session_releases_archive ON session_releases(json_extract(pending,'$.archive_id'));
 CREATE TABLE IF NOT EXISTS archive_restore_ops(

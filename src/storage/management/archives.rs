@@ -13,7 +13,8 @@ CREATE INDEX IF NOT EXISTS archive_session ON archives(session_id,archived_at DE
 CREATE INDEX IF NOT EXISTS archive_batch ON archives(batch_id);
 ";
 fn restore_capability(manifest: &mut Value, pending: bool) {
-  let reason = if !matches!(manifest["kind"].as_str(), Some("session" | "session_group" | "folder"))
+  let reason = if !super::restore::PLATFORM_SUPPORTED
+    || !matches!(manifest["kind"].as_str(), Some("session" | "session_group" | "folder"))
   {
     Some("archive.restore_not_supported")
   } else if pending {

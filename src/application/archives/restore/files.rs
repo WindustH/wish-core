@@ -25,6 +25,26 @@ fn stage_root(app: &App) -> PathBuf {
 fn stage(app: &App, intent: &RestoreIntent) -> PathBuf {
   stage_root(app).join(&intent.nonce)
 }
+pub(super) fn make_private(path: &Path) -> Result<(), Error> {
+  let mut builder = fs::DirBuilder::new();
+  builder.recursive(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::DirBuilderExt;
+    builder.mode(0o700);
+  }
+  builder.create(path).map_err(package::file_error)
+}
+pub(super) fn new_file(path: &Path) -> Result<fs::File, Error> {
+  let mut options = fs::OpenOptions::new();
+  options.write(true).create_new(true);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
+  }
+  options.open(path).map_err(package::file_error)
+}
 fn mkdir_private(path: &Path) -> Result<(), Error> {
   let mut builder = fs::DirBuilder::new();
   #[cfg(unix)]

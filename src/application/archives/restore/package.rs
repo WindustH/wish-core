@@ -18,8 +18,8 @@ use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
   collections::{BTreeMap, BTreeSet},
-  fs::{self, File},
-  io::{self, BufRead, BufReader, Read, Seek, Write},
+  fs::File,
+  io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
   path::Path,
 };
 use zip::{CompressionMethod, ZipArchive};
@@ -61,6 +61,11 @@ pub(super) fn supported(kind: &str) -> bool {
 }
 pub(super) fn unsupported() -> Error {
   Error::invalid("Only complete durable session and folder archives can be restored")
+    .with_code("archive.restore_not_supported")
+    .with_kind(ErrorKind::Rejected)
+}
+pub(super) fn platform_unsupported() -> Error {
+  Error::invalid("Archive restoration is unavailable on this server platform")
     .with_code("archive.restore_not_supported")
     .with_kind(ErrorKind::Rejected)
 }
@@ -136,6 +141,64 @@ pub(super) fn checksum(file: &mut File, max: u64) -> Result<(String, u64), Error
   }
   file.rewind().map_err(|_| invalid())?;
   Ok((hex::encode(digest.finalize()), n))
+}
+
+// Before the library builds its central-directory map, cap the native footer's entry count
+// and bytes. Wish never writes comments or multi-disk packages. ZIP64 is a normal writer mode.
+fn footer(file: &mut File, size: u64) -> Result<(u64, usize), Error> {
+  fn read<const N: usize>(file: &mut File, offset: u64) -> Result<[u8; N], Error> {
+    let mut bytes = [0; N];
+    file
+      .seek(SeekFrom::Start(offset))
+      .and_then(|_| file.read_exact(&mut bytes))
+      .map_err(|_| invalid())?;
+    Ok(bytes)
+  }
+  let end = size.checked_sub(22).ok_or_else(invalid)?;
+  let record = read::<22>(file, end)?;
+  let u16_at = |i| u16::from_le_bytes([record[i], record[i + 1]]);
+  let u32_at = |i| u32::from_le_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]);
+  if record[..4] != *b"PK\x05\x06"
+    || u16_at(4) != 0
+    || u16_at(6) != 0
+    || u16_at(8) != u16_at(10)
+    || u16_at(20) != 0
+  {
+    return Err(invalid());
+  }
+  let (mut limit, mut count, mut bytes, mut start) =
+    (end, u16_at(10) as u64, u32_at(12) as u64, u32_at(16) as u64);
+  if end >= 20 {
+    let locator = read::<20>(file, end - 20)?;
+    if locator[..4] == *b"PK\x06\x07" {
+      if locator[4..8] != [0; 4] || locator[16..20] != [1, 0, 0, 0] {
+        return Err(invalid());
+      }
+      let offset = u64::from_le_bytes(locator[8..16].try_into().map_err(|_| invalid())?);
+      if offset.checked_add(56) != Some(end - 20) {
+        return Err(invalid());
+      }
+      let zip64 = read::<56>(file, offset)?;
+      let field =
+        |i: usize| zip64[i..i + 8].try_into().map(u64::from_le_bytes).map_err(|_| invalid());
+      if zip64[..4] != *b"PK\x06\x06"
+        || field(4)? != 44
+        || zip64[16..24] != [0; 8]
+        || field(24)? != field(32)?
+      {
+        return Err(invalid());
+      }
+      (limit, count, bytes, start) = (offset, field(32)?, field(40)?, field(48)?);
+    }
+  }
+  if count > MAX_FILES as u64 || bytes > 32 << 20 {
+    return Err(too_large());
+  }
+  if count == 0 || bytes < count * 46 || start.checked_add(bytes) != Some(limit) {
+    return Err(invalid());
+  }
+  file.rewind().map_err(|_| invalid())?;
+  Ok((start, count as usize))
 }
 
 struct Entries(BTreeMap<String, (usize, u64)>);
@@ -288,7 +351,12 @@ impl Package {
     if catalog["sha256"] != digest || catalog["archive_bytes"] != size {
       return Err(invalid());
     }
+    let (start, count) = footer(&mut file, size)?;
     let mut zip = ZipArchive::new(file).map_err(|_| invalid())?;
+    if zip.central_directory_start() != start || (zip.len() != count && !zip.has_duplicate_names())
+    {
+      return Err(invalid());
+    }
     let mut entries = Entries::scan(&mut zip)?;
     let manifest: Value = entries.json(&mut zip, "manifest.json")?;
     for key in [
@@ -368,6 +436,15 @@ impl Package {
       && manifest["storage_schema_version"] != 4
     {
       return Err(version());
+    }
+    for (record, actual) in [
+      (&manifest["counts"]["sessions"], ids.len()),
+      (&manifest["counts"]["subfolders"], folders.len().saturating_sub(1)),
+      (&manifest["included_sessions"], ids.len()),
+    ] {
+      if !record.is_null() && record.as_u64() != Some(actual as u64) {
+        return Err(invalid());
+      }
     }
     if ids.len() + folders.len() > MAX_MEMBERS {
       return Err(too_large());
@@ -474,7 +551,7 @@ impl Package {
     }
     Ok(Self { kind, root, folders, members, rows, digest, size, zip })
   }
-  pub(super) fn validate_engine(&mut self, app: &App) -> Result<Warnings, Error> {
+  pub(super) fn validate_engine(&self) -> Result<Warnings, Error> {
     // A private in-memory rehearsal gives preview exactly the same typed row/ref checks as
     // publication. Keep the raw byte rows for the eventual insert into the real worker.
     let memory = Storage::open_in_memory(StorageOptions { cache_capacity_bytes: 8 << 20 })
@@ -485,7 +562,7 @@ impl Package {
     })?;
     let mut warnings = Warnings::new();
     for (id, summary) in summaries {
-      self.members[&id].check_files(app, summary, &mut warnings)?;
+      self.members[&id].check_files(summary, &mut warnings)?;
     }
     Ok(warnings)
   }
@@ -501,21 +578,16 @@ impl Package {
       for (sub, owner) in
         [("blobs", stage.join("blobs").join(id)), ("shell", stage.join("shell").join(id))]
       {
-        fs::create_dir_all(&owner).map_err(file_error)?;
+        super::files::make_private(&owner)?;
         if sub == "shell" {
-          fs::create_dir_all(owner.join(".restore-workdir/wish-core").join(id))
-            .map_err(file_error)?;
+          super::files::make_private(&owner.join(".restore-workdir/wish-core").join(id))?;
         }
         for entry in member.files.iter().filter(|entry| entry.name.starts_with(&format!("{sub}/")))
         {
           let destination =
             stage.join(sub).join(id).join(entry.name.split_once('/').ok_or_else(invalid)?.1);
-          fs::create_dir_all(destination.parent().ok_or_else(invalid)?).map_err(file_error)?;
-          let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)
-            .map_err(file_error)?;
+          super::files::make_private(destination.parent().ok_or_else(invalid)?)?;
+          let mut file = super::files::new_file(&destination)?;
           match &entry.data {
             FileData::Verified(index) => {
               let size = self.zip.by_index_data(*index).map_err(|_| invalid())?.size();
@@ -533,12 +605,7 @@ impl Package {
   }
 }
 impl Member {
-  fn check_files(
-    &self,
-    app: &App,
-    summary: RestoreSession,
-    warnings: &mut Warnings,
-  ) -> Result<(), Error> {
+  fn check_files(&self, summary: RestoreSession, warnings: &mut Warnings) -> Result<(), Error> {
     if summary.required_blobs.iter().any(|id| !self.owned.contains(id)) {
       return Err(invalid());
     }
@@ -546,11 +613,6 @@ impl Member {
     // metadata alone may refer to an intentionally pruned file, and is kept unchanged.
     warn(warnings, "archive.external_links_inactive", self.links.len() as u64);
     warn(warnings, "archive.shell_env_redacted", u64::from(self.env_redacted));
-    warn(
-      warnings,
-      "archive.provider_unavailable",
-      u64::from(app.get_provider(&self.descriptor.provider).is_err()),
-    );
     warn(warnings, "archive.workdir_not_reused", 1);
     warn(warnings, "archive.pending_inputs_inactive", summary.queued);
     warn(
@@ -764,11 +826,16 @@ fn member_files(
           sidecars.insert(id.to_owned(), sidecar);
         } else if filename.starts_with(".media-jobs/") {
           let job: Value = read_meta(zip, entry, metadata_bytes, 2 << 20)?;
+          let job_id = filename
+            .strip_prefix(".media-jobs/")
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| blobs::is_blob_id(id) && job["id"].as_str() == Some(id))
+            .ok_or_else(invalid)?;
           let phase = job["phase"].as_str().ok_or_else(invalid)?;
           result.unfinished |= matches!(phase, "running" | "submitting" | "downloading");
           // An archived registry is audit data and must never be installed as a live transport.
           result.files.push(OwnedFile {
-            name: format!("blobs/.archive-captures/media/{}", entry.0),
+            name: format!("blobs/.archive-captures/media/{job_id}.json"),
             data: FileData::Verified(entry.0),
           });
         } else if filename.starts_with(".archive-captures/") {
@@ -784,17 +851,23 @@ fn member_files(
         let name = &short[6..];
         // Task registries/edits and other auxiliary captures are preserved outside the names
         // that TaskManager interprets. No old task ID/path will be admitted as a live task.
-        let mut path = short.to_owned();
-        if name.ends_with("/task.json") && !name.starts_with(".archive-captures/") {
+        let task_capture = name
+          .split_once('/')
+          .is_some_and(|(directory, _)| crate::task::is_execution_id(directory));
+        let registry = name.ends_with("/task.json") && !name.starts_with(".archive-captures/");
+        if registry {
           let task: Value = read_meta(zip, entry, metadata_bytes, 2 << 20)?;
-          result.unfinished |=
-            task["process"]["status"] == "running" || task["process"]["status"] == "Running";
-          path = format!("shell/.archive-captures/{name}");
+          result.unfinished |= task["process"]["status"] == "running";
         } else if name.starts_with(".restore-workdir/") {
           return Err(invalid());
         } else {
           stream(zip, entry, &mut io::sink(), || app.lifecycle.stop.is_cancelled())?;
         }
+        let path = if task_capture || registry {
+          format!("shell/.archive-captures/{name}")
+        } else {
+          short.to_owned()
+        };
         result.files.push(OwnedFile { name: path, data: FileData::Verified(entry.0) });
       }
       _ => return Err(invalid()),
