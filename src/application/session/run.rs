@@ -36,7 +36,7 @@ pub enum Operation {
 /// paused: old permissions cannot be recovered from queue membership or replayed receipts.
 pub(super) struct DeferredDelivery {
   paused: bool,
-  active: bool,
+  active: Option<Operation>,
   claimed: Option<EntryId>,
   ticket: Option<Uuid>,
   fresh_steers: HashSet<EntryId>,
@@ -47,14 +47,14 @@ impl DeferredDelivery {
     Ok(Self {
       paused: super::super::input::QUEUE_MODE_AVAILABLE
         && session.first_deferred_input()?.is_some(),
-      active: false,
+      active: None,
       claimed: None,
       ticket: None,
       fresh_steers: HashSet::new(),
     })
   }
   fn issue(&mut self) -> Option<Uuid> {
-    if self.paused || self.active || self.ticket.is_some() {
+    if self.paused || self.active == Some(Operation::Run) || self.ticket.is_some() {
       return None;
     }
     let ticket = Uuid::new_v4();
@@ -166,13 +166,15 @@ impl SessionSlot {
       }
       let exact = (!appended).then_some(entry);
       self.schedule_for(app, Scheduled::Steer(exact));
-    } else if appended && !delivery.active {
+    } else if appended && delivery.active != Some(Operation::Run) {
       match self.sender.first_deferred_input() {
         Ok(Some(first)) => {
           // If the only paused entries were removed, a truly new idle Q is not held by them.
           if first == entry {
             delivery.paused = false;
           }
+          // A manual compact owns the mutex but is not a chat run. Grant independently from
+          // this fresh send; its worker will wait for the owner and recheck stop and FIFO.
           if let Some(ticket) = delivery.issue() {
             self.schedule_for(app, Scheduled::Deferred(ticket));
           }
@@ -326,7 +328,7 @@ impl SessionSlot {
     claimed: Option<EntryId>,
   ) -> Result<ExecutionControl, ApplicationError> {
     let control = self.begin_operation(session, operation)?;
-    delivery.active = true;
+    delivery.active = Some(operation);
     if operation == Operation::Run {
       delivery.ticket = None;
     }
@@ -393,7 +395,7 @@ impl SessionSlot {
     let settled = self.finish_operation(&mut session, operation, result);
     session.claim_deferred_input(None);
     delivery.claimed = None;
-    delivery.active = false;
+    delivery.active = None;
     if super::super::input::QUEUE_MODE_AVAILABLE && operation == Operation::Run {
       if normal && settled {
         if user_started {
@@ -423,6 +425,10 @@ impl SessionSlot {
           delivery.fresh_steers.clear();
         }
       }
+    } else if operation == Operation::Compact && !normal && delivery.ticket.is_some() {
+      // A failure must revoke a previously issued idle permit. Completed compact itself
+      // grants nothing: only an actual fresh submit could already have issued that permit.
+      delivery.pause();
     }
   }
   /// Compacts the context, with a pending selection applied first so the model that continues the
