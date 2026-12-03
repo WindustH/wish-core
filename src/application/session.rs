@@ -28,7 +28,7 @@ use crate::application::{
 use crate::{
   executor::ExecutionControl,
   protocol::Message,
-  session::{EntryId, Session, SessionConfig, SessionReader, SessionSender},
+  session::{EntryId, Session, SessionConfig, SessionReader, SessionSender, SettingsCommit},
   task::{ShellCommand, TaskConfig},
   utils::time::Timestamp,
 };
@@ -83,6 +83,30 @@ pub struct Descriptor {
 impl Descriptor {
   fn stamp(&mut self) {
     self.updated_at = self.updated_at.max(Timestamp::now().0);
+  }
+  fn settings_commit(&self) -> SettingsCommit {
+    SettingsCommit {
+      revision: self.revision,
+      updated_at: self.updated_at,
+      name: self.name.clone(),
+      provider: self.provider.clone(),
+      pending: self.pending_selection.as_ref().map(|p| (p.provider.clone(), p.config.clone())),
+    }
+  }
+  /// Replay only newer committed settings; a later catalog edit already contains these settings
+  /// or intentionally changed them. The catalog still owns placement, permissions and resources.
+  pub(super) fn restore_settings_commit(&mut self, commit: Option<&SettingsCommit>) -> bool {
+    let Some(commit) = commit.filter(|commit| commit.revision > self.revision) else {
+      return false;
+    };
+    self.name.clone_from(&commit.name);
+    self.provider.clone_from(&commit.provider);
+    self.pending_selection = commit.pending.as_ref().map(|(provider, config)| {
+      selection::PendingSelection { provider: provider.clone(), config: config.clone() }
+    });
+    self.revision = commit.revision;
+    self.updated_at = self.updated_at.max(commit.updated_at);
+    true
   }
 }
 #[derive(Deserialize)]
@@ -333,6 +357,39 @@ impl SessionSlot {
     self.announce_change();
     Ok(())
   }
+  /// Commit settings and their revision at one durable point in the engine. Readers and
+  /// other descriptor writers cannot see the edit without its new revision. The catalog
+  /// mirror may fail after commit; that cannot turn an accepted edit into a reported failure.
+  pub(super) fn edit_settings(
+    &self,
+    session: &mut Session,
+    if_match: Option<&str>,
+    config: Option<SessionConfig>,
+    metadata: Option<Value>,
+    custom: Option<String>,
+    edit: impl FnOnce(&mut Descriptor),
+  ) -> Result<(), ApplicationError> {
+    let mut descriptor = self.descriptor.write().unwrap();
+    self.require_live()?;
+    expect_revision(if_match, descriptor.revision)?;
+    let mut next = descriptor.clone();
+    edit(&mut next);
+    next.revision = next
+      .revision
+      .checked_add(1)
+      .filter(|n| i64::try_from(*n).is_ok())
+      .ok_or_else(|| ApplicationError::internal("session revision exhausted"))?;
+    next.stamp();
+    session.edit_settings(config, metadata, custom, next.settings_commit())?;
+    self.refresh_status(session);
+    *descriptor = next;
+    if let Err(error) = self.management.save(&self.index_record(&descriptor)) {
+      eprintln!("publishing committed session settings: {error}");
+    }
+    drop(descriptor);
+    self.announce_change();
+    Ok(())
+  }
   /// Refuses an edit made against a revision the descriptor has moved past.
   pub fn check_revision(&self, if_match: Option<&str>) -> Result<(), ApplicationError> {
     expect_revision(if_match, self.descriptor.read().unwrap().revision)
@@ -345,7 +402,7 @@ impl SessionSlot {
   }
   /// The session as the API shows it.
   pub fn describe(&self) -> Value {
-    let mut record = self.detail_record(&self.get_descriptor());
+    let mut record = self.detail_record(&self.descriptor.read().unwrap());
     project_record(&mut record);
     record
   }
@@ -420,6 +477,9 @@ impl SessionSlot {
   pub(super) fn set_parent(&self, parent: Option<&str>) -> Result<(), ApplicationError> {
     let mut descriptor = self.descriptor.write().unwrap();
     self.require_live()?;
+    // set_parent allocates a revision from the catalog. Catch it up first so it cannot reuse
+    // a revision already committed in the engine while the mirror was unavailable.
+    self.management.save(&self.index_record(&descriptor))?;
     let changed = self.management.set_parent(&descriptor.id, parent)?;
     let updated_at = changed["updated_at"]
       .as_u64()

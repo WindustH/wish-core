@@ -398,6 +398,8 @@ impl App {
     session: Session,
     initial_folder: Option<&str>,
   ) -> Result<Arc<SessionSlot>, ApplicationError> {
+    let mut descriptor = descriptor;
+    let recovered = descriptor.restore_settings_commit(session.settings_commit());
     let slot = SessionSlot::open(self, descriptor, session).await?;
     {
       let mut session = slot.session.lock().await;
@@ -412,7 +414,14 @@ impl App {
         slot.refresh_status(&session);
       }
     }
-    slot.persist_index_in(initial_folder)?;
+    if let Err(error) = slot.persist_index_in(initial_folder) {
+      if !recovered || initial_folder.is_some() {
+        return Err(error);
+      }
+      // Even if the catalog is still not writable after a restart, the detail and mutation
+      // paths on this owner must honor the durable revision and descriptor from the engine.
+      eprintln!("replaying committed session settings: {error}");
+    }
     Ok(slot)
   }
 

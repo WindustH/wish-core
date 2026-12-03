@@ -18,6 +18,7 @@ mod tool;
 pub use crate::storage::chat_run_projection::{ChatRunOutcome, LastRun, UnseenCompletion};
 #[allow(unused_imports)] // wish-test
 pub use config::RunOptions;
+pub(crate) use config::SettingsCommit;
 pub use config::{SessionConfig, ToolMode};
 pub use context::{
   CompactionConfig, CompactionReason, Generation, GenerationId, GenerationStatus, TokenEstimator,

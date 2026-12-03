@@ -38,6 +38,8 @@ pub(super) struct SessionRecord {
   pub(super) active_model_call: Option<ModelCallId>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub(super) last_run: Option<super::LastRun>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(super) settings_commit: Option<super::SettingsCommit>,
 }
 
 /// The kind each stored session type is kept under. These strings are part of the database format:

@@ -159,7 +159,7 @@ impl SessionSlot {
     Ok(cleared)
   }
   pub fn get_status(&self) -> StatusView {
-    self.view_status(&self.get_descriptor())
+    self.view_status(&self.descriptor.read().unwrap())
   }
   /// The status as the API shows it for this descriptor.
   pub(super) fn view_status(&self, descriptor: &Descriptor) -> StatusView {

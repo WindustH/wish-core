@@ -161,9 +161,7 @@ async fn update_idle(
         selection = Some(Selection::Made(provider));
       }
     }
-    session.edit_settings(immediate, metadata, custom)?;
-    slot.refresh_status(&session);
-    slot.edit_descriptor(if_match.as_deref(), |next| {
+    slot.edit_settings(&mut session, if_match.as_deref(), immediate, metadata, custom, |next| {
       if let Some(name) = name {
         next.name = name;
       }
@@ -175,7 +173,6 @@ async fn update_idle(
         }
         None => {}
       }
-      Ok(())
     })?;
     Ok(slot.describe())
   })
@@ -274,8 +271,19 @@ pub(super) async fn prepare_release(
     }
   }
   let db = app.management.clone();
+  let storage = app.storage.clone();
   let target = id.to_owned();
-  let record = blocking(move || Ok(db.read(&target)?)).await?;
+  let record = blocking(move || {
+    let mut record = db.read(&target)?;
+    let mut descriptor: super::session::Descriptor =
+      serde_json::from_value(record["session"].clone()).map_err(ApplicationError::internal)?;
+    let committed = Session::read_settings_commit(&storage, &target)?;
+    if descriptor.restore_settings_commit(committed.as_ref()) {
+      record["session"] = serde_json::to_value(descriptor).map_err(ApplicationError::internal)?;
+    }
+    Ok(record)
+  })
+  .await?;
   let (parent_id, journal) = release_metadata(id, &record)?;
   Ok(ReleaseTarget {
     parent_id,

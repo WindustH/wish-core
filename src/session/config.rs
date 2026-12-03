@@ -1,4 +1,4 @@
-use super::{Session, SessionError, SessionEvent};
+use super::{Session, SessionError, SessionEvent, persistence::SessionRecord};
 use crate::protocol::model_use::{
   request::{PromptCache, ReasoningConfig},
   tool::Tool,
@@ -57,7 +57,34 @@ impl SessionConfig {
   }
 }
 
+/// Latest descriptor settings committed with the engine edit. The catalog is only its mirror.
+/// No path, owner, permissions, environment, or instructions text is duplicated here.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SettingsCommit {
+  pub revision: u64,
+  pub updated_at: u64,
+  pub name: String,
+  pub provider: String,
+  pub pending: Option<(String, SessionConfig)>,
+}
+
 impl Session {
+  pub(crate) fn settings_commit(&self) -> Option<&SettingsCommit> {
+    self.record.settings_commit.as_ref()
+  }
+  pub(crate) fn read_settings_commit(
+    storage: &crate::storage::Storage,
+    id: &str,
+  ) -> Result<Option<SettingsCommit>, SessionError> {
+    let key = Self::build_key(id);
+    storage.rehearse(move |tx| match tx.load_object::<SessionRecord>(&key) {
+      Ok(record) => Ok(record.settings_commit.clone()),
+      Err(crate::storage::StorageError::NotFound(_)) => Ok(None),
+      Err(error) => Err(error.into()),
+    })
+  }
+
   pub fn get_metadata(&self) -> &Value {
     &self.record.metadata
   }
@@ -77,15 +104,13 @@ impl Session {
     config: Option<SessionConfig>,
     metadata: Option<Value>,
     custom: Option<String>,
+    commit: SettingsCommit,
   ) -> Result<(), SessionError> {
     self.require_stable()?;
     if let Some(config) = &config {
       config.validate()?;
     }
-    if config.is_none() && metadata.is_none() && custom.is_none() {
-      return Ok(());
-    }
-    self.update(move |tx| {
+    self.update_with_durability(true, move |tx| {
       if let Some(config) = config {
         tx.put_config(config)?;
       }
@@ -95,8 +120,12 @@ impl Session {
       if let Some(custom) = custom {
         tx.put_custom_instructions(custom)?;
       }
+      tx.record.settings_commit = Some(commit);
+      settings_edit_gate("before_commit");
       Ok(())
-    })
+    })?;
+    settings_edit_gate("after_commit");
+    Ok(())
   }
 }
 
@@ -215,4 +244,16 @@ impl Session {
       Ok(())
     })
   }
+}
+
+// A special test binary parks at the exact transaction boundary until the harness kills it.
+fn settings_edit_gate(point: &str) {
+  #[cfg(feature = "settings-edit-test-faults")]
+  if std::env::var("WISH_SETTINGS_EDIT_TEST_POINT").as_deref() == Ok(point)
+    && let Some(marker) = std::env::var_os("WISH_SETTINGS_EDIT_TEST_MARKER")
+    && std::fs::write(marker, point).is_ok()
+  {
+    std::thread::park_timeout(std::time::Duration::from_secs(15));
+  }
+  let _ = point;
 }

@@ -439,6 +439,9 @@ fn settle(
       images(&entry.message, &mut result.required_blobs)?;
     }
   }
+  // Only live owners use the local descriptor commit fence. Restore uses its separately
+  // validated, scrubbed descriptor and never replays selection from this live overlay.
+  tx.record.settings_commit = None;
   safe_context(&mut tx)?;
   tx.store.save_object(key, &*tx.record)?;
   Ok(result)

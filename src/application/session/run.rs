@@ -69,9 +69,9 @@ impl SessionSlot {
     operation: Operation,
   ) -> Result<(), ApplicationError> {
     self.check_admission()?;
-    let provider = self.execution_provider(app)?;
     let mut session = self.lock_idle_or_conflict().await?;
     let _admission = self.admit()?;
+    let provider = self.execution_provider(app)?;
     if !self.settle_abandoned(&mut session)? {
       return Err(ApplicationError::conflict(
         "session has unfinished execution; inspect persisted state",
