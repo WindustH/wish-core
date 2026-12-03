@@ -224,6 +224,7 @@ impl App {
       ),
     });
     super::archives::recover(&app).await?;
+    super::chat_run_projection::repair(&app).await?;
     crate::application::credentials::start_refresh_worker(&app);
     super::draft_uploads::start_reaper(&app);
     super::session_reclaim::start(&app);
@@ -235,6 +236,9 @@ impl App {
           _ = reaper.lifecycle.stop.cancelled() => break,
           _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
             reaper.mcp.reap();
+            if let Err(error) = super::chat_run_projection::repair(&reaper).await {
+              eprintln!("chat run projection repair: {error}");
+            }
             reaper.reap_sessions(reaper.started.elapsed().as_secs()).await;
             if reclaimed_at.elapsed() >= std::time::Duration::from_secs(60) {
               reclaimed_at = std::time::Instant::now();

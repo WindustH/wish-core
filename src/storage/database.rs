@@ -148,7 +148,7 @@ impl Storage {
     R: Send + 'static,
     E: From<StorageError> + Send + 'static,
   {
-    self.run_transaction(edit, true)
+    self.run_transaction(edit, true, false)
   }
   /// Runs `edit` like [`Storage::transaction`], then rolls it back: what it returns tells what
   /// the edit would do, and nothing changes.
@@ -160,12 +160,24 @@ impl Storage {
     R: Send + 'static,
     E: From<StorageError> + Send + 'static,
   {
-    self.run_transaction(edit, false)
+    self.run_transaction(edit, false, false)
+  }
+  pub(crate) fn transaction_with_sync<R, E>(
+    &self,
+    sync: bool,
+    edit: impl FnOnce(&mut Transaction<'_>) -> Result<R, E> + Send + 'static,
+  ) -> Result<R, E>
+  where
+    R: Send + 'static,
+    E: From<StorageError> + Send + 'static,
+  {
+    self.run_transaction(edit, true, sync)
   }
   fn run_transaction<R, E>(
     &self,
     edit: impl FnOnce(&mut Transaction<'_>) -> Result<R, E> + Send + 'static,
     commit: bool,
+    sync: bool,
   ) -> Result<R, E>
   where
     R: Send + 'static,
@@ -173,20 +185,37 @@ impl Storage {
   {
     self
       .dispatch(move |database| {
-        let sql = database.connection.transaction().map_err(StorageError::from).map_err(E::from)?;
-        let mut tx = Transaction { sql, cache: &mut database.cache, dirty: HashSet::new() };
-        let result = edit(&mut tx)?;
-        let Transaction { sql, cache, dirty } = tx;
-        if commit {
-          sql.commit().map_err(StorageError::from).map_err(E::from)?;
-          for key in dirty {
-            cache.invalidate(&key);
-          }
-        } else {
-          // The cache never took a value the edit wrote, so there is nothing to evict.
-          sql.rollback().map_err(StorageError::from).map_err(E::from)?;
+        // This connection is owned by one storage worker. Restore NORMAL between jobs.
+        if sync {
+          database
+            .connection
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(StorageError::from)
+            .map_err(E::from)?;
         }
-        Ok(result)
+        let result = (|| {
+          let sql =
+            database.connection.transaction().map_err(StorageError::from).map_err(E::from)?;
+          let mut tx = Transaction { sql, cache: &mut database.cache, dirty: HashSet::new() };
+          let result = edit(&mut tx)?;
+          let Transaction { sql, cache, dirty } = tx;
+          if commit {
+            sql.commit().map_err(StorageError::from).map_err(E::from)?;
+            for key in dirty {
+              cache.invalidate(&key);
+            }
+          } else {
+            // The cache never took a value the edit wrote, so there is nothing to evict.
+            sql.rollback().map_err(StorageError::from).map_err(E::from)?;
+          }
+          Ok(result)
+        })();
+        if sync && let Err(error) = database.connection.pragma_update(None, "synchronous", "NORMAL")
+        {
+          // Do not turn a committed transaction into an apparent failure.
+          eprintln!("restoring SQLite synchronous mode: {error}");
+        }
+        result
       })
       .map_err(E::from)?
   }
@@ -372,6 +401,7 @@ impl Database {
     )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     super::history_index::create_schema(&tx)?;
+    tx.execute_batch(super::chat_run_projection::SCHEMA)?;
     tx.commit()?;
     Ok(Self { connection, cache: Cache::new(options.cache_capacity_bytes) })
   }

@@ -166,6 +166,23 @@ fn validate_rows(key: &str, rows: &mut ArchiveRows) -> Result<SessionRecord, Ses
   if record.queue_head > rows.lists[&record.queue.0].length || record.active == record.standby {
     return Err(invalid());
   }
+  if let Some(run) = record.last_run {
+    let history = &rows.lists[&record.history.0];
+    let index = usize::try_from(run.sequence).map_err(|_| invalid())?;
+    let bytes = history.items.get(index).ok_or_else(invalid)?;
+    // Pruning may release the history and its event but must not remove last_run from the header.
+    if !bytes.is_empty() {
+      let HistoryItem::Event(event) = decode::<HistoryRecord>(bytes)?.item else {
+        return Err(invalid());
+      };
+      let index = usize::try_from(event.0).map_err(|_| invalid())?;
+      let bytes = rows.lists[&record.events.0].items.get(index).ok_or_else(invalid)?;
+      if !matches!(decode::<SessionEvent>(bytes)?, SessionEvent::ChatRunSettled { outcome } if outcome == run.outcome)
+      {
+        return Err(invalid());
+      }
+    }
+  }
   let mut found_batch = false;
   for (name, list) in &rows.lists {
     let fixed = [

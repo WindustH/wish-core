@@ -10,6 +10,7 @@ pub(crate) mod bridge;
 pub(crate) mod bridge_access;
 pub(crate) mod browser;
 pub(crate) mod browser_login;
+pub(crate) mod chat_run_projection;
 mod coding_plan;
 pub(crate) mod compaction_item;
 pub(crate) mod config;

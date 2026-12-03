@@ -3,6 +3,7 @@ mod config;
 mod context;
 mod error;
 pub mod history;
+mod last_run;
 mod lifecycle;
 mod machine;
 mod persistence;
@@ -13,6 +14,7 @@ mod restore;
 pub mod statistics;
 mod tool;
 
+pub use crate::storage::chat_run_projection::{ChatRunOutcome, LastRun, UnseenCompletion};
 #[allow(unused_imports)] // wish-test
 pub use config::RunOptions;
 pub use config::{SessionConfig, ToolMode};

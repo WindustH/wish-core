@@ -4,7 +4,8 @@ use super::{Descriptor, SessionSlot};
 use crate::{
   protocol::StreamEvent,
   session::{
-    GenerationId, RunOutcome, Session, SessionConfig, SessionEvent, SessionPhase, SessionState,
+    GenerationId, LastRun, RunOutcome, Session, SessionConfig, SessionEvent, SessionPhase,
+    SessionState, UnseenCompletion,
     statistics::{ModelCallPurpose, ModelCallStatus},
   },
 };
@@ -31,6 +32,11 @@ pub struct SessionStatus {
   /// How the last operation ended, until the status is next read from the session.
   #[serde(skip_serializing_if = "Option::is_none")]
   last_operation: Option<Value>,
+  /// Most recent committed chat-loop settlement; independent of the current operation or phase.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  last_run: Option<LastRun>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub(super) unseen_completion: Option<UnseenCompletion>,
 }
 impl SessionStatus {
   /// The status of a session no operation runs on.
@@ -47,6 +53,8 @@ impl SessionStatus {
       standby_preparing: false,
       context_tokens: context_tokens(session),
       last_operation: None,
+      last_run: session.last_run(),
+      unseen_completion: None,
     }
   }
   /// Marks an operation begun.
@@ -57,7 +65,13 @@ impl SessionStatus {
   }
   /// Small global change event: never broadcast config or stored messages here.
   pub(super) fn activity(&self) -> Value {
-    json!({"phase":self.phase,"running":self.running,"running_since":self.running_since})
+    let mut activity =
+      json!({"phase":self.phase,"running":self.running,"running_since":self.running_since});
+    if let Some(run) = self.last_run {
+      activity["last_run"] = json!(run);
+      activity["unseen_completion"] = json!(self.unseen_completion);
+    }
+    activity
   }
   /// The status once an operation ended, reporting how.
   pub fn after_operation(session: &Session, ending: Value) -> Self {
@@ -116,7 +130,30 @@ impl SessionSlot {
   }
   /// Reads the status afresh from the session, which no operation holds.
   pub fn refresh_status(&self, session: &Session) {
-    *self.status.lock().unwrap() = SessionStatus::read(session);
+    let mut status = self.status.lock().unwrap();
+    let unseen = status.unseen_completion;
+    *status = SessionStatus::read(session);
+    status.unseen_completion =
+      unseen.filter(|mark| status.last_run.is_some_and(|run| run.sequence == mark.sequence));
+  }
+  pub(in crate::application) fn see_completion(
+    &self,
+    storage: &crate::storage::Storage,
+    key: &str,
+    mark: UnseenCompletion,
+  ) -> Result<
+    Option<crate::storage::chat_run_projection::ChatRunProjection>,
+    crate::storage::StorageError,
+  > {
+    let mut status = self.status.lock().unwrap();
+    if status.unseen_completion != Some(mark) {
+      return Ok(None);
+    }
+    let cleared = storage.see_completion(key.to_owned(), mark)?;
+    if cleared.is_some() {
+      status.unseen_completion = None;
+    }
+    Ok(cleared)
   }
   pub fn get_status(&self) -> StatusView {
     self.view_status(&self.get_descriptor())

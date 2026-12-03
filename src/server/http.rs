@@ -140,6 +140,7 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route("/sessions/{id}/environment", get(sessions::environment))
     .route("/sessions/{id}/messages", post(sessions::enqueue))
     .route("/sessions/{id}/input", post(content::input))
+    .route("/sessions/{id}/completion-seen", post(sessions::completion_seen))
     .route("/sessions/{id}/queue/{entry}", delete(manage::cancel_input).patch(manage::move_input))
     .route("/sessions/{id}/websites", post(website::create))
     .route("/sessions/{id}/blobs/{blob}/website", post(website::open))

@@ -13,7 +13,7 @@ use super::{
 use crate::application::{app::App, error::ApplicationError, provider::Provider};
 use crate::{
   executor::{self, BoundaryResult, ExecutionControl},
-  session::{EntryId, RunOutcome, Session, SessionError},
+  session::{ChatRunOutcome, EntryId, RunOutcome, Session, SessionError},
 };
 use serde_json::json;
 use std::sync::{Arc, atomic::Ordering};
@@ -235,7 +235,7 @@ impl SessionSlot {
       }
       Operation::Compact => Box::pin(self.compact(&mut session, &model, &control)).await,
     };
-    self.finish_operation(&mut session, result);
+    self.finish_operation(&mut session, operation, result);
   }
   /// Compacts the context, with a pending selection applied first so the model that continues the
   /// session writes the summary.
@@ -266,21 +266,59 @@ impl SessionSlot {
   }
   /// Ends an operation: settles a session a failure left mid-step, reports the ending in the status
   /// and to live clients, and saves the model calls and the index record.
-  fn finish_operation(&self, session: &mut Session, result: Result<RunOutcome, SessionError>) {
+  fn finish_operation(
+    &self,
+    session: &mut Session,
+    operation: Operation,
+    result: Result<RunOutcome, SessionError>,
+  ) {
     *self.control.lock().unwrap() = None;
     if result.is_err() && !session.get_state().is_stable() {
       let _ = session.settle_interrupted();
     }
     self.tools.clear_publications();
     let failed = !matches!(&result, Ok(RunOutcome::Completed | RunOutcome::Interrupted));
-    let ending = match result {
-      Ok(outcome) => json!({"type":"operation_finished","outcome":web_outcome(&outcome)}),
-      Err(error) => failed_operation(error.into()),
+    let (ending, settlement) = {
+      let descriptor = self.get_descriptor();
+      // Hold the status publication lock through committing and announcing this state. A receipt
+      // cannot clear it and then be followed by the same token from this live signal.
+      let mut status = self.status.lock().unwrap();
+      let settlement = if operation == Operation::Run {
+        match session.settle_chat_run(ChatRunOutcome::from(&result)) {
+          Ok(projection) => Some(projection),
+          Err(error) => {
+            eprintln!("chat run settlement: {error}");
+            None
+          }
+        }
+      } else {
+        None
+      };
+      let mut ending = match result {
+        Ok(outcome) => json!({"type":"operation_finished","outcome":web_outcome(&outcome)}),
+        Err(error) => failed_operation(error.into()),
+      };
+      if let Some(projection) = settlement {
+        ending["last_run"] = json!(projection.run);
+      }
+      let unseen = settlement.map_or(status.unseen_completion, |value| value.unseen);
+      *status = SessionStatus::after_operation(session, ending.clone());
+      status.unseen_completion = unseen;
+      if let Some(projection) = settlement {
+        // Make the list's lightweight projection visible before emitting the live edge. A
+        // failed catalog write leaves a durable dirty row for repair, not another live edge.
+        if let Err(error) = self.management.project_chat_run(&descriptor.id, projection) {
+          eprintln!("chat run index: {error}");
+        }
+        let _ = self.global_events.send(json!({"type":"session_run_settled","id":descriptor.id,
+          "name":descriptor.name,"parent_id":descriptor.parent_id,"last_run":projection.run,
+          "unseen_completion":projection.unseen}));
+      }
+      (ending, settlement)
     };
     if failed {
       self.announce_failure(&ending);
     }
-    *self.status.lock().unwrap() = SessionStatus::after_operation(session, ending.clone());
     self.descriptor.write().unwrap().stamp();
     let (descriptor, calls) = (self.get_descriptor(), self.reader.get_model_calls());
     if let Err(error) = crate::application::sampling::persist_model_calls(
@@ -291,8 +329,17 @@ impl SessionSlot {
     ) {
       eprintln!("call index: {error}");
     }
-    if let Err(error) = self.persist_index() {
-      eprintln!("session index: {error}");
+    match self.persist_index() {
+      Ok(()) => {
+        if let Some(run) = settlement
+          && let Some(app) = self.app.upgrade()
+        {
+          if let Err(error) = app.storage.ack_chat_run(Session::build_key(&descriptor.id), run) {
+            eprintln!("acknowledging chat run projection: {error}");
+          }
+        }
+      }
+      Err(error) => eprintln!("session index: {error}"),
     }
     let _ = self.events.send(ending);
   }

@@ -54,6 +54,20 @@ pub async fn enqueue(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
   Ok((StatusCode::CREATED, Json(session_commands::enqueue(app, id, message).await?)))
 }
+pub async fn completion_seen(
+  State(app): State<Arc<App>>,
+  Path(id): Path<String>,
+  body: Result<
+    Json<crate::application::chat_run_projection::Seen>,
+    axum::extract::rejection::JsonRejection,
+  >,
+) -> Result<StatusCode, ApiError> {
+  let Json(request) = body.map_err(|_| {
+    crate::application::error::ApplicationError::invalid("invalid completion receipt")
+  })?;
+  crate::application::chat_run_projection::see(app, id, request).await?;
+  Ok(StatusCode::NO_CONTENT)
+}
 pub async fn set_config(
   State(app): State<Arc<App>>,
   Path(id): Path<String>,

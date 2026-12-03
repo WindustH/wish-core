@@ -106,6 +106,11 @@ pub enum SessionEvent {
     turn: usize,
   },
   Finished(RunOutcome),
+  /// The enclosing chat operation actually returned. Unlike `Finished`, not a machine segment
+  /// boundary, manual compaction, or synthetic recovery event.
+  ChatRunSettled {
+    outcome: crate::session::ChatRunOutcome,
+  },
   GenerationPrepared {
     generation: GenerationId,
     entries: ListId,
@@ -136,6 +141,7 @@ impl SessionEvent {
         | Self::InputsConsumed { .. }
         | Self::GenerationPrepared { .. }
         | Self::GenerationActivated { .. }
+        | Self::ChatRunSettled { .. }
         | Self::Application(_)
     )
   }
@@ -169,6 +175,7 @@ impl SessionEvent {
       Self::ToolFinished { .. } => "ToolFinished",
       Self::StableBoundary { .. } => "StableBoundary",
       Self::Finished(..) => "Finished",
+      Self::ChatRunSettled { .. } => "ChatRunSettled",
       Self::GenerationPrepared { .. } => "GenerationPrepared",
       Self::GenerationActivated { .. } => "GenerationActivated",
       Self::Application(..) => "Application",

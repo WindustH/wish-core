@@ -34,6 +34,8 @@ pub(super) struct SessionRecord {
   pub(super) next_list_id: u64,
   pub(super) model_calls: ListId,
   pub(super) active_model_call: Option<ModelCallId>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(super) last_run: Option<super::LastRun>,
 }
 
 /// The kind each stored session type is kept under. These strings are part of the database format:
@@ -71,6 +73,14 @@ impl Session {
     &mut self,
     apply: impl FnOnce(&mut SessionTransaction<'_, '_>) -> Result<R, SessionError> + Send + 'static,
   ) -> Result<R, SessionError> {
+    self.update_with_durability(false, apply)
+  }
+  /// Commit the engine outcome before publishing it into the separately durable management DB.
+  pub(super) fn update_with_durability<R: Send + 'static>(
+    &mut self,
+    sync: bool,
+    apply: impl FnOnce(&mut SessionTransaction<'_, '_>) -> Result<R, SessionError> + Send + 'static,
+  ) -> Result<R, SessionError> {
     let _queue_mutation = self
       .queue_size
       .mutation
@@ -80,7 +90,7 @@ impl Session {
     let key = self.key.clone();
     let recorded_at = Timestamp::now();
     let (result, record, queued) =
-      self.storage.transaction(move |store| -> Result<_, SessionError> {
+      self.storage.transaction_with_sync(sync, move |store| -> Result<_, SessionError> {
         let result =
           apply(&mut SessionTransaction { record: &mut record, store, key: &key, recorded_at })?;
         store.save_object(&key, &record)?;

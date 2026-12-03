@@ -204,7 +204,16 @@ impl SessionSlot {
     shell_config.live_env = aliases.environment.clone();
     let alias_notice = aliases.needs_notice();
     let switches = descriptor.tools;
-    let status = Mutex::new(SessionStatus::read(&session));
+    let mut status = SessionStatus::read(&session);
+    if let Some(run) = session.last_run() {
+      let storage = app.storage.clone();
+      let key = Session::build_key(&descriptor.id);
+      status.unseen_completion = blocking(move || Ok(storage.chat_run_projection(key, false)?))
+        .await?
+        .filter(|projection| projection.run == run)
+        .and_then(|projection| projection.unseen);
+    }
+    let status = Mutex::new(status);
     let (events, _) = broadcast::channel(256);
     let slot = Arc::new_cyclic(|slot| Self {
       tools: SessionTools::new(slot.clone(), shell_config, &session, &descriptor.id),
@@ -352,9 +361,11 @@ impl SessionSlot {
     // Never expose raw shell environment values on the global event stream.
     let mut record = json!({"session":descriptor});
     project_record(&mut record);
+    // Keep broadcast order relative to status writes, not just snapshot acquisition order.
+    let status = self.status.lock().unwrap();
     let mut event = json!({"type":"session_changed", "id":descriptor.id,
       "parent_id":descriptor.parent_id, "session":record["session"].take(),
-      "status":self.status.lock().unwrap().activity()});
+      "status":status.activity()});
     if let Some(previous) = previous {
       event["previous_parent_id"] = json!(previous);
     }

@@ -393,8 +393,10 @@ fn install(app: &App, intent: &RestoreIntent, mut plan: Plan) -> Result<(), Erro
     &plan.result,
   )?;
   fault("published");
+  let session_ids: Vec<_> = sessions.iter().map(|(id, _)| id).collect();
+  let _ = app.events.send(json!({"type":"archive_restored","archive_id":intent.archive_id,
+    "request_id":intent.request_id,"session_ids":session_ids}));
   let _ = app.events.send(json!({"type":"list_changed"}));
-  let _=app.events.send(json!({"type":"archive_restored","archive_id":intent.archive_id,"request_id":intent.request_id}));
   let item = Consumption {
     archive_id: intent.archive_id.clone(),
     request_id: intent.request_id.clone(),

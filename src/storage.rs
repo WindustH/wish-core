@@ -12,6 +12,7 @@ pub mod archive;
 pub mod blobs;
 mod cache;
 pub mod calendar;
+pub(crate) mod chat_run_projection;
 pub mod data_dir;
 mod database;
 pub mod files;

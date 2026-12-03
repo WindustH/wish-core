@@ -184,6 +184,11 @@ pub(super) fn write_session(
   include: Include,
   w: &mut Writer,
 ) -> Result<(), Error> {
+  // Portable run facts travel with the engine header, but the management receipt belongs
+  // only to this live session incarnation.
+  if let Some(status) = record.get_mut("status").and_then(Value::as_object_mut) {
+    status.remove("unseen_completion");
+  }
   for shell in ["shell_command", "shell_override"] {
     if let Some(vars) = record["session"]
       .get_mut(shell)

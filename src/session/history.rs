@@ -70,16 +70,22 @@ impl<R: std::ops::Deref<Target = SessionRecord>> SessionTransaction<'_, '_, R> {
   /// Records `event` and returns its id. It belongs to the running model call, unless it is one of
   /// the events no call causes.
   pub fn record_event(&mut self, event: SessionEvent) -> Result<EventId, SessionError> {
+    self.record_event_with_sequence(event).map(|(id, _)| id)
+  }
+  pub(super) fn record_event_with_sequence(
+    &mut self,
+    event: SessionEvent,
+  ) -> Result<(EventId, u64), SessionError> {
     let model_call_id = if event.belongs_to_call() { self.record.active_model_call } else { None };
     let id = EventId(self.store.append_item(&self.record.events, &event)?);
-    self.record_history(Fact::Event(id, &event), model_call_id)?;
-    Ok(id)
+    let sequence = self.record_history(Fact::Event(id, &event), model_call_id)?;
+    Ok((id, sequence))
   }
   pub(in crate::session) fn record_history(
     &mut self,
     fact: Fact<'_>,
     model_call_id: Option<ModelCallId>,
-  ) -> Result<(), SessionError> {
+  ) -> Result<u64, SessionError> {
     let sequence = self.store.list_len::<HistoryRecord>(&self.record.history)?;
     let record = HistoryRecord {
       sequence,
@@ -89,7 +95,8 @@ impl<R: std::ops::Deref<Target = SessionRecord>> SessionTransaction<'_, '_, R> {
       model_call_id,
     };
     self.store.append_item(&self.record.history, &record)?;
-    index::index_record(self.store, &self.record.history, &record, fact)
+    index::index_record(self.store, &self.record.history, &record, fact)?;
+    Ok(sequence)
   }
   /// Stores `message` as a new entry, in no context and no history yet.
   pub fn store_entry(

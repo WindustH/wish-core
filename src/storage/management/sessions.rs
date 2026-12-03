@@ -4,7 +4,10 @@ use super::{
   ManagementStore,
   folders::{folder_size, require_folder},
 };
-use crate::{storage::repository_error::RepositoryError, utils::time::Timestamp};
+use crate::{
+  storage::chat_run_projection::ChatRunProjection, storage::repository_error::RepositoryError,
+  utils::time::Timestamp,
+};
 use rusqlite::{Connection, OptionalExtension, Params, TransactionBehavior, named_params, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -191,7 +194,15 @@ impl ManagementStore {
     // the transaction below; a stale writer must not overwrite a newer descriptor/reparenting.
     if folder.is_none() && db.execute(
       "UPDATE sessions SET updated_at=max(updated_at,?2),
-         record=CASE WHEN ?2 < updated_at THEN json_set(?3,'$.session.updated_at',updated_at) ELSE ?3 END
+         record=CASE WHEN coalesce(json_extract(record,'$.status.last_run.sequence'),-1)
+                          > coalesce(json_extract(?3,'$.status.last_run.sequence'),-1)
+                     THEN json_set(json_set(?3,'$.session.updated_at',max(updated_at,?2)),
+                                   '$.status.last_run',json_extract(record,'$.status.last_run'),
+                                   '$.status.unseen_completion',json_extract(record,'$.status.unseen_completion'))
+                     WHEN json_extract(record,'$.status.last_run.sequence')=json_extract(?3,'$.status.last_run.sequence')
+                          AND json_extract(record,'$.status.unseen_completion.token') IS NULL
+                     THEN json_remove(json_set(?3,'$.session.updated_at',max(updated_at,?2)),'$.status.unseen_completion')
+                     WHEN ?2 < updated_at THEN json_set(?3,'$.session.updated_at',updated_at) ELSE ?3 END
        WHERE id=?1 AND parent_id IS ?4 AND coalesce(json_extract(record,'$.session.revision'),0) <= ?5",
       params![id, timestamp, json, parent, revision],
     )? != 0 {
@@ -221,13 +232,41 @@ impl ManagementStore {
     tx.execute(
       "INSERT INTO sessions(id,updated_at,record,parent_id,folder) VALUES(?1,?2,?3,?4,?5)
        ON CONFLICT(id) DO UPDATE SET updated_at=max(sessions.updated_at,excluded.updated_at),
-         record=CASE WHEN excluded.updated_at < sessions.updated_at
+         record=CASE WHEN coalesce(json_extract(sessions.record,'$.status.last_run.sequence'),-1)
+                          > coalesce(json_extract(excluded.record,'$.status.last_run.sequence'),-1)
+                     THEN json_set(json_set(excluded.record,'$.session.updated_at',max(sessions.updated_at,excluded.updated_at)),
+                                   '$.status.last_run',json_extract(sessions.record,'$.status.last_run'),
+                                   '$.status.unseen_completion',json_extract(sessions.record,'$.status.unseen_completion'))
+                     WHEN json_extract(sessions.record,'$.status.last_run.sequence')=json_extract(excluded.record,'$.status.last_run.sequence')
+                          AND json_extract(sessions.record,'$.status.unseen_completion.token') IS NULL
+                     THEN json_remove(json_set(excluded.record,'$.session.updated_at',max(sessions.updated_at,excluded.updated_at)),'$.status.unseen_completion')
+                     WHEN excluded.updated_at < sessions.updated_at
                      THEN json_set(excluded.record,'$.session.updated_at',sessions.updated_at) ELSE excluded.record END,
          parent_id=excluded.parent_id, folder=coalesce(excluded.folder,sessions.folder)",
       params![id, timestamp, json, parent, folder],
     )?;
     tx.commit()?;
     Ok(())
+  }
+
+  /// Repair an existing projection without updating placement, timestamps or the remaining status.
+  /// Missing rows are never recreated, and a delayed write cannot overwrite a newer sequence.
+  pub(crate) fn project_chat_run(
+    &self,
+    id: &str,
+    projection: ChatRunProjection,
+  ) -> Result<bool, RepositoryError> {
+    Ok(
+      self.lock()?.execute(
+        "UPDATE sessions SET record=json_set(record,'$.status.last_run',json(?2),'$.status.unseen_completion',json(?3))
+       WHERE id=?1 AND (coalesce(json_extract(record,'$.status.last_run.sequence'),-1) < ?4
+         OR (json_extract(record,'$.status.last_run.sequence') = ?4 AND ?3 = 'null'
+            AND json_extract(record,'$.status.unseen_completion.token') IS NOT NULL))",
+        params![id, serde_json::to_string(&projection.run).map_err(RepositoryError::internal)?,
+                serde_json::to_string(&projection.unseen).map_err(RepositoryError::internal)?,
+                i64::try_from(projection.run.sequence).map_err(RepositoryError::internal)?],
+      )? != 0,
+    )
   }
 
   /// Set or clear the parent and return the committed descriptor (not the whole status record).

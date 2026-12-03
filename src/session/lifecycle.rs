@@ -57,6 +57,7 @@ impl Session {
         next_list_id: 0,
         model_calls: ListId(format!("{key}/model_calls")),
         active_model_call: None,
+        last_run: None,
       };
       store.create_list::<ModelCallRecord>(&record.model_calls)?;
       store.create_list::<Entry>(&record.entries)?;

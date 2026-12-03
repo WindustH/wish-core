@@ -383,11 +383,12 @@ impl Package {
     let kind = manifest["kind"].as_str().ok_or_else(invalid)?.to_owned();
     let format = manifest["format_version"].as_u64().unwrap_or_default();
     // The original solo writer shipped at format 15, folder archives at 16, and structural
-    // session groups at 17. All used physical schema 4. No global data-dir migration runs here.
+    // session groups at 17. Format 18 adds optional chat settlements. All use physical schema 4.
+    // No global data-dir migration runs here.
     if manifest["archive_version"] != 1
       || !matches!(
         (format, kind.as_str()),
-        (15..=17, "session") | (16..=17, "folder") | (17, "session_group")
+        (15..=18, "session") | (16..=18, "folder") | (17..=18, "session_group")
       )
     {
       return Err(version());

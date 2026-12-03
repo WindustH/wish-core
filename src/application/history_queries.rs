@@ -63,7 +63,7 @@ pub async fn timeline(
     let mut event_types = ["Application", "CompactionSummary", "ContextCompacted",
       "UpstreamCompactionCompleted"].map(str::to_owned).to_vec();
     if query.include_outcomes {
-      event_types.push("Finished".into());
+      event_types.extend(["Finished".into(), "ChatRunSettled".into()]);
     }
     let events = reader.query_history(
       HistoryFilter { kind: Some(HistoryKind::Event), event_types, ..Default::default() },

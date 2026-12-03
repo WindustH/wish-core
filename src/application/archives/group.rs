@@ -46,9 +46,9 @@ pub(super) async fn archive(
   })
   .await?;
   let root = targets.iter().find(|target| target.id == id).ok_or_else(Error::not_found)?;
-  let _ = app
-    .events
-    .send(json!({"type":"session_archived","id":id,"parent_id":root.parent_id,"archive":manifest}));
+  let session_ids: Vec<_> = targets.iter().map(|target| &target.id).collect();
+  let _ = app.events.send(json!({"type":"session_archived","id":id,"parent_id":root.parent_id,
+    "archive":manifest,"session_ids":session_ids}));
   let archive_id = solo.then(|| super::package_id(&manifest)).transpose()?;
   // If any filesystem cleanup fails, continue the rest; restart can replay pending journals.
   let mut cleanup = Ok(());

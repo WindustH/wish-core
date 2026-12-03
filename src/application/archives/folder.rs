@@ -65,10 +65,13 @@ async fn release_tree(
     Ok((result, targets))
   })
   .await?;
-  let _ = app.events.send(json!({"type":"list_changed"}));
   if archive {
-    let _ = app.events.send(json!({"type":"folder_archived","archive":result["archive"]}));
+    let session_ids: Vec<_> = targets.iter().map(|target| &target.id).collect();
+    let _ = app.events.send(
+      json!({"type":"folder_archived","archive":result["archive"],"session_ids":session_ids}),
+    );
   }
+  let _ = app.events.send(json!({"type":"list_changed"}));
   // Finish all committed journals even if one filesystem cleanup has to be retried on restart.
   let mut cleanup = Ok(());
   for target in targets {
