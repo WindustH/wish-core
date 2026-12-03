@@ -103,3 +103,50 @@ pub async fn download_grant(
     json!({"download_url":super::media_grant::package_url(&app, &format!("/archives/{id}/download"), expires)}),
   ))
 }
+
+fn require_restore_operator(app: &App, headers: &HeaderMap) -> Result<(), ApiError> {
+  match (app.bearer_token.as_deref(), super::bridge::management_bearer(headers)?) {
+    (None, None) => Ok(()),
+    (Some(expected), Some(provided)) if crate::utils::token::matches(expected, provided) => Ok(()),
+    _ => Err(ApiError::unauthorized()),
+  }
+}
+fn restore_response(status: StatusCode, body: Value) -> Response {
+  use axum::{http::header::CACHE_CONTROL, response::IntoResponse};
+  (status, [(CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+pub async fn restore_preview(
+  State(app): State<Arc<App>>,
+  Path(id): Path<String>,
+  headers: HeaderMap,
+) -> Result<Response, ApiError> {
+  require_restore_operator(&app, &headers)?;
+  Ok(restore_response(StatusCode::OK, archives::restore::preview(&app, id).await?))
+}
+pub async fn restore(
+  State(app): State<Arc<App>>,
+  Path(id): Path<String>,
+  headers: HeaderMap,
+  body: Result<Json<archives::restore::Request>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, ApiError> {
+  require_restore_operator(&app, &headers)?;
+  let Json(body) = body.map_err(|error| {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+      ApiError::invalid("Archive restoration request is too large")
+        .with_kind(crate::application::error::ErrorKind::TooLarge)
+    } else {
+      ApiError::invalid("Expected an archive restoration request with a UUID and preview token")
+    }
+  })?;
+  let result = archives::restore::submit(&app, id, body).await?;
+  let status = if result["state"] == "in_progress" { StatusCode::ACCEPTED } else { StatusCode::OK };
+  Ok(restore_response(status, result))
+}
+pub async fn restore_status(
+  State(app): State<Arc<App>>,
+  Path(id): Path<String>,
+  headers: HeaderMap,
+) -> Result<Response, ApiError> {
+  require_restore_operator(&app, &headers)?;
+  Ok(restore_response(StatusCode::OK, archives::restore::status(&app, id).await?))
+}
