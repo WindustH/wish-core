@@ -48,7 +48,9 @@ If you turn off a session's shell (or switch a specific capability to direct too
 
 ### Session files and local links
 
-Every session has a file library (`$WISH_BLOB_ROOT` in its shell) alongside a scratch directory (`$WISH_TMPDIR`). You can upload files into a session or link existing files on your machine without duplicating bytes. When the model cites a file using a Markdown link or `wish://blob/...` reference, clicking it in the web app opens the image, jumps to the referenced PDF page, or seeks to the timestamp in audio or video.
+Every session has a file library (`$WISH_BLOB_ROOT` in its shell) alongside a scratch directory (`$WISH_TMPDIR`). You can upload files into a session or link existing files on your machine without duplicating bytes. When the model cites a file using a Markdown link or `wish://blob/...` reference, clicking it in the web app opens the image, jumps to the referenced PDF page, seeks to the timestamp in audio or video, or opens a text preview at the cited line.
+
+Use `wish blob mention 'notes #1.txt' --line 42` to generate a link to one 1-based text line, or write `[notes](/absolute/path/notes%20%231.txt#line=42)` directly in Markdown. The command accepts literal paths (`#` in the filename stays part of the filename); Markdown paths use URL encoding. A line anchor is `#line=42` for both paths and `wish://blob/OWNER/ID` references. PDF and audio/video links keep their existing page/time syntax (`#page=N` or `#time=SECONDS` on paths, `?page=N` or `?time=SECONDS` on blob URLs). Do not combine a line with a page or time. Mentioning a line checks the coordinate, not whether the file currently has that many lines.
 
 ## Built-in offline manual
 

@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 use tokio::io::AsyncReadExt;
 
+// Keep coordinates exact across the CLI, JSON clients and the browser.
+pub(crate) const MAX_MENTION_LINE: u64 = 9_007_199_254_740_991;
+
 fn yes() -> bool {
   true
 }
@@ -42,6 +45,7 @@ pub enum Request {
     label: Option<String>,
     page: Option<u32>,
     time: Option<f64>,
+    line: Option<u64>,
     visible: Option<bool>,
   },
   Update {
@@ -56,7 +60,7 @@ pub enum Request {
 pub fn specification() -> Tool {
   Tool {
     name: "blob".into(),
-    description: "Manage files belonging to this session. IDs and paths accept session environment aliases such as $WISH_BLOB_ID_0 and $WISH_BLOB_ROOT/$WISH_BLOB_ID_0. Markdown also accepts [file](wish://blob/$WISH_SESSION_ID_0/$WISH_BLOB_ID_0). list includes hidden files by default. add copies a local file; link (symlink) records its local path without copying or modifying it. website adds a live local development website to the Library using url and optional name. mention accepts a blob ID or local path (silently linked), returns a clickable user-facing reference and Markdown; optional page is a 1-based PDF page and time is video/audio seconds. Include the returned Markdown in your answer, or write [label](/absolute/path/file) directly without calling mention; append #page=N or #time=SECONDS for a location. add/link appear in the Library by default; mention alone does not add to the displayed Library. update sets visible/pinned. delete removes stored bytes or the link, NEVER the original linked file; refused for images required by current/standby context or pending input. Hiding is always available.".into(),
+    description: "Manage files belonging to this session. IDs and paths accept session environment aliases such as $WISH_BLOB_ID_0 and $WISH_BLOB_ROOT/$WISH_BLOB_ID_0. Markdown also accepts [file](wish://blob/$WISH_SESSION_ID_0/$WISH_BLOB_ID_0). list includes hidden files by default. add copies a local file; link (symlink) records its local path without copying or modifying it. website adds a live local development website to the Library using url and optional name. mention accepts a blob ID or local path (silently linked), returns a clickable user-facing reference and Markdown; optional page is a 1-based PDF page, and time is video/audio seconds. Optional line targets one 1-based text line and cannot be combined with page or time. Include the returned Markdown in your answer, or write [label](/absolute/path/file) directly without calling mention; append #line=N, #page=N or #time=SECONDS for a location. A line anchor is #line=N on wish://blob links too. add/link appear in the Library by default; mention alone does not add to the displayed Library. update sets visible/pinned. delete removes stored bytes or the link, NEVER the original linked file; refused for images required by current/standby context or pending input. Hiding is always available.".into(),
     input_schema: json!({"type":"object","required":["action"],"properties":{
       "action":{"type":"string","enum":["list","add","link","symlink","website","mention","update","delete"]},
       "all":{"type":"boolean"},"start":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200},
@@ -66,15 +70,33 @@ pub fn specification() -> Tool {
       "source":{"type":"string","description":"Blob ID or local file path, resolved relative to this session's working directory","x-preserve-whitespace":true},
       "name":{"type":"string"},"label":{"type":"string"},
       "page":{"type":"integer","minimum":1},"time":{"type":"number","minimum":0},
+      "line":{"type":"integer","minimum":1,"maximum":MAX_MENTION_LINE,"description":"One 1-based text line for mention; cannot be combined with page or time"},
       "visible":{"type":"boolean"},"pinned":{"type":"boolean"}
     },"additionalProperties":false}),
   }
 }
 pub fn parse_request(arguments: &Value) -> Result<Request, ApplicationError> {
+  // The generic optional-field normalizer treats null or empty strings as omission.
+  // An explicitly supplied line coordinate must be a positive JSON integer instead.
+  if let Some(line) = arguments.get("line")
+    && !line.as_u64().is_some_and(|n| (1..=MAX_MENTION_LINE).contains(&n))
+  {
+    return Err(ApplicationError::invalid(format!(
+      "line must be an integer from 1 to {MAX_MENTION_LINE}"
+    )));
+  }
   let value = crate::tool::arguments::normalize(arguments, &specification().input_schema)
     .map_err(ApplicationError::invalid)?;
-  serde_json::from_value(value)
-    .map_err(|e| ApplicationError::invalid(format!("{e}; use wish blob --help")))
+  let request = serde_json::from_value(value)
+    .map_err(|e| ApplicationError::invalid(format!("{e}; use wish blob --help")))?;
+  if matches!(
+    &request,
+    Request::Mention { line: Some(_), page: Some(_), .. }
+      | Request::Mention { line: Some(_), time: Some(_), .. }
+  ) {
+    return Err(ApplicationError::invalid("line cannot be combined with page or time"));
+  }
+  Ok(request)
 }
 fn path(slot: &SessionSlot, value: &str) -> Result<PathBuf, ApplicationError> {
   if value.is_empty() || value.contains('\0') {
@@ -165,7 +187,7 @@ pub async fn execute(
       attachments::delete(app, &owner, &id).await?;
       Ok(json!({"deleted":true,"id":id}))
     }
-    Request::Mention { source, label, page, time, visible } => {
+    Request::Mention { source, label, page, time, line, visible } => {
       if page == Some(0) || time.is_some_and(|time| !time.is_finite() || time < 0.) {
         return Err(ApplicationError::invalid(
           "page must be at least 1; time must be finite non-negative seconds",
@@ -219,14 +241,19 @@ pub async fn execute(
           query.append_pair("time", &time.to_string());
         }
       }
+      if let Some(line) = line {
+        url.set_fragment(Some(&format!("line={line}")));
+      }
       let label = name
         .replace('\\', "\\\\")
         .replace('[', "\\[")
         .replace(']', "\\]")
         .replace(['\n', '\r'], " ");
-      Ok(
-        json!({"mention":{"owner":owner,"id":id,"name":name,"mime_type":metadata["mime_type"],"page":page,"time":time},"markdown":format!("[{label}](<{url}>)")}),
-      )
+      let mut mention = json!({"owner":owner,"id":id,"name":name,"mime_type":metadata["mime_type"],"page":page,"time":time});
+      if let Some(line) = line {
+        mention["line"] = line.into();
+      }
+      Ok(json!({"mention":mention,"markdown":format!("[{label}](<{url}>)")}))
     }
   }
 }
