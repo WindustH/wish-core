@@ -45,8 +45,7 @@ pub(super) struct DeferredDelivery {
 impl DeferredDelivery {
   pub(super) fn reopened(session: &Session) -> Result<Self, SessionError> {
     Ok(Self {
-      paused: super::super::input::QUEUE_MODE_AVAILABLE
-        && session.first_deferred_input()?.is_some(),
+      paused: session.first_deferred_input()?.is_some(),
       active: None,
       claimed: None,
       ticket: None,
@@ -138,7 +137,7 @@ impl SessionSlot {
       .lifecycle
       .while_open(|| -> Result<(), ApplicationError> {
         let mut delivery = self.delivery.lock().unwrap();
-        if super::super::input::QUEUE_MODE_AVAILABLE && epoch != self.get_schedule_epoch() {
+        if epoch != self.get_schedule_epoch() {
           return Err(ApplicationError::conflict("operation was superseded by an interrupt"));
         }
         let requested = operation == Operation::Run;
@@ -289,10 +288,8 @@ impl SessionSlot {
   /// ran.
   pub fn interrupt(&self) -> bool {
     let mut delivery = self.delivery.lock().unwrap();
-    if super::super::input::QUEUE_MODE_AVAILABLE {
-      delivery.pause();
-      delivery.fresh_steers.clear();
-    }
+    delivery.pause();
+    delivery.fresh_steers.clear();
     self.schedule_epoch.fetch_add(1, Ordering::SeqCst);
     if let Some(control) = self.control.lock().unwrap().as_ref() {
       control.cancel();
@@ -396,7 +393,7 @@ impl SessionSlot {
     session.claim_deferred_input(None);
     delivery.claimed = None;
     delivery.active = None;
-    if super::super::input::QUEUE_MODE_AVAILABLE && operation == Operation::Run {
+    if operation == Operation::Run {
       if normal && settled {
         if user_started {
           delivery.paused = false;

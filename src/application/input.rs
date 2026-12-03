@@ -11,10 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
 
-// This milestone tests the shared queue and its run isolation. Production enablement requires
-// a release/admission policy and data-format integration, not just parsing the wire discriminant.
-pub const QUEUE_MODE_AVAILABLE: bool = cfg!(feature = "queued-delivery-isolation-tests");
-
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attachment {

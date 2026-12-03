@@ -435,9 +435,6 @@ pub async fn submit_input(
   let publication = slot.publication().await?;
   slot.require_live()?;
   let mode = input.mode;
-  if !mode.is_steer() && !input::QUEUE_MODE_AVAILABLE {
-    return Err(ApplicationError::invalid("queue mode is not available"));
-  }
   let request_id = input.request_id.clone();
   let request = if let Some(raw) = &request_id {
     let id = uuid::Uuid::parse_str(raw)
