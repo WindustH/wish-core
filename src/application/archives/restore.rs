@@ -410,6 +410,7 @@ fn install(app: &App, intent: &RestoreIntent, mut plan: Plan) -> Result<(), Erro
 }
 fn safe_descriptor(app: &App, mut desc: Descriptor, package: &Package) -> Descriptor {
   desc.initial_input_digest = None;
+  desc.initial_settings_digest = None;
   desc.pending_selection = None;
   desc.shell_override = None;
   if desc.created_by.as_ref().is_some_and(|id| !package.members.contains_key(id)) {

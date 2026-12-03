@@ -388,7 +388,7 @@ impl Package {
     if manifest["archive_version"] != 1
       || !matches!(
         (format, kind.as_str()),
-        (15..=18, "session") | (16..=18, "folder") | (17..=18, "session_group")
+        (15..=19, "session") | (16..=19, "folder") | (17..=19, "session_group")
       )
     {
       return Err(version());

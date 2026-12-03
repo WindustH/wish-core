@@ -189,6 +189,9 @@ pub(super) fn write_session(
   if let Some(status) = record.get_mut("status").and_then(Value::as_object_mut) {
     status.remove("unseen_completion");
   }
+  if let Some(descriptor) = record.get_mut("session").and_then(Value::as_object_mut) {
+    descriptor.remove("initial_settings_digest");
+  }
   for shell in ["shell_command", "shell_override"] {
     if let Some(vars) = record["session"]
       .get_mut(shell)

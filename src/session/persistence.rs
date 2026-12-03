@@ -20,6 +20,8 @@ pub(super) struct SessionRecord {
   pub next_generation_tools: Option<Vec<crate::protocol::Tool>>,
   #[serde(default)]
   pub next_generation_instructions: std::collections::BTreeMap<String, String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub(super) custom_instructions: Option<super::CustomInstructions>,
   pub(super) metadata: Value,
   pub(super) config: SessionConfig,
   pub(super) state: SessionState,

@@ -51,6 +51,8 @@ use tools::SessionTools;
 pub struct Descriptor {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub initial_input_digest: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub initial_settings_digest: Option<String>,
   /// A provider and config chosen while an operation ran, applied at its next boundary.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub pending_selection: Option<selection::PendingSelection>,
@@ -88,6 +90,10 @@ impl Descriptor {
 pub struct CreateSession {
   #[serde(default)]
   pub first_input: Option<super::input::InitialInput>,
+  #[serde(default, deserialize_with = "non_null_instruction")]
+  pub custom_instructions: Option<String>,
+  #[serde(skip)]
+  pub inherited_legacy_instructions: bool,
   /// The session making this one through `wish session`, which may then configure and delete it.
   #[serde(skip)]
   pub created_by: Option<String>,
@@ -114,6 +120,12 @@ pub struct CreateSession {
   /// The folder the session goes in; none for the root of the list.
   #[serde(default)]
   pub folder: Option<String>,
+}
+
+fn non_null_instruction<'de, D: serde::Deserializer<'de>>(
+  value: D,
+) -> Result<Option<String>, D::Error> {
+  String::deserialize(value).map(Some)
 }
 
 pub struct SessionSlot {
@@ -307,7 +319,7 @@ impl SessionSlot {
   }
   /// The session as the API shows it.
   pub fn describe(&self) -> Value {
-    let mut record = self.index_record(&self.get_descriptor());
+    let mut record = self.detail_record(&self.get_descriptor());
     project_record(&mut record);
     record
   }
@@ -316,7 +328,7 @@ impl SessionSlot {
     let descriptor = self.descriptor.read().unwrap();
     self.require_live()?;
     let info = self.management.relationship_info(&descriptor.id)?;
-    let mut record = self.index_record(&descriptor);
+    let mut record = self.detail_record(&descriptor);
     project_record(&mut record);
     record["parent_id"] = json!(info.parent_id);
     record["parent_name"] = json!(info.parent_name);
@@ -332,6 +344,12 @@ impl SessionSlot {
   /// status as the API shows it.
   fn index_record(&self, descriptor: &Descriptor) -> Value {
     json!({"session":descriptor,"status":self.view_status(descriptor)})
+  }
+  fn detail_record(&self, descriptor: &Descriptor) -> Value {
+    let status = self.view_status(descriptor);
+    let mut record = json!({"session":descriptor,"status":status});
+    record["status"]["custom_instructions"] = json!(status.status.custom_instructions);
+    record
   }
   /// Saves the index record, and tells the session list.
   pub fn persist_index(&self) -> Result<(), ApplicationError> {
@@ -480,6 +498,9 @@ impl SessionSlot {
 /// Projects persisted records for API readers, hiding environment values and showing pending
 /// model selections. The durable record retains the actual shell values for restart and fork.
 pub fn project_record(record: &mut Value) {
+  if let Some(descriptor) = record.get_mut("session").and_then(Value::as_object_mut) {
+    descriptor.remove("initial_settings_digest");
+  }
   if let Some(env) = record.pointer_mut("/session/shell_command/env").and_then(Value::as_object_mut)
   {
     for value in env.values_mut() {

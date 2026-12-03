@@ -16,16 +16,17 @@ impl Session {
     Self::create(Storage::open_in_memory(StorageOptions::default())?, "default", config)
   }
   pub fn create(storage: Storage, id: &str, config: SessionConfig) -> Result<Self, SessionError> {
-    Self::create_initialized(storage, id, config, None, Vec::new(), None)
+    Self::create_initialized(storage, id, config, None, Vec::new(), None, None)
   }
   /// Create the header, initial history and first queued message in one durable transaction.
-  pub fn create_initialized(
+  pub(crate) fn create_initialized(
     storage: Storage,
     id: &str,
     config: SessionConfig,
     metadata: Option<Value>,
     history: Vec<(Message, EntryOrigin)>,
     first_input: Option<Message>,
+    custom: Option<super::CustomInstructions>,
   ) -> Result<Self, SessionError> {
     validate_tool_pairs(history.iter().map(|(message, _)| message))?;
     if first_input.as_ref().is_some_and(|message| !super::context::is_input(message)) {
@@ -42,6 +43,7 @@ impl Session {
       let mut record = SessionRecord {
         next_generation_tools: None,
         next_generation_instructions: Default::default(),
+        custom_instructions: None,
         metadata: metadata.clone().unwrap_or(Value::Null),
         config: config.clone(),
         state: SessionState::Idle,
@@ -76,6 +78,10 @@ impl Session {
         transaction.record_event(SessionEvent::MetadataUpdated(metadata))?;
       }
       transaction.import_messages(history)?;
+      match custom {
+        Some(super::CustomInstructions::Text(text)) => transaction.put_custom_instructions(text)?,
+        other => transaction.record.custom_instructions = other,
+      }
       if let Some(message) = first_input {
         transaction.append_input(message)?;
       }
@@ -105,15 +111,18 @@ impl Session {
     let reader = SessionReader::new(storage.clone(), &record);
     let queue_size =
       std::sync::Arc::new(super::queue::QueueSize::new(reader.get_message_queue().len()?));
-    Ok(Self {
+    let mut session = Self {
       reader,
       queue_size,
       storage,
       key,
       _owner: owner,
       record,
+      legacy_instructions_ambiguous: false,
       arrivals: Default::default(),
-    })
+    };
+    session.legacy_instructions_ambiguous = session.classify_legacy_instructions()?;
+    Ok(session)
   }
 }
 

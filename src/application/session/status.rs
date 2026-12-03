@@ -22,6 +22,8 @@ pub struct SessionStatus {
   state: Option<SessionState>,
   active_generation: Option<GenerationId>,
   pub metadata: Value,
+  #[serde(skip)]
+  pub(super) custom_instructions: Option<String>,
   pub config: SessionConfig,
   queue_head: u64,
   pub running: bool,
@@ -46,6 +48,7 @@ impl SessionStatus {
       state: Some(session.get_state().clone()),
       active_generation: session.get_active_generation().ok().map(|generation| generation.id),
       metadata: session.get_metadata().clone(),
+      custom_instructions: session.custom_instructions().map(str::to_owned),
       config: session.get_config().clone(),
       queue_head: session.get_queue_head(),
       running: false,

@@ -109,7 +109,7 @@ fn session_summary(me: &str, descriptor: &Descriptor, status: &Value) -> Value {
     "queue": status["queue_count"].as_u64().unwrap_or(0),
     "created_by": descriptor.created_by,
     "parent_id": descriptor.parent_id,
-    "instructions": status["metadata"]["agent_custom"],
+    "instructions": status["custom_instructions"],
   })
 }
 #[derive(Default, Deserialize, Serialize)]
@@ -154,7 +154,7 @@ pub(super) async fn show_inner(
 ) -> Result<Value, ApplicationError> {
   authorized(&slot)?;
   let target = resolve_session(&app, target).await?;
-  let status = serde_json::to_value(target.get_status()).map_err(ApplicationError::internal)?;
+  let status = target.describe()["status"].clone();
   Ok(session_summary(&id, &target.get_descriptor(), &status))
 }
 
@@ -205,18 +205,11 @@ pub(super) async fn create_inner(
   if let Some(shell) = input.shell {
     tools.shell = Some(shell);
   }
-  let instructions = input.instructions.unwrap_or_default();
-  let initial_messages = if instructions.is_empty() {
-    Vec::new()
-  } else {
-    vec![Message::System {
-      metadata: Value::Null,
-      content: vec![ContentBlock::Text { text: instructions.clone() }],
-    }]
-  };
   let slot = app
     .create_session(CreateSession {
       first_input: None,
+      custom_instructions: Some(input.instructions.unwrap_or_default()),
+      inherited_legacy_instructions: false,
       created_by: Some(mine.id.clone()),
       parent_id: (!input.top_level).then(|| mine.id.clone()),
       // Keep the creator's folder placement independently of the session parent.
@@ -225,17 +218,17 @@ pub(super) async fn create_inner(
         let id = mine.id.clone();
         blocking(move || Ok(store.folder_of(&id)?)).await?
       },
-      initial_messages,
+      initial_messages: Vec::new(),
       initial_origins: Vec::new(),
       name: input.name,
       provider,
       config,
       cwd: input.cwd.map(Into::into).unwrap_or_else(|| mine.cwd.clone()),
       tools,
-      metadata: json!({"agent_custom": instructions}),
+      metadata: json!({}),
     })
     .await?;
-  let status = serde_json::to_value(slot.get_status()).map_err(ApplicationError::internal)?;
+  let status = slot.describe()["status"].clone();
   Ok(session_summary(&mine.id, &slot.get_descriptor(), &status))
 }
 
@@ -267,11 +260,6 @@ pub(super) async fn configure_inner(
     return Err(forbidden("only a session you made, or yourself, can be configured"));
   }
   let status = slot.get_status().status;
-  if changes.instructions.is_some() && status.running {
-    return Err(ApplicationError::conflict(
-      "instructions can change only while the session is idle, so not your own during your turn",
-    ));
-  }
   let mut input = serde_json::Map::new();
   if changes.model.is_some() || changes.provider.is_some() {
     let mut config = status.config.clone();
@@ -286,12 +274,7 @@ pub(super) async fn configure_inner(
     }
   }
   if let Some(instructions) = &changes.instructions {
-    let mut metadata = status.metadata.clone();
-    if !metadata.is_object() {
-      metadata = json!({});
-    }
-    metadata["agent_custom"] = Value::String(instructions.clone());
-    input.insert("metadata".into(), metadata);
+    input.insert("custom_instructions".into(), Value::String(instructions.clone()));
   }
   let mut shown = None;
   // Idle edits share one revision and publication. Running model changes are staged;
@@ -306,7 +289,7 @@ pub(super) async fn configure_inner(
       crate::application::session_edit::update(
         app.clone(),
         slot.clone(),
-        None,
+        changes.instructions.as_ref().map(|_| slot.get_descriptor().revision.to_string()),
         Value::Object(input),
       )
       .await?,
@@ -324,13 +307,6 @@ pub(super) async fn configure_inner(
       )
       .await?,
     );
-  }
-  if let Some(instructions) = changes.instructions.filter(|text| !text.is_empty()) {
-    let message = Message::System {
-      metadata: json!({"source": "instructions_changed"}),
-      content: vec![ContentBlock::Text { text: instructions }],
-    };
-    slot.enqueue(message).await?;
   }
   shown.ok_or_else(|| ApplicationError::invalid("nothing to change"))
 }

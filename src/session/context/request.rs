@@ -9,20 +9,37 @@ impl Session {
   pub fn build_request(&self) -> Result<Request, SessionError> {
     self.read(|transaction| transaction.build_request())
   }
+  /// Fork transfers the trusted instruction separately, never as imported System text.
+  pub(crate) fn build_request_for_fork(&self) -> Result<Request, SessionError> {
+    self.read(|tx| tx.request_with_current_entries(false))
+  }
   /// The same request projection for a compaction candidate, including legacy reasoning provenance.
   pub fn build_request_from_entries(&self, entries: Vec<EntryId>) -> Result<Request, SessionError> {
-    self.read(move |transaction| transaction.build_request_from_entries(entries))
+    self.read(move |transaction| transaction.build_request_from_entries(entries, true))
   }
 }
 impl SessionTransaction<'_, '_> {
   /// The request the active context makes, with the session's settings.
   pub fn build_request(&mut self) -> Result<Request, SessionError> {
+    self.request_with_current_entries(true)
+  }
+  fn request_with_current_entries(&mut self, custom: bool) -> Result<Request, SessionError> {
     let generation = self.load_generation(self.record.active)?;
     let entries = self.store.read_from::<EntryId>(&generation.entries, 0)?;
-    self.build_request_from_entries(entries.iter().map(|id| **id).collect())
+    self.build_request_from_entries(entries.iter().map(|id| **id).collect(), custom)
   }
-  fn build_request_from_entries(&mut self, entries: Vec<EntryId>) -> Result<Request, SessionError> {
+  fn build_request_from_entries(
+    &mut self,
+    entries: Vec<EntryId>,
+    custom: bool,
+  ) -> Result<Request, SessionError> {
     let mut messages = Vec::new();
+    if custom
+      && let Some(message) =
+        self.record.custom_instructions.as_ref().and_then(|slot| slot.request_message())
+    {
+      messages.push(message);
+    }
     for id in entries {
       let entry = self.load_entry(id)?;
       let mut message = entry.message.clone();

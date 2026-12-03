@@ -37,6 +37,7 @@ mod m0015_remove_groups;
 mod m0016_remove_history_search;
 mod m0017_session_parent;
 mod m0018_chat_run_settlement;
+mod m0019_custom_instructions;
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -77,6 +78,7 @@ const STEPS: &[Step] = &[
   Step { summary: m0016_remove_history_search::SUMMARY, apply: m0016_remove_history_search::apply },
   Step { summary: m0017_session_parent::SUMMARY, apply: m0017_session_parent::apply },
   Step { summary: m0018_chat_run_settlement::SUMMARY, apply: m0018_chat_run_settlement::apply },
+  Step { summary: m0019_custom_instructions::SUMMARY, apply: m0019_custom_instructions::apply },
 ];
 
 /// The format this build reads.

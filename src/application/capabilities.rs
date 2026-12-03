@@ -25,7 +25,7 @@ macro_rules! tool_settings {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub struct ToolSwitches { $( $(#[$attribute])* pub $name: $kind, )* }
-    #[derive(Clone, Copy, Default, Deserialize)]
+    #[derive(Clone, Copy, Default, Deserialize, Serialize)]
     #[serde(deny_unknown_fields)]
     pub struct ToolChanges { $( pub $name: Option<$kind>, )* }
     impl ToolSwitches {

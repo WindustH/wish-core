@@ -62,11 +62,7 @@ impl Session {
     &self.record.metadata
   }
   pub fn set_metadata(&mut self, value: Value) -> Result<(), SessionError> {
-    self.update(move |transaction| {
-      transaction.record.metadata = value.clone();
-      transaction.record_event(SessionEvent::MetadataUpdated(value))?;
-      Ok(())
-    })
+    self.update(move |tx| tx.put_metadata(value))
   }
   pub fn get_config(&self) -> &SessionConfig {
     &self.record.config
@@ -74,16 +70,51 @@ impl Session {
   pub fn set_config(&mut self, config: SessionConfig) -> Result<(), SessionError> {
     self.require_stable()?;
     config.validate()?;
-    self.update(move |transaction| {
-      for id in [transaction.record.active, transaction.record.standby] {
-        let mut generation = transaction.load_generation(id)?;
-        generation.config = config.clone();
-        transaction.save_generation(&generation)?;
+    self.update(move |tx| tx.put_config(config))
+  }
+  pub(crate) fn edit_settings(
+    &mut self,
+    config: Option<SessionConfig>,
+    metadata: Option<Value>,
+    custom: Option<String>,
+  ) -> Result<(), SessionError> {
+    self.require_stable()?;
+    if let Some(config) = &config {
+      config.validate()?;
+    }
+    if config.is_none() && metadata.is_none() && custom.is_none() {
+      return Ok(());
+    }
+    self.update(move |tx| {
+      if let Some(config) = config {
+        tx.put_config(config)?;
       }
-      transaction.record.config = config.clone();
-      transaction.record_event(SessionEvent::ConfigUpdated(Box::new(config)))?;
+      if let Some(metadata) = metadata {
+        tx.put_metadata(metadata)?;
+      }
+      if let Some(custom) = custom {
+        tx.put_custom_instructions(custom)?;
+      }
       Ok(())
     })
+  }
+}
+
+impl super::persistence::SessionTransaction<'_, '_> {
+  fn put_metadata(&mut self, value: Value) -> Result<(), SessionError> {
+    self.record.metadata = value.clone();
+    self.record_event(SessionEvent::MetadataUpdated(value))?;
+    Ok(())
+  }
+  fn put_config(&mut self, config: SessionConfig) -> Result<(), SessionError> {
+    for id in [self.record.active, self.record.standby] {
+      let mut generation = self.load_generation(id)?;
+      generation.config = config.clone();
+      self.save_generation(&generation)?;
+    }
+    self.record.config = config.clone();
+    self.record_event(SessionEvent::ConfigUpdated(Box::new(config)))?;
+    Ok(())
   }
 }
 

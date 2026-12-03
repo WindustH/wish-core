@@ -28,6 +28,11 @@ pub async fn update_session(
   input: Value,
 ) -> Result<Value, ApplicationError> {
   app.lifecycle.require_open()?;
+  if input.get("custom_instructions").is_some() && revision.is_none() {
+    return Err(ApplicationError::invalid(
+      "custom instructions require a session revision in If-Match",
+    ));
+  }
   let slot = app.get_session(&id).await?;
   session_edit::update(app, slot, revision, input).await
 }
@@ -184,7 +189,7 @@ pub async fn fork(app: Arc<App>, id: String) -> Result<Value, ApplicationError> 
   let descriptor = slot.get_descriptor();
   let mut config = session.get_config().clone();
   config.tools.clear();
-  let request = session.build_request()?;
+  let request = session.build_request_for_fork()?;
   // Summaries and compaction items stay context in the copy, as they are here.
   let active = session.get_active_generation()?;
   let mut initial_origins = Vec::new();
@@ -194,6 +199,8 @@ pub async fn fork(app: Arc<App>, id: String) -> Result<Value, ApplicationError> 
   }
   let input = CreateSession {
     first_input: None,
+    custom_instructions: session.custom_instructions().map(str::to_owned),
+    inherited_legacy_instructions: session.custom_instructions().is_none(),
     created_by: None,
     parent_id: None,
     folder: {

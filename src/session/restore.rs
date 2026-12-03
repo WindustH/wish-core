@@ -148,6 +148,11 @@ fn validate_rows(key: &str, rows: &mut ArchiveRows) -> Result<SessionRecord, Ses
   }
   rows.objects = objects;
   let record = header.ok_or_else(invalid)?;
+  if matches!(&record.custom_instructions, Some(super::CustomInstructions::Text(text))
+    if text.len() > super::MAX_CUSTOM_INSTRUCTIONS)
+  {
+    return Err(invalid());
+  }
   record.config.validate()?;
   let fixed = [
     (&record.entries, "entries", Entry::KIND),

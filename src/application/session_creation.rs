@@ -6,7 +6,7 @@ use super::{
   session::{CreateSession, Descriptor, SessionSlot, ToolSwitches},
 };
 use crate::{
-  session::{EntryOrigin, Session},
+  session::{CustomInstructions, EntryOrigin, MAX_CUSTOM_INSTRUCTIONS, Session, legacy_metadata},
   utils::time::Timestamp,
 };
 use serde_json::json;
@@ -25,6 +25,16 @@ impl App {
     source: Option<Arc<SessionSlot>>,
   ) -> Result<Arc<SessionSlot>, ApplicationError> {
     self.lifecycle.require_open()?;
+    if input.custom_instructions.as_ref().is_some_and(|text| text.len() > MAX_CUSTOM_INSTRUCTIONS) {
+      return Err(ApplicationError::invalid("custom instructions exceed 64 KiB"));
+    }
+    let settings_digest = (input.first_input.is_some() && input.custom_instructions.is_some())
+      .then(|| {
+        let settings = json!({"instructions":input.custom_instructions,"name":input.name,
+        "provider":input.provider,"config":input.config,"cwd":input.cwd,"folder":input.folder,
+        "tools":input.tools,"metadata":input.metadata,"initial_messages":input.initial_messages});
+        crate::storage::blobs::blob_id(settings.to_string().as_bytes())
+      });
     let id = match input.first_input.as_ref() {
       Some(first) => uuid::Uuid::parse_str(&first.request_id)
         .map_err(|_| ApplicationError::invalid("first_input.request_id must be a UUID"))?
@@ -57,14 +67,17 @@ impl App {
       .transpose()?;
     if input.first_input.is_some() {
       match self.open_session_locked(&id).await {
-        Ok(slot) if slot.get_descriptor().initial_input_digest == initial_input_digest => {
+        Ok(slot) => {
+          let existing = slot.get_descriptor();
+          if existing.initial_input_digest != initial_input_digest
+            || existing.initial_settings_digest != settings_digest
+          {
+            return Err(ApplicationError::conflict(
+              "request_id was already used for different input or settings",
+            ));
+          }
           self.drafts.lock().await.adopted(&id);
           return Ok(slot);
-        }
-        Ok(_) => {
-          return Err(ApplicationError::conflict(
-            "request_id was already used for different input",
-          ));
         }
         Err(error) if error.kind == super::error::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -97,35 +110,39 @@ impl App {
     // MCP allowed. Web search stays off while no search provider could answer it.
     // Delivery defaults are copied once. Existing descriptors never follow global changes.
     let delivery_defaults = self.config_file.lock().await.config.defaults.tools;
-    let mut tools = ToolSwitches {
-      blob: delivery_defaults.blob,
-      blob_delivery: delivery_defaults.blob_delivery,
-      history_search: delivery_defaults.history_search,
-      history_search_delivery: delivery_defaults.history_search_delivery,
-      task_delivery: delivery_defaults.task_delivery,
-      web_fetch_delivery: delivery_defaults.web_fetch_delivery,
-      web_search_delivery: delivery_defaults.web_search_delivery,
-      ask_user_delivery: delivery_defaults.ask_user_delivery,
-      shell: false,
-      browser: delivery_defaults.browser,
-      browser_delivery: delivery_defaults.browser_delivery,
-      ask_user: true,
-      mcp: true,
-      web_search: false,
-      web_fetch: false,
-      video_generate: delivery_defaults.video_generate,
-      video_generate_delivery: delivery_defaults.video_generate_delivery,
-      audio_transcribe: delivery_defaults.audio_transcribe,
-      audio_transcribe_delivery: delivery_defaults.audio_transcribe_delivery,
-      audio_generate: delivery_defaults.audio_generate,
-      audio_generate_delivery: delivery_defaults.audio_generate_delivery,
-      image_generate: delivery_defaults.image_generate,
-      image_generate_delivery: delivery_defaults.image_generate_delivery,
-      skills: true,
-      sessions: delivery_defaults.sessions,
-      sessions_delivery: delivery_defaults.sessions_delivery,
-    }
-    .apply_changes(input.tools);
+    let baseline = if input.custom_instructions.is_some() {
+      delivery_defaults
+    } else {
+      ToolSwitches {
+        blob: delivery_defaults.blob,
+        blob_delivery: delivery_defaults.blob_delivery,
+        history_search: delivery_defaults.history_search,
+        history_search_delivery: delivery_defaults.history_search_delivery,
+        task_delivery: delivery_defaults.task_delivery,
+        web_fetch_delivery: delivery_defaults.web_fetch_delivery,
+        web_search_delivery: delivery_defaults.web_search_delivery,
+        ask_user_delivery: delivery_defaults.ask_user_delivery,
+        shell: false,
+        browser: delivery_defaults.browser,
+        browser_delivery: delivery_defaults.browser_delivery,
+        ask_user: true,
+        mcp: true,
+        web_search: false,
+        web_fetch: false,
+        video_generate: delivery_defaults.video_generate,
+        video_generate_delivery: delivery_defaults.video_generate_delivery,
+        audio_transcribe: delivery_defaults.audio_transcribe,
+        audio_transcribe_delivery: delivery_defaults.audio_transcribe_delivery,
+        audio_generate: delivery_defaults.audio_generate,
+        audio_generate_delivery: delivery_defaults.audio_generate_delivery,
+        image_generate: delivery_defaults.image_generate,
+        image_generate_delivery: delivery_defaults.image_generate_delivery,
+        skills: true,
+        sessions: delivery_defaults.sessions,
+        sessions_delivery: delivery_defaults.sessions_delivery,
+      }
+    };
+    let mut tools = baseline.apply_changes(input.tools);
     tools.web_search &= self.search.is_available(&self.get_service_accounts());
     tools.web_fetch &= self.fetch.available();
     let folder = input.folder.take();
@@ -142,6 +159,7 @@ impl App {
     let descriptor = Descriptor {
       temp_dir: Some(super::session_temp::allocate(&id)?),
       initial_input_digest,
+      initial_settings_digest: settings_digest,
       pending_selection: None,
       created_by: input.created_by,
       parent_id: input.parent_id,
@@ -168,6 +186,17 @@ impl App {
       None
     };
     let start_run = first_message.is_some();
+    // New explicit requests own only the new slot. Old clients retain their original initial
+    // messages; a legacy metadata hint is enough to safely *refuse* replacement, never to claim it.
+    let custom = if let Some(text) = input.custom_instructions.take() {
+      CustomInstructions::Text(text)
+    } else if input.inherited_legacy_instructions || legacy_metadata(&input.metadata)
+      || input.initial_messages.iter().any(|message| matches!(message, crate::protocol::Message::System { metadata, .. } if metadata["source"] == "instructions_changed"))
+    {
+      CustomInstructions::LegacyAmbiguous
+    } else {
+      CustomInstructions::Text(String::new())
+    };
     for message in &mut input.initial_messages {
       message.normalize_new_input();
     }
@@ -210,6 +239,7 @@ impl App {
         Some(input.metadata),
         initial,
         first_message,
+        Some(custom),
       )?;
       // Fresh sessions already contain the public environment instruction.
       aliases.mark_announced()?;

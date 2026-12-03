@@ -1,6 +1,7 @@
 //! Persistent sessions: state transitions, context, history and transactional storage.
 mod config;
 mod context;
+mod custom_instructions;
 mod error;
 pub mod history;
 mod last_run;
@@ -21,6 +22,9 @@ pub use config::{SessionConfig, ToolMode};
 pub use context::{
   CompactionConfig, CompactionReason, Generation, GenerationId, GenerationStatus, TokenEstimator,
   TokenMeasurement, TokenMeasurementSource,
+};
+pub(crate) use custom_instructions::{
+  CustomInstructions, MAX_BYTES as MAX_CUSTOM_INSTRUCTIONS, legacy_metadata,
 };
 pub use error::SessionError;
 pub use history::{Entry, EntryId, EntryOrigin, EventId, HistoryItem, HistoryRecord, SessionEvent};
@@ -44,6 +48,7 @@ pub struct Session {
   queue_size: std::sync::Arc<queue::QueueSize>,
   reader: SessionReader,
   record: SessionRecord,
+  legacy_instructions_ambiguous: bool,
 }
 
 mod tool_input;

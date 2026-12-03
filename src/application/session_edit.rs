@@ -18,6 +18,18 @@ pub async fn update(
   if_match: Option<String>,
   input: Value,
 ) -> Result<Value, ApplicationError> {
+  let custom = input
+    .get("custom_instructions")
+    .map(|value| {
+      let text = value
+        .as_str()
+        .ok_or_else(|| ApplicationError::invalid("custom_instructions must be a string"))?;
+      if text.len() > crate::session::MAX_CUSTOM_INSTRUCTIONS {
+        return Err(ApplicationError::invalid("custom instructions exceed 64 KiB"));
+      }
+      Ok(text.to_owned())
+    })
+    .transpose()?;
   let _update = slot.update_lock.clone().lock_owned().await;
   // Names belong to the descriptor, not the executing session. Do not wait
   // for the execution mutex or disturb a pending model selection.
@@ -26,7 +38,7 @@ pub async fn update(
   }
   match slot.lock_idle().await {
     None => stage_selection(app, slot, if_match, input).await,
-    Some(session) => update_idle(app, slot, session, if_match, input).await,
+    Some(session) => update_idle(app, slot, session, if_match, input, custom).await,
   }
 }
 async fn rename(
@@ -55,6 +67,12 @@ async fn stage_selection(
   input: Value,
 ) -> Result<Value, ApplicationError> {
   let object = input.as_object().ok_or_else(|| ApplicationError::invalid("expected an object"))?;
+  if object.contains_key("custom_instructions") {
+    return Err(
+      ApplicationError::conflict("instructions can change only while the session is idle")
+        .with_code("session.settings_locked"),
+    );
+  }
   if object.keys().any(|key| !["provider", "config"].contains(&key.as_str())) {
     return Err(
       ApplicationError::conflict("only model and reasoning settings can change while running")
@@ -86,15 +104,20 @@ async fn update_idle(
   mut session: OwnedMutexGuard<Session>,
   if_match: Option<String>,
   input: Value,
+  custom: Option<String>,
 ) -> Result<Value, ApplicationError> {
   slot.require_live()?;
   let object = input.as_object().ok_or_else(|| ApplicationError::invalid("expected an object"))?;
-  if let Some(key) =
-    object.keys().find(|key| !["name", "provider", "config", "metadata"].contains(&key.as_str()))
-  {
+  if let Some(key) = object.keys().find(|key| {
+    !["name", "provider", "config", "metadata", "custom_instructions"].contains(&key.as_str())
+  }) {
     return Err(ApplicationError::invalid(format!("unknown field: {key}")));
   }
   slot.check_revision(if_match.as_deref())?;
+  if custom.is_some() && session.custom_instructions().is_none() {
+    return Err(ApplicationError::conflict("an older system instruction cannot be safely identified for replacement; it was left unchanged")
+      .with_code("session.instructions_legacy_ambiguous"));
+  }
   let name = input
     .get("name")
     .map(|name| name.as_str().ok_or_else(|| ApplicationError::invalid("name must be a string")))
@@ -125,6 +148,7 @@ async fn update_idle(
   }
   blocking(move || {
     let mut selection = None;
+    let mut immediate = None;
     if let Some(config) = config {
       app.get_provider(&provider)?;
       // An encrypted item the next provider cannot read, and that has no handoff yet, is
@@ -133,15 +157,13 @@ async fn update_idle(
       if conversation.iter().any(|message| compaction_item::needs_handoff(message, &provider)) {
         selection = Some(Selection::Staged(PendingSelection { provider, config }));
       } else {
-        session.set_config(config)?;
+        immediate = Some(config);
         selection = Some(Selection::Made(provider));
       }
     }
-    if let Some(metadata) = metadata {
-      session.set_metadata(metadata)?;
-    }
+    session.edit_settings(immediate, metadata, custom)?;
     slot.refresh_status(&session);
-    slot.edit_descriptor(None, |next| {
+    slot.edit_descriptor(if_match.as_deref(), |next| {
       if let Some(name) = name {
         next.name = name;
       }
