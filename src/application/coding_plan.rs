@@ -3,7 +3,7 @@ use super::{
   accounts::{AccountConfig, AccountRuntime},
   error::ApplicationError,
 };
-use crate::{extensions::zai::coding::Region, protocol::error::Error};
+use crate::{extensions::package::CodingRegion as Region, protocol::error::Error};
 use std::collections::BTreeMap;
 
 pub(super) fn validate_binding(
@@ -28,6 +28,7 @@ pub(super) fn validate_binding(
 }
 pub(super) fn ready(region: Region, a: &AccountRuntime) -> bool {
   a.enabled
+    && *a.current.read().unwrap()
     && a.config.preset.as_deref() == Some(region.account())
     && !a.client.get_api_key().trim().is_empty()
 }

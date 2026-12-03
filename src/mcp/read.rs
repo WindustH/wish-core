@@ -51,14 +51,14 @@ pub(crate) fn refused(value: &Value, before_call: bool) -> Error {
       Some(
         "RESOURCE_EXHAUSTED" | "insufficient_quota" | "quota_exhausted" | "usage_limit_reached",
       ) => Some(("quota_exhausted", "Coding Plan MCP quota exhausted")),
-      Some("UNAUTHENTICATED" | "PERMISSION_DENIED") => {
-        Some(("UNAUTHENTICATED", "Coding Plan MCP key was refused"))
-      }
+      Some("UNAUTHENTICATED") => Some(("UNAUTHENTICATED", "Coding Plan MCP key was refused")),
+      Some("PERMISSION_DENIED") => Some(("PERMISSION_DENIED", "Coding Plan MCP access was denied")),
       Some("rate_limit_exceeded") => {
         Some(("rate_limit_exceeded", "Coding Plan MCP usage is limited"))
       }
       _ => match v.as_u64() {
-        Some(401 | 403) => Some(("UNAUTHENTICATED", "Coding Plan MCP key was refused")),
+        Some(401) => Some(("UNAUTHENTICATED", "Coding Plan MCP key was refused")),
+        Some(403) => Some(("PERMISSION_DENIED", "Coding Plan MCP access was denied")),
         Some(429) => Some(("rate_limit_exceeded", "Coding Plan MCP usage is limited")),
         _ => None,
       },
@@ -83,22 +83,20 @@ impl Client {
     let http = apply_proxy(
       pooled_client_builder()
         .connect_timeout(Duration::from_secs(5))
+        .https_only(!cfg!(feature = "mcp-read-test-fixtures"))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never()),
       proxy,
     )?
     .build()
     .map_err(|_| Error::Build("could not create Coding Plan MCP client".into()))?;
-    #[allow(unused_mut)]
-    let mut timeout = DEFAULT_TIMEOUT;
+    let timeout = DEFAULT_TIMEOUT;
     #[cfg(feature = "mcp-read-test-fixtures")]
-    if let Some(ms) = std::env::var("WISH_TEST_MCP_READ_TIMEOUT_MS")
+    let timeout = std::env::var("WISH_TEST_MCP_READ_TIMEOUT_MS")
       .ok()
       .and_then(|v| v.parse::<u64>().ok())
       .filter(|n| (50..=5000).contains(n))
-    {
-      timeout = Duration::from_millis(ms);
-    }
+      .map_or(timeout, Duration::from_millis);
     Ok(Self { http, timeout })
   }
 
@@ -115,7 +113,7 @@ impl Client {
     #[cfg(feature = "mcp-read-test-fixtures")]
     let fixture = fixture_endpoint(endpoint)?;
     #[cfg(feature = "mcp-read-test-fixtures")]
-    let endpoint = fixture.as_deref().unwrap_or(endpoint);
+    let endpoint = &fixture;
     let mut exchange =
       Exchange { http: &self.http, endpoint, authorization, session: None, version: None };
     tokio::time::timeout(self.timeout, exchange.run(name, arguments))
@@ -224,7 +222,9 @@ impl Exchange<'_> {
         return Err(malformed());
       }
       if method == "initialize" {
-        self.session = Some(session.clone());
+        let mut session = session.clone();
+        session.set_sensitive(true);
+        self.session = Some(session);
       }
     }
     let Some(id) = id else {
@@ -300,7 +300,7 @@ fn rpc(mut value: Value, id: u64, before_call: bool) -> Result<Option<Value>, Er
 
 // Compiled out entirely in production. Even in this test build only raw loopback IPs are allowed.
 #[cfg(feature = "mcp-read-test-fixtures")]
-fn fixture_endpoint(endpoint: &str) -> Result<Option<String>, Error> {
+fn fixture_endpoint(endpoint: &str) -> Result<String, Error> {
   let production = reqwest::Url::parse(endpoint).map_err(|_| malformed())?;
   const CN: &str = "WISH_TEST_MCP_READ_CN_LOOPBACK";
   const GLOBAL: &str = "WISH_TEST_MCP_READ_GLOBAL_LOOPBACK";
@@ -309,9 +309,8 @@ fn fixture_endpoint(endpoint: &str) -> Result<Option<String>, Error> {
     Some("api.z.ai") => (GLOBAL, CN),
     _ => return Err(malformed()),
   };
-  let Ok(origin) = std::env::var(env) else {
-    return Ok(None);
-  };
+  let origin = std::env::var(env)
+    .map_err(|_| Error::Build("regional MCP test origin is required in fixture builds".into()))?;
   let mut origin = reqwest::Url::parse(&origin).map_err(|_| malformed())?;
   if origin.scheme() != "http"
     || origin.host_str() != Some("127.0.0.1")
@@ -334,5 +333,5 @@ fn fixture_endpoint(endpoint: &str) -> Result<Option<String>, Error> {
     ));
   }
   origin.set_path(production.path());
-  Ok(Some(origin.to_string()))
+  Ok(origin.to_string())
 }
