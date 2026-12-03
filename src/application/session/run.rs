@@ -115,22 +115,8 @@ impl SessionSlot {
           return Ok(None);
         }
         let Ok(_admission) = slot.admit() else { return Ok(None) };
-        let head = session.get_queue_head();
-        let queue = session.reader().get_message_queue();
-        if head >= queue.len()? {
+        if !session.has_scheduled_input(entry)? {
           return Ok(None);
-        }
-        if let Some(entry) = entry {
-          let mut queued = false;
-          for page in queue.pages(head) {
-            if page?.items.iter().any(|id| **id == entry) {
-              queued = true;
-              break;
-            }
-          }
-          if !queued {
-            return Ok(None);
-          }
         }
         if !slot.settle_abandoned(&mut session)? {
           return Err(ApplicationError::conflict("session has unfinished execution"));

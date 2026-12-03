@@ -28,7 +28,9 @@ pub(crate) use custom_instructions::{
   CustomInstructions, MAX_BYTES as MAX_CUSTOM_INSTRUCTIONS, legacy_metadata,
 };
 pub use error::SessionError;
-pub use history::{Entry, EntryId, EntryOrigin, EventId, HistoryItem, HistoryRecord, SessionEvent};
+pub use history::{
+  Entry, EntryId, EntryOrigin, EventId, HistoryItem, HistoryRecord, InputMode, SessionEvent,
+};
 pub(crate) use machine::SessionAction;
 pub use machine::{RunOutcome, SessionPhase, SessionState};
 pub use queue::SessionSender;

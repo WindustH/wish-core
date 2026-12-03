@@ -513,11 +513,15 @@ impl SessionSlot {
     message: Message,
     publication: tokio::sync::OwnedRwLockReadGuard<()>,
   ) -> Result<EntryId, ApplicationError> {
-    self.enqueue_input(message, None, publication).await.map(|(entry, _)| entry)
+    self
+      .enqueue_input(message, crate::session::InputMode::Steer, None, publication)
+      .await
+      .map(|(entry, _)| entry)
   }
   pub(super) async fn enqueue_input(
     &self,
     mut message: Message,
+    mode: crate::session::InputMode,
     request: Option<(uuid::Uuid, String)>,
     publication: tokio::sync::OwnedRwLockReadGuard<()>,
   ) -> Result<(EntryId, bool), ApplicationError> {
@@ -526,7 +530,7 @@ impl SessionSlot {
     super::model_images::retain_input(&self.blob_dir, &mut message).await?;
     blocking(move || {
       let _guards = (admission, publication);
-      Ok(sender.enqueue_input(message, request)?)
+      Ok(sender.enqueue_input(message, mode, request)?)
     })
     .await
   }

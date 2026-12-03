@@ -57,15 +57,13 @@ impl SessionTransaction<'_, '_> {
     let source_length = self.store.list_len::<EntryId>(&active.entries)?;
     let mut standby = self.load_generation(self.record.standby)?;
     self.replace_entries(&mut standby)?;
-    // Input entries and queue positions are allocated together, in ascending entry-ID order.
-    // The first unconsumed ID is enough to classify input entries; do not load the whole queue.
-    let pending = self.store.get_item::<EntryId>(&self.record.queue, self.record.queue_head)?;
+    // Reordering and selective consumption decouple EntryId from the pending order.
+    let pending: std::collections::HashSet<_> = self.pending_ids()?.into_iter().collect();
     let mut validator = ToolPairValidator::default();
     let mut compaction_cursor = 0;
     for (position, id) in entries.into_iter().enumerate() {
       let entry = self.load_entry(id)?;
-      if entry.origin == EntryOrigin::Input && pending.as_ref().is_some_and(|first| id.0 >= first.0)
-      {
+      if entry.origin == EntryOrigin::Input && pending.contains(&id) {
         return Err(SessionError::PendingInput(id));
       }
       validator.accept(&entry.message)?;
@@ -146,9 +144,11 @@ impl SessionTransaction<'_, '_> {
     self.save_generation(&previous)?;
     let mut activated = self.load_generation(next)?;
     // An environment notice may still be queued when a caller explicitly switches generation.
-    for id in self.store.read_from::<EntryId>(&self.record.queue, self.record.queue_head)? {
-      let message = self.load_entry(*id)?.message.clone();
-      self.remember_instruction_update(&message);
+    for id in self.pending_ids()? {
+      let entry = self.load_entry(id)?;
+      if entry.can_steer() {
+        self.remember_instruction_update(&entry.message);
+      }
     }
     if !self.record.next_generation_instructions.is_empty() {
       let replacements = self.record.next_generation_instructions.clone();

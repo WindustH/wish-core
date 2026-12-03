@@ -69,5 +69,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 
 [features]
 settings-edit-test-faults = []
+queued-delivery-isolation-tests = []
 restore-test-faults = []
 mcp-read-test-fixtures = []

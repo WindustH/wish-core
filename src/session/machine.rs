@@ -10,9 +10,7 @@ pub use state::{SessionPhase, SessionState};
 use super::context::{is_input, is_valid_tool_use};
 use super::persistence::SessionTransaction;
 use super::statistics::{CallObservation, ModelCallPurpose, ModelCallRecord, ModelCallStatus};
-use super::{
-  Entry, EntryId, EntryOrigin, Session, SessionError, SessionEvent, ToolCall, ToolOutcome,
-};
+use super::{Entry, EntryOrigin, Session, SessionError, SessionEvent, ToolCall, ToolOutcome};
 use crate::storage::StorageError;
 use crate::{
   protocol::error::Error,
@@ -151,13 +149,12 @@ impl SessionTransaction<'_, '_> {
     completed_turns: usize,
     needs_model: bool,
   ) -> Result<SessionAction, SessionError> {
-    let queue_end = self.store.list_len::<EntryId>(&self.record.queue)?;
-    if !needs_model && self.record.queue_head == queue_end {
+    let consumed = self.consume_inputs()?;
+    if !needs_model && !consumed {
       self.finish_run(RunOutcome::Completed)?;
       return Ok(SessionAction::Finished(RunOutcome::Completed));
     }
     let turn = completed_turns + 1;
-    self.consume_inputs(queue_end)?;
     let request = Arc::new(self.build_request()?);
     self.start_model_call(ModelCallPurpose::Conversation, request.conversation.len() as u64)?;
     self.transition_to(SessionState::CallingModel { turn })?;

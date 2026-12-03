@@ -3,7 +3,9 @@
 use super::context::is_input;
 use super::history::Fact;
 use super::persistence::{SessionRecord, SessionTransaction};
-use super::{EntryId, EntryOrigin, EventId, Session, SessionError, SessionEvent, SessionState};
+use super::{
+  Entry, EntryId, EventId, InputMode, Session, SessionError, SessionEvent, SessionState,
+};
 use crate::{
   protocol::Message,
   storage::{Storage, StorageError, StoredValue, Transaction},
@@ -61,7 +63,7 @@ impl SessionSender {
   }
   /// Appends `message` to the queue, where the next run collects it.
   pub fn enqueue_message(&self, message: Message) -> Result<EntryId, SessionError> {
-    self.enqueue_input(message, None).map(|(entry, _)| entry)
+    self.enqueue_input(message, InputMode::Steer, None).map(|(entry, _)| entry)
   }
   pub(crate) fn input_receipt(
     &self,
@@ -74,6 +76,7 @@ impl SessionSender {
   pub(crate) fn enqueue_input(
     &self,
     message: Message,
+    mode: InputMode,
     request: Option<(Uuid, String)>,
   ) -> Result<(EntryId, bool), SessionError> {
     if !is_input(&message) {
@@ -81,17 +84,17 @@ impl SessionSender {
     }
     let (entry, appended) = self.transact(move |transaction| {
       let Some((id, digest)) = request else {
-        return Ok((transaction.append_input(message)?, true));
+        return Ok((transaction.append_input(message, mode)?, true));
       };
       let name = format!("{}/input-receipts/{id}", transaction.key);
       if let Some(entry) = read_receipt(transaction.store, &name, &digest)? {
         return Ok((entry, false));
       }
-      let entry = transaction.append_input(message)?;
+      let entry = transaction.append_input(message, mode)?;
       transaction.store.create_object(&name, &InputReceipt { digest, entry })?;
       Ok((entry, true))
     })?;
-    if appended {
+    if appended && mode.is_steer() {
       self.arrivals.announce();
     }
     Ok((entry, appended))
@@ -112,7 +115,7 @@ impl SessionSender {
     }
     let entry = self.transact(move |tx| {
       tx.record_event(SessionEvent::Application(event))?;
-      tx.append_input(message)
+      tx.append_input(message, InputMode::Steer)
     })?;
     self.arrivals.announce();
     Ok(entry)
@@ -217,18 +220,28 @@ impl Session {
   pub(crate) fn watch_input_arrivals(&self) -> watch::Receiver<()> {
     self.arrivals.0.subscribe()
   }
-  /// Whether queued input is waiting to be collected.
+  /// Only input permitted for this run wakes it at a turn or standby boundary.
   pub(crate) fn has_queued_input(&self) -> Result<bool, SessionError> {
-    Ok(self.reader.get_message_queue().len()? > self.record.queue_head)
+    self.read(|tx| tx.has_steering_input())
   }
-  /// Snapshot input that the next model turn will consume, without advancing the queue.
-  /// Provider-switch validation runs before `start_turn` and must include this input too.
+  /// A receipt for steering resumes only while its exact entry is still pending.
+  pub(crate) fn has_scheduled_input(&self, entry: Option<EntryId>) -> Result<bool, SessionError> {
+    self.read(move |tx| match entry {
+      None => tx.has_steering_input(),
+      Some(entry) => Ok(tx.pending_ids()?.contains(&entry) && tx.load_entry(entry)?.can_steer()),
+    })
+  }
+  /// Provider validation sees the input the current run could consume, not deferred entries.
   pub(crate) fn pending_input_messages(&self) -> Result<Vec<Message>, SessionError> {
-    self.read(|transaction| {
-      let entries = transaction
-        .store
-        .read_from::<EntryId>(&transaction.record.queue, transaction.record.queue_head)?;
-      entries.iter().map(|id| Ok(transaction.load_entry(**id)?.message.clone())).collect()
+    self.read(|tx| {
+      let mut messages = Vec::new();
+      for id in tx.pending_ids()? {
+        let entry = tx.load_entry(id)?;
+        if entry.can_steer() {
+          messages.push(entry.message.clone());
+        }
+      }
+      Ok(messages)
     })
   }
   /// Notice durable queued input at a stable boundary. Already-running phases are unchanged.
@@ -237,9 +250,7 @@ impl Session {
       return Ok(());
     }
     self.update(move |transaction| {
-      if transaction.record.queue_head
-        < transaction.store.list_len::<EntryId>(&transaction.record.queue)?
-      {
+      if transaction.has_steering_input()? {
         transaction.transition_to(SessionState::Ready { completed_turns: 0, needs_model: true })?;
       }
       Ok(())
@@ -257,22 +268,67 @@ impl SessionTransaction<'_, '_> {
       self.record.next_generation_instructions.insert(source.into(), text.into());
     }
   }
-  /// Moves the queued input, up to `queue_end`, the end of the queue, into the active context and
-  /// its history.
-  pub(super) fn consume_inputs(&mut self, queue_end: u64) -> Result<(), SessionError> {
+  pub(super) fn pending_ids(&mut self) -> Result<Vec<EntryId>, SessionError> {
+    Ok(
+      self
+        .store
+        .read_from::<EntryId>(&self.record.queue, self.record.queue_head)?
+        .into_iter()
+        .map(|id| *id)
+        .collect(),
+    )
+  }
+  fn has_steering_input(&mut self) -> Result<bool, SessionError> {
+    let mut at = self.record.queue_head;
+    loop {
+      let page = self.store.read_page::<EntryId>(&self.record.queue, at, 64)?;
+      for id in page.items {
+        if self.load_entry(*id)?.can_steer() {
+          return Ok(true);
+        }
+      }
+      match page.next {
+        Some(next) => at = next,
+        None => return Ok(false),
+      }
+    }
+  }
+  /// Put the eligible entries in the consumed prefix, keeping deferred positions in order.
+  /// The real consumption range, generation references and history commit in one transaction.
+  pub(super) fn consume_inputs(&mut self) -> Result<bool, SessionError> {
+    let queue = self.record.queue.clone();
     let queue_start = self.record.queue_head;
+    let original = self.pending_ids()?;
+    let mut eligible = Vec::new();
+    let mut deferred = Vec::new();
+    for id in original.iter().copied() {
+      let entry = self.load_entry(id)?;
+      if entry.can_steer() {
+        eligible.push(entry);
+      } else {
+        deferred.push(id);
+      }
+    }
+    if eligible.is_empty() {
+      return Ok(false);
+    }
+    for (offset, (id, previous)) in
+      eligible.iter().map(|entry| entry.id).chain(deferred).zip(original).enumerate()
+    {
+      if id != previous {
+        self.store.set_item(&queue, queue_start + offset as u64, &id)?;
+      }
+    }
     let generation = self.load_generation(self.record.active)?;
-    for id in self.store.read_from::<EntryId>(&self.record.queue, queue_start)? {
-      let entry = self.load_entry(*id)?;
+    let queue_end = queue_start + eligible.len() as u64;
+    for entry in eligible {
       self.remember_instruction_update(&entry.message);
       self.store.append_item(&generation.entries, &entry.id)?;
       self.record_history(Fact::Message(&entry), self.record.active_model_call)?;
     }
     self.record.queue_head = queue_end;
-    if queue_start != queue_end {
-      self.record_event(SessionEvent::InputsConsumed { queue_start, queue_end })?;
-    }
-    Ok(())
+    self.record_event(SessionEvent::InputsConsumed { queue_start, queue_end })?;
+    Ok(true)
   }
 }
 
@@ -295,10 +351,17 @@ impl<R: std::ops::Deref<Target = SessionRecord>> SessionTransaction<'_, '_, R> {
   pub(in crate::session) fn append_input(
     &mut self,
     message: Message,
+    mode: InputMode,
   ) -> Result<EntryId, SessionError> {
-    let entry = self.store_entry(message, EntryOrigin::Input)?;
+    let entry = self.store_input_entry(message, mode)?;
     self.store.append_item(&self.record.queue, &entry)?;
     self.record_event(SessionEvent::MessageQueued { entry })?;
     Ok(entry)
+  }
+}
+
+impl Entry {
+  pub(super) fn can_steer(&self) -> bool {
+    self.input_mode.unwrap_or_default().is_steer()
   }
 }

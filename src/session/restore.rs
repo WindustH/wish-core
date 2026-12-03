@@ -220,7 +220,12 @@ fn validate_rows(key: &str, rows: &mut ArchiveRows) -> Result<SessionRecord, Ses
       }
       match list.kind.as_str() {
         Entry::KIND if name == &record.entries.0 => {
-          if decode::<Entry>(bytes)?.id.0 != position {
+          let entry = decode::<Entry>(bytes)?;
+          if entry.id.0 != position
+            || (entry.input_mode.is_some()
+              && (entry.origin != EntryOrigin::Input
+                || !matches!(entry.message, Message::User { .. })))
+          {
             return Err(invalid());
           }
         }

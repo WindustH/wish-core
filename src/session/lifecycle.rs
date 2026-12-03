@@ -84,7 +84,7 @@ impl Session {
         other => transaction.record.custom_instructions = other,
       }
       if let Some(message) = first_input {
-        transaction.append_input(message)?;
+        transaction.append_input(message, super::InputMode::Steer)?;
       }
       store.create_object(&key, &record)?;
       Ok(record)

@@ -172,7 +172,7 @@ impl Session {
       tx.append_input(crate::protocol::Message::System {
         metadata: serde_json::json!({"next_generation_instruction":{"source":source,"text":text}}),
         content: vec![crate::protocol::ContentBlock::Text { text: notice }],
-      })?;
+      }, super::InputMode::Steer)?;
       tx.record_event(SessionEvent::ConfigUpdated(Box::new(immediate)))?;
       Ok(())
     })

@@ -18,6 +18,9 @@ impl ToolInput {
     for page in self.reader.get_message_queue().pages(self.head) {
       for id in page?.items {
         if let Some(entry) = self.reader.get_entry(*id)? {
+          if !entry.can_steer() {
+            continue;
+          }
           let source = entry.message.get_metadata()["source"].as_str().unwrap_or_default();
           if !matches!(source, "background_execution_finished" | "background_tool_finished") {
             return Ok(true);

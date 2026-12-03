@@ -36,12 +36,28 @@ impl EntryOrigin {
   }
 }
 
+/// Delivery policy belongs to the entry, never to model messages or user metadata.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum InputMode {
+  #[default]
+  Steer,
+  Queue,
+}
+impl InputMode {
+  pub fn is_steer(&self) -> bool {
+    *self == Self::Steer
+  }
+}
+
 /// Immutable content. Context-only entries need not appear in the conversation transcript.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Entry {
   pub id: EntryId,
   pub origin: EntryOrigin,
   pub message: Message,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub input_mode: Option<InputMode>,
   /// Time this entry was created, before dispatching its storage transaction.
   pub recorded_at: Timestamp,
   /// Originating model call, shared by all its response/replay messages.

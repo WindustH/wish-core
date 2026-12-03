@@ -5,7 +5,7 @@ pub(super) mod index;
 mod prune;
 pub mod query;
 mod reader;
-pub use entry::{Entry, EntryId, EntryOrigin};
+pub use entry::{Entry, EntryId, EntryOrigin, InputMode};
 pub use event::SessionEvent;
 
 use super::persistence::{SessionRecord, SessionTransaction};
@@ -104,12 +104,24 @@ impl<R: std::ops::Deref<Target = SessionRecord>> SessionTransaction<'_, '_, R> {
     message: Message,
     origin: EntryOrigin,
   ) -> Result<EntryId, SessionError> {
-    Ok(self.create_entry(message, origin)?.id)
+    Ok(self.create_entry(message, origin, None)?.id)
+  }
+  pub(in crate::session) fn store_input_entry(
+    &mut self,
+    message: Message,
+    mode: InputMode,
+  ) -> Result<EntryId, SessionError> {
+    let input_mode = matches!(message, Message::User { .. }).then_some(mode);
+    if mode == InputMode::Queue && input_mode.is_none() {
+      return Err(SessionError::InvalidInput);
+    }
+    Ok(self.create_entry(message, EntryOrigin::Input, input_mode)?.id)
   }
   fn create_entry(
     &mut self,
     mut message: Message,
     origin: EntryOrigin,
+    input_mode: Option<InputMode>,
   ) -> Result<Entry, SessionError> {
     let model_call_id = if origin.carries_call() { self.record.active_model_call } else { None };
     if let Message::Reasoning { source_model, .. } = &mut message
@@ -122,6 +134,7 @@ impl<R: std::ops::Deref<Target = SessionRecord>> SessionTransaction<'_, '_, R> {
       id: EntryId(self.store.list_len::<Entry>(&self.record.entries)? as usize),
       origin,
       message,
+      input_mode,
       recorded_at: self.recorded_at,
       model_call_id,
     };
@@ -134,7 +147,7 @@ impl<R: std::ops::Deref<Target = SessionRecord>> SessionTransaction<'_, '_, R> {
     message: Message,
     origin: EntryOrigin,
   ) -> Result<EntryId, SessionError> {
-    let entry = self.create_entry(message, origin)?;
+    let entry = self.create_entry(message, origin, None)?;
     let generation = self.load_generation(self.record.active)?;
     self.store.append_item(&generation.entries, &entry.id)?;
     self.record_history(Fact::Message(&entry), self.record.active_model_call)?;

@@ -434,6 +434,10 @@ pub async fn submit_input(
   let slot = app.get_session(&id).await?;
   let publication = slot.publication().await?;
   slot.require_live()?;
+  let mode = input.mode;
+  if !mode.is_steer() && !input::QUEUE_MODE_AVAILABLE {
+    return Err(ApplicationError::invalid("queue mode is not available"));
+  }
   let request_id = input.request_id.clone();
   let request = if let Some(raw) = &request_id {
     let id = uuid::Uuid::parse_str(raw)
@@ -444,7 +448,9 @@ pub async fn submit_input(
     let sender = slot.sender.clone();
     let lookup = digest.clone();
     if let Some(entry) = blocking(move || Ok(sender.input_receipt(id, lookup)?)).await? {
-      slot.schedule_input(&app, entry);
+      if mode.is_steer() {
+        slot.schedule_input(&app, entry);
+      }
       drop(publication);
       return Ok(input_reply(entry, is_first_input(&slot, entry).await, request_id.as_deref()));
     }
@@ -452,16 +458,23 @@ pub async fn submit_input(
   } else {
     None
   };
-  // Reject an unusable selection before a user message becomes durable.
-  slot.execution_provider(&app)?;
+  // Preserve steer admission checks. Deferred input isn't part of the current selection.
+  if mode.is_steer() {
+    slot.execution_provider(&app)?;
+  }
   let message = input::message(&app.data_dir.blobs(&id), input).await?;
   // Queue the message before releasing the foreground wait, so the next model step sees it.
-  let (entry, appended) = slot.enqueue_input(message, request, publication).await?;
+  let (entry, appended) = slot.enqueue_input(message, mode, request, publication).await?;
+  if mode.is_steer() {
+    if appended {
+      slot.schedule(&app);
+    } else {
+      slot.schedule_input(&app, entry);
+    }
+  }
   if !appended {
-    slot.schedule_input(&app, entry);
     return Ok(input_reply(entry, is_first_input(&slot, entry).await, request_id.as_deref()));
   }
-  slot.schedule(&app);
   let touched = slot.clone();
   if let Err(error) = blocking(move || touched.touch()).await {
     eprintln!("indexing queued input: {error}");

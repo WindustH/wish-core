@@ -3,12 +3,17 @@
 use crate::{
   application::error::ApplicationError,
   protocol::{ContentBlock, Message},
+  session::InputMode,
   storage::blobs::{self, is_blob_id},
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
+
+// This milestone tests the shared queue and its run isolation. Production enablement requires
+// a release/admission policy and data-format integration, not just parsing the wire discriminant.
+pub const QUEUE_MODE_AVAILABLE: bool = cfg!(feature = "queued-delivery-isolation-tests");
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +33,9 @@ pub struct Attachment {
 pub struct Input {
   #[serde(default, skip_serializing)]
   pub request_id: Option<String>,
+  // Omitted and explicit steer share the same request fingerprint as older clients.
+  #[serde(default, skip_serializing_if = "InputMode::is_steer")]
+  pub mode: InputMode,
   #[serde(default)]
   // Legacy clients may still send this hint; backend run policy is authoritative.
   #[serde(rename = "background_shell", skip_serializing)]
@@ -229,6 +237,7 @@ impl InitialInput {
       directory,
       Input {
         request_id: Some(self.request_id),
+        mode: InputMode::Steer,
         text: self.text,
         attachments,
         metadata: Value::Null,
