@@ -161,11 +161,18 @@ pub(super) fn rollback(app: &App, intent: &RestoreIntent) -> Result<(), Error> {
 }
 
 pub(super) fn consume(app: &App, item: &Consumption) -> Result<(), Error> {
+  #[cfg(feature = "restore-test-faults")]
+  if std::env::var("WISH_RESTORE_TEST_FAULT").as_deref() == Ok("cleanup_fail") {
+    return Err(Error::internal("injected archive restore cleanup failure"));
+  }
   if !canonical_uuid(&item.archive_id) || !canonical_uuid(&item.request_id) {
     return Err(Error::internal("invalid consumption identity"));
   }
   let dir = app.data_dir.packages(false);
   let private = dir.join(format!(".restored-{}.removing", item.archive_id));
+  if exists(&private)? {
+    unlink_private(&dir, &private, item)?;
+  }
   for ext in ["zip", "removing"] {
     let name = format!("{}.{ext}", item.archive_id);
     let source = dir.join(&name);

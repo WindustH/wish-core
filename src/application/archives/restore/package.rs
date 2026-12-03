@@ -144,9 +144,7 @@ impl Entries {
     if zip.len() > MAX_FILES {
       return Err(too_large());
     }
-    if zip.has_duplicate_names()
-      || zip.offset() != 0
-      || zip.has_overlapping_entries().map_err(|_| invalid())?
+    if zip.has_duplicate_names() || zip.offset() != 0 || zip.validate_header_consistency().is_err()
     {
       return Err(invalid());
     }
@@ -205,7 +203,7 @@ fn safe_name(name: &str) -> bool {
       !part.is_empty()
         && part.len() <= 255
         && !part.ends_with(['.', ' '])
-        && !part.chars().any(|c| c.is_control() || "\\:< >\"|?*".replace(' ', "").contains(c))
+        && !part.chars().any(|c| c.is_control() || "\\:<>\"|?*".contains(c))
         && !matches!(
           base.as_str(),
           "CON"
@@ -766,11 +764,8 @@ fn member_files(
           sidecars.insert(id.to_owned(), sidecar);
         } else if filename.starts_with(".media-jobs/") {
           let job: Value = read_meta(zip, entry, metadata_bytes, 2 << 20)?;
-          let phase = job["status"].as_str().or(job["state"].as_str()).unwrap_or_default();
-          result.unfinished |= matches!(
-            phase,
-            "queued" | "running" | "pending" | "processing" | "submitting" | "polling" | "fetching"
-          );
+          let phase = job["phase"].as_str().ok_or_else(invalid)?;
+          result.unfinished |= matches!(phase, "running" | "submitting" | "downloading");
           // An archived registry is audit data and must never be installed as a live transport.
           result.files.push(OwnedFile {
             name: format!("blobs/.archive-captures/media/{}", entry.0),
@@ -790,11 +785,10 @@ fn member_files(
         // Task registries/edits and other auxiliary captures are preserved outside the names
         // that TaskManager interprets. No old task ID/path will be admitted as a live task.
         let mut path = short.to_owned();
-        if name.ends_with("/task.json") {
+        if name.ends_with("/task.json") && !name.starts_with(".archive-captures/") {
           let task: Value = read_meta(zip, entry, metadata_bytes, 2 << 20)?;
-          result.unfinished |= task["record"]["phase"] == "Running"
-            || task["phase"] == "Running"
-            || task["status"] == "running";
+          result.unfinished |=
+            task["process"]["status"] == "running" || task["process"]["status"] == "Running";
           path = format!("shell/.archive-captures/{name}");
         } else if name.starts_with(".restore-workdir/") {
           return Err(invalid());
@@ -827,7 +821,11 @@ fn member_files(
   for website in websites {
     result.links.insert(format!("website:{website}"));
     inactive.push(json!({"kind":"website","id":website}));
-    result.files.retain(|entry| entry.name != format!("blobs/{website}"));
+    if let Some(file) =
+      result.files.iter_mut().find(|entry| entry.name == format!("blobs/{website}"))
+    {
+      file.name = format!("blobs/.archive-captures/websites/{website}");
+    }
     result.owned.remove(&website);
   }
   if let Some(mut library) = library {

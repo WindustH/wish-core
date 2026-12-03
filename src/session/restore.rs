@@ -20,7 +20,6 @@ pub(crate) struct RestoreSession {
   pub queued: u64,
   pub unfinished: bool,
   pub required_blobs: BTreeSet<String>,
-  pub attachments: BTreeSet<String>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct RestoreOwner(String);
@@ -237,36 +236,20 @@ fn validate_rows(key: &str, rows: &mut ArchiveRows) -> Result<SessionRecord, Ses
 fn canonical_uuid(value: &str) -> bool {
   uuid::Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
 }
-fn attachments(
-  message: &Message,
-  required: &mut BTreeSet<String>,
-  historical: &mut BTreeSet<String>,
-  active: bool,
-) -> Result<(), SessionError> {
-  if let Some(items) = message.get_metadata()["attachments"].as_array() {
-    historical.extend(
-      items
-        .iter()
-        .filter_map(|item| item["id"].as_str())
-        .filter(|id| crate::storage::blobs::is_blob_id(id))
-        .map(str::to_owned),
-    );
-  }
-  if active {
-    let content = match message {
-      Message::User { content, .. }
-      | Message::Assistant { content, .. }
-      | Message::System { content, .. }
-      | Message::Developer { content, .. } => content,
-      _ => return Ok(()),
-    };
-    for part in content {
-      if let ContentBlock::ImageRef { blob_id, .. } = part {
-        if !crate::storage::blobs::is_blob_id(blob_id) {
-          return Err(invalid());
-        }
-        required.insert(blob_id.clone());
+fn images(message: &Message, required: &mut BTreeSet<String>) -> Result<(), SessionError> {
+  let content = match message {
+    Message::User { content, .. }
+    | Message::Assistant { content, .. }
+    | Message::System { content, .. }
+    | Message::Developer { content, .. } => content,
+    _ => return Ok(()),
+  };
+  for part in content {
+    if let ContentBlock::ImageRef { blob_id, .. } = part {
+      if !crate::storage::blobs::is_blob_id(blob_id) {
+        return Err(invalid());
       }
+      required.insert(blob_id.clone());
     }
   }
   Ok(())
@@ -278,17 +261,14 @@ fn settle(
 ) -> Result<RestoreSession, SessionError> {
   let mut tx =
     SessionTransaction { record: &mut record, store, key, recorded_at: Timestamp::now() };
-  let mut result = RestoreSession {
-    queued: 0,
-    unfinished: false,
-    required_blobs: Default::default(),
-    attachments: Default::default(),
-  };
+  let mut result =
+    RestoreSession { queued: 0, unfinished: false, required_blobs: Default::default() };
   let active = tx.load_generation(tx.record.active)?;
   let standby = tx.load_generation(tx.record.standby)?;
   if active.status != GenerationStatus::Active || standby.status != GenerationStatus::Standby {
     return Err(invalid());
   }
+  let mut runnable_entries = BTreeSet::new();
   for generation in tx.store.read_from::<Generation>(&tx.record.generations, 0)? {
     generation.config.validate()?;
     let size = tx.store.list_len::<EntryId>(&generation.entries)?;
@@ -308,8 +288,9 @@ fn settle(
     }
     if generation.status != GenerationStatus::Sealed {
       for id in tx.store.read_from::<EntryId>(&generation.entries, 0)? {
+        runnable_entries.insert(id.0);
         let entry = tx.load_entry(*id)?;
-        attachments(&entry.message, &mut result.required_blobs, &mut result.attachments, true)?;
+        images(&entry.message, &mut result.required_blobs)?;
       }
     }
   }
@@ -339,7 +320,6 @@ fn settle(
     match record.item {
       HistoryItem::Message(id) => {
         let entry = super::persistence::load_entry(store, &entries, id)?;
-        attachments(&entry.message, &mut result.required_blobs, &mut result.attachments, false)?;
         index_record(store, &history, record, Fact::Message(&entry))?;
       }
       HistoryItem::Event(id) => {
@@ -354,10 +334,13 @@ fn settle(
   let pending = tx.store.read_from::<EntryId>(&queue, tx.record.queue_head)?;
   for id in pending {
     let entry = tx.load_entry(*id)?;
-    if entry.origin != EntryOrigin::Input || !super::context::is_input(&entry.message) {
+    if runnable_entries.contains(&id.0)
+      || entry.origin != EntryOrigin::Input
+      || !super::context::is_input(&entry.message)
+    {
       return Err(invalid());
     }
-    attachments(&entry.message, &mut result.required_blobs, &mut result.attachments, true)?;
+    images(&entry.message, &mut result.required_blobs)?;
     // Explicit history record only: do not add it to active context or emit InputsConsumed.
     tx.record_history(Fact::Message(&entry), None)?;
     tx.record_event(SessionEvent::Application(
@@ -421,10 +404,6 @@ fn settle(
   for (id, call) in tools {
     tx.record_event(SessionEvent::Application(json!({"type":"background_tool_finished","id":id,"call":call,"result":{"status":"unknown"},"archive_inactive":true})))?;
   }
-  #[allow(clippy::needless_borrow)]
-  tx.store.save_object(key, &*tx.record)?;
-  // Check both the normalized conversation and its standby with the engine's validator. A
-  // completed tool batch may have appended an image input while being made inert.
   for generation in [tx.load_generation(tx.record.active)?, tx.load_generation(tx.record.standby)?]
   {
     let messages = tx
@@ -435,8 +414,43 @@ fn settle(
       .collect::<Result<Vec<_>, _>>()?;
     super::context::validate_tool_pairs(messages.iter().map(|entry| &entry.message))?;
     for entry in messages {
-      attachments(&entry.message, &mut result.required_blobs, &mut result.attachments, true)?;
+      images(&entry.message, &mut result.required_blobs)?;
     }
   }
+  safe_context(&mut tx)?;
+  tx.store.save_object(key, &*tx.record)?;
   Ok(result)
+}
+
+fn safe_context(tx: &mut SessionTransaction<'_, '_>) -> Result<(), SessionError> {
+  let active = tx.load_generation(tx.record.active)?;
+  let mut standby = tx.load_generation(tx.record.standby)?;
+  let context = tx.store.read_from::<EntryId>(&active.entries, 0)?;
+  let list = tx.allocate_list::<EntryId>()?;
+  let notice=tx.store_entry(Message::System {
+    metadata:json!({"source":"wish_environment"}),
+    content:vec![ContentBlock::Text {text:"This session was restored. Its historical shell, working directory and external links were not reactivated. Use only explicitly configured current resources.".into()}],
+  },EntryOrigin::Context)?;
+  let mut ids = vec![notice];
+  let mut cursor = u64::from(active.compaction_cursor > 0);
+  for (index, id) in context.into_iter().enumerate() {
+    let entry = tx.load_entry(*id)?;
+    if let Message::System { metadata, .. } = &entry.message
+      && (metadata["source"] == "wish_environment"
+        || metadata["next_generation_instruction"].is_object())
+    {
+      continue;
+    }
+    ids.push(*id);
+    cursor += u64::from((index as u64) < active.compaction_cursor);
+  }
+  tx.store.append_items(&list, &ids)?;
+  tx.record.config.tools.clear();
+  tx.record.config.run.background_tools_on_input = false;
+  let next = tx.append_generation(GenerationStatus::Active, list, cursor, None)?;
+  tx.switch_active(next)?;
+  standby.status = GenerationStatus::Sealed;
+  tx.save_generation(&standby)?;
+  tx.append_standby(&[], 0, None)?;
+  Ok(())
 }

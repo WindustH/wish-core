@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 
 static RESTORE_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+static REQUEST_KEYS: std::sync::LazyLock<
+  crate::utils::keyed_lock::KeyedLocks<String, tokio::sync::Mutex<()>>,
+> = std::sync::LazyLock::new(Default::default);
 const PARENT_FOLDER: &str = "archive.parent_folder_missing";
 const PROVIDER: &str = "archive.provider_unavailable";
 
@@ -169,21 +172,44 @@ pub async fn submit(app: &Arc<App>, id: String, request: Request) -> Result<Valu
   if !canonical_uuid(&id) {
     return Err(Error::not_found());
   }
-  if request.preview_token.len() != 64
-    || !request.preview_token.bytes().all(|c| c.is_ascii_hexdigit())
-  {
-    return Err(stale());
-  }
   let owner = app.clone();
-  app
+  let request_id = request.request_id.to_string();
+  let wait_fingerprint = digest(&(&id, &request))?;
+  let wait_archive = id.clone();
+  let mut operation = app
     .lifecycle
     .while_open(|| app.lifecycle.tasks.spawn(async move { execute(owner, id, request).await }))
-    .ok_or_else(Error::shutting_down)?
-    .await
-    .map_err(Error::internal)?
+    .ok_or_else(Error::shutting_down)?;
+  // Preflight does not accept a request. Only after the durable in-progress row is visible
+  // are we allowed to return 202 and let the explicit submission finish under the tracker.
+  loop {
+    tokio::select! {
+      result=&mut operation=>return result.map_err(Error::internal)?,
+      _=tokio::time::sleep(Duration::from_millis(400))=>{
+        let lookup=request_id.clone();
+        let db=app.management.clone();
+        // The worker validates the fingerprint before accepting anything. Do not return rows for
+        // a different body merely because another client used this key while we were waiting.
+        let fingerprint=wait_fingerprint.clone();
+        let archive=wait_archive.clone();
+        if let Ok(Some(row))=blocking(move||Ok(db.restore_replay(&archive,&lookup,&fingerprint)?)).await
+          && row["state"]=="in_progress" {return Ok(row);}
+      }
+    }
+  }
 }
 async fn execute(app: Arc<App>, id: String, request: Request) -> Result<Value, Error> {
   let request_id = request.request_id.to_string();
+  // Same-key preflight and capacity admission are serialized until the receipt is durable.
+  // An exact replay after that is independent of the semaphore and every destination lock.
+  let key_lock = REQUEST_KEYS.get(request_id.clone());
+  let request_gate = match key_lock.clone().try_lock_owned() {
+    Ok(lock) => lock,
+    Err(_) => {
+      test_gate("key_waiting", &request_id);
+      key_lock.lock_owned().await
+    }
+  };
   let fingerprint = digest(&(&id, &request))?;
   let db = app.management.clone();
   let replay = (id.clone(), request_id.clone(), fingerprint.clone());
@@ -192,10 +218,32 @@ async fn execute(app: Arc<App>, id: String, request: Request) -> Result<Value, E
   {
     return Ok(record);
   }
+  if request.preview_token.len() != 64
+    || !request.preview_token.bytes().all(|c| c.is_ascii_hexdigit())
+  {
+    return Err(stale());
+  }
   let _permit = RESTORE_WORK.try_acquire().map_err(|_| busy())?;
   let archive = id.clone();
   let owner = app.clone();
-  let plan = crate::application::error::package_work(true, move || plan(&owner, &archive)).await?;
+  let plan = match crate::application::error::package_work(true, move || {
+    test_gate("hold_plan", &archive);
+    plan(&owner, &archive)
+  })
+  .await
+  {
+    Ok(plan) => plan,
+    Err(error) => {
+      let db = app.management.clone();
+      let replay = (id.clone(), request_id.clone(), fingerprint.clone());
+      if let Some(result) =
+        blocking(move || Ok(db.restore_replay(&replay.0, &replay.1, &replay.2)?)).await?
+      {
+        return Ok(result);
+      }
+      return Err(error);
+    }
+  };
   if plan.token != request.preview_token {
     return Err(stale());
   }
@@ -208,8 +256,11 @@ async fn execute(app: Arc<App>, id: String, request: Request) -> Result<Value, E
   let targets = plan.package.members.keys().cloned().collect::<Vec<_>>();
   // Same sorted draft -> open order as a group release. Creations and draft upload lock those
   // same namespaces; the management transaction serializes folder edits and external parents.
-  let mut guards = Vec::with_capacity(targets.len());
-  for target in &targets {
+  let mut lock_ids =
+    targets.iter().chain(plan.package.folders.iter().map(|folder| &folder.id)).collect::<Vec<_>>();
+  lock_ids.sort_unstable();
+  let mut guards = Vec::with_capacity(lock_ids.len());
+  for target in lock_ids {
     let locked = async {
       let draft = crate::application::draft_uploads::lock_owner(&app, target).await;
       let opening = app.lock_session_open(target).await;
@@ -231,7 +282,9 @@ async fn execute(app: Arc<App>, id: String, request: Request) -> Result<Value, E
         return Ok(value);
       }
       verify_plan(&app, &intent.archive_id, &plan)?;
-      for target in &intent.targets {
+      for target in
+        intent.targets.iter().chain(plan.package.folders.iter().map(|folder| &folder.id))
+      {
         check_target(&app, target)?;
       }
       if let Some(replay) = app.management.begin_restore(
@@ -243,6 +296,7 @@ async fn execute(app: Arc<App>, id: String, request: Request) -> Result<Value, E
         return Ok(replay);
       }
     }
+    drop(request_gate);
     // While staging the durable intent excludes another restore or DELETE, without blocking
     // receipt polling or precommit downloads. Reacquire the package lock before consuming.
     let outcome = install(&app, &intent, plan);
@@ -288,14 +342,7 @@ fn install(app: &App, intent: &RestoreIntent, mut plan: Plan) -> Result<(), Erro
   let mut sessions = Vec::with_capacity(intent.targets.len());
   for (id, member) in &plan.package.members {
     let descriptor = safe_descriptor(app, member.descriptor.clone(), &plan.package);
-    let mut session = Session::load(app.storage.clone(), id).map_err(Error::internal)?;
-    let mut config = session.get_config().clone();
-    config.tools.clear();
-    config.run.background_tools_on_input = false;
-    // New managed system instruction/generation; historical text and its old list remain intact.
-    session.set_system_instruction_config("wish_environment".into(),
-      "This session was restored. Its historical shell, working directory and external links were not reactivated. Use only explicitly configured current resources.".into(),config,
-    ).map_err(Error::internal)?;
+    let session = Session::load(app.storage.clone(), id).map_err(Error::internal)?;
     sessions
       .push((id.clone(), json!({"session":descriptor,"status":StatusView::restored(&session)})));
   }
@@ -307,6 +354,9 @@ fn install(app: &App, intent: &RestoreIntent, mut plan: Plan) -> Result<(), Erro
     return Err(interrupted());
   }
   fault("before_publish");
+  for folder in &plan.package.folders {
+    check_target(app, &folder.id)?;
+  }
   verify_plan(app, &intent.archive_id, &plan)?;
   app.management.publish_restore(
     intent,
@@ -400,8 +450,39 @@ pub(super) async fn reap(app: &Arc<App>) -> Result<(), Error> {
 // Explicitly opted-in test binaries only. The environment cannot engage a failpoint in production.
 fn fault(point: &str) {
   #[cfg(feature = "restore-test-faults")]
-  if std::env::var("WISH_RESTORE_TEST_FAULT").as_deref() == Ok(point) {
-    std::process::exit(91);
+  {
+    if std::env::var("WISH_RESTORE_TEST_FAULT").as_deref() == Ok(point) {
+      std::process::exit(91);
+    }
+    if point == "staged"
+      && std::env::var("WISH_RESTORE_TEST_FAULT").as_deref() == Ok("hold_staged")
+      && let Some(path) = std::env::var_os("WISH_RESTORE_TEST_GATE")
+    {
+      let path = std::path::PathBuf::from(path);
+      if std::fs::write(path.with_extension("ready"), []).is_ok() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline && !path.exists() {
+          std::thread::sleep(Duration::from_millis(15));
+        }
+      }
+    }
   }
   let _ = point;
+}
+
+fn test_gate(point: &str, id: &str) {
+  #[cfg(feature = "restore-test-faults")]
+  if std::env::var("WISH_RESTORE_TEST_FAULT").as_deref() == Ok("hold_plan")
+    && let Some(path) = std::env::var_os("WISH_RESTORE_TEST_GATE")
+  {
+    let path = std::path::PathBuf::from(path);
+    let marker = path.with_extension(format!("{id}.{point}"));
+    if std::fs::write(marker, []).is_ok() && point == "hold_plan" {
+      let deadline = std::time::Instant::now() + Duration::from_secs(20);
+      while std::time::Instant::now() < deadline && !path.exists() {
+        std::thread::sleep(Duration::from_millis(15));
+      }
+    }
+  }
+  let _ = (point, id);
 }
