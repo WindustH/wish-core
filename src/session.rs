@@ -52,6 +52,8 @@ pub struct Session {
   reader: SessionReader,
   record: SessionRecord,
   legacy_instructions_ambiguous: bool,
+  // An operation receives one exact pending entry, never permission to consume later Q arrivals.
+  deferred_input: Option<EntryId>,
 }
 
 mod tool_input;

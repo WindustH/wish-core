@@ -58,6 +58,9 @@ impl SessionSender {
     })
   }
   /// Last committed queue length, available without a database round trip.
+  pub(crate) fn first_deferred_input(&self) -> Result<Option<EntryId>, SessionError> {
+    self.transact(|tx| first_deferred(tx.store, tx.record))
+  }
   pub fn queued_total(&self) -> u64 {
     self.queue_size.total.load(Ordering::Acquire)
   }
@@ -220,24 +223,32 @@ impl Session {
   pub(crate) fn watch_input_arrivals(&self) -> watch::Receiver<()> {
     self.arrivals.0.subscribe()
   }
+  pub(crate) fn first_deferred_input(&self) -> Result<Option<EntryId>, SessionError> {
+    self.read(|tx| first_deferred(tx.store, tx.record))
+  }
+  pub(crate) fn claim_deferred_input(&mut self, entry: Option<EntryId>) {
+    self.deferred_input = entry;
+  }
   /// Only input permitted for this run wakes it at a turn or standby boundary.
   pub(crate) fn has_queued_input(&self) -> Result<bool, SessionError> {
-    self.read(|tx| tx.has_steering_input())
+    let claimed = self.deferred_input;
+    self.read(move |tx| tx.has_permitted_input(claimed))
   }
   /// A receipt for steering resumes only while its exact entry is still pending.
   pub(crate) fn has_scheduled_input(&self, entry: Option<EntryId>) -> Result<bool, SessionError> {
     self.read(move |tx| match entry {
-      None => tx.has_steering_input(),
+      None => tx.has_permitted_input(None),
       Some(entry) => Ok(tx.pending_ids()?.contains(&entry) && tx.load_entry(entry)?.can_steer()),
     })
   }
   /// Provider validation sees the input the current run could consume, not deferred entries.
   pub(crate) fn pending_input_messages(&self) -> Result<Vec<Message>, SessionError> {
-    self.read(|tx| {
+    let claimed = self.deferred_input;
+    self.read(move |tx| {
       let mut messages = Vec::new();
       for id in tx.pending_ids()? {
         let entry = tx.load_entry(id)?;
-        if entry.can_steer() {
+        if entry.permitted(claimed) {
           messages.push(entry.message.clone());
         }
       }
@@ -249,8 +260,9 @@ impl Session {
     if !matches!(self.record.state, SessionState::Idle) || !self.has_queued_input()? {
       return Ok(());
     }
+    let claimed = self.deferred_input;
     self.update(move |transaction| {
-      if transaction.has_steering_input()? {
+      if transaction.has_permitted_input(claimed)? {
         transaction.transition_to(SessionState::Ready { completed_turns: 0, needs_model: true })?;
       }
       Ok(())
@@ -278,12 +290,12 @@ impl SessionTransaction<'_, '_> {
         .collect(),
     )
   }
-  fn has_steering_input(&mut self) -> Result<bool, SessionError> {
+  fn has_permitted_input(&mut self, claimed: Option<EntryId>) -> Result<bool, SessionError> {
     let mut at = self.record.queue_head;
     loop {
       let page = self.store.read_page::<EntryId>(&self.record.queue, at, 64)?;
       for id in page.items {
-        if self.load_entry(*id)?.can_steer() {
+        if self.load_entry(*id)?.permitted(claimed) {
           return Ok(true);
         }
       }
@@ -295,7 +307,7 @@ impl SessionTransaction<'_, '_> {
   }
   /// Put the eligible entries in the consumed prefix, keeping deferred positions in order.
   /// The real consumption range, generation references and history commit in one transaction.
-  pub(super) fn consume_inputs(&mut self) -> Result<bool, SessionError> {
+  pub(super) fn consume_inputs(&mut self, claimed: Option<EntryId>) -> Result<bool, SessionError> {
     let queue = self.record.queue.clone();
     let queue_start = self.record.queue_head;
     let original = self.pending_ids()?;
@@ -303,7 +315,7 @@ impl SessionTransaction<'_, '_> {
     let mut deferred = Vec::new();
     for id in original.iter().copied() {
       let entry = self.load_entry(id)?;
-      if entry.can_steer() {
+      if entry.permitted(claimed) {
         eligible.push(entry);
       } else {
         deferred.push(id);
@@ -360,7 +372,29 @@ impl<R: std::ops::Deref<Target = SessionRecord>> SessionTransaction<'_, '_, R> {
   }
 }
 
+fn first_deferred(
+  store: &mut Transaction<'_>,
+  record: &SessionRecord,
+) -> Result<Option<EntryId>, SessionError> {
+  let mut at = record.queue_head;
+  loop {
+    let page = store.read_page::<EntryId>(&record.queue, at, 64)?;
+    for id in page.items {
+      if !super::persistence::load_entry(store, &record.entries, *id)?.can_steer() {
+        return Ok(Some(*id));
+      }
+    }
+    match page.next {
+      Some(next) => at = next,
+      None => return Ok(None),
+    }
+  }
+}
+
 impl Entry {
+  fn permitted(&self, claimed: Option<EntryId>) -> bool {
+    self.can_steer() || claimed == Some(self.id)
+  }
   pub(super) fn can_steer(&self) -> bool {
     self.input_mode.unwrap_or_default().is_steer()
   }

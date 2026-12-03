@@ -120,7 +120,7 @@ pub async fn cancel_input(
   let slot = app.get_session(&id).await?;
   blocking(move || {
     slot.require_live()?;
-    slot.sender.cancel_queued_input(EntryId(entry)).map_err(|error| match error {
+    slot.cancel_waiting_input(EntryId(entry)).map_err(|error| match error {
       SessionError::InvalidEntry(_) => {
         ApplicationError::conflict("input has already been consumed or cancelled")
           .with_code("input.delivery_consumed")
@@ -145,14 +145,14 @@ pub async fn move_input(
   let slot = app.get_session(&id).await?;
   blocking(move || {
     slot.require_live()?;
-    slot.sender.move_queued_input(EntryId(entry), input.before.map(EntryId)).map_err(|error| {
-      match error {
+    slot.move_waiting_input(EntryId(entry), input.before.map(EntryId)).map_err(
+      |error| match error {
         SessionError::InvalidEntry(_) => {
           ApplicationError::conflict("queued input has already been consumed or cancelled")
         }
         error => error.into(),
-      }
-    })?;
+      },
+    )?;
     slot.persist_index()?;
     Ok(())
   })
@@ -464,14 +464,7 @@ pub async fn submit_input(
   }
   let message = input::message(&app.data_dir.blobs(&id), input).await?;
   // Queue the message before releasing the foreground wait, so the next model step sees it.
-  let (entry, appended) = slot.enqueue_input(message, mode, request, publication).await?;
-  if mode.is_steer() {
-    if appended {
-      slot.schedule(&app);
-    } else {
-      slot.schedule_input(&app, entry);
-    }
-  }
+  let (entry, appended) = slot.enqueue_input(message, mode, request, publication, true).await?;
   if !appended {
     return Ok(input_reply(entry, is_first_input(&slot, entry).await, request_id.as_deref()));
   }

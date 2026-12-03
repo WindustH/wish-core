@@ -10,7 +10,9 @@ pub use state::{SessionPhase, SessionState};
 use super::context::{is_input, is_valid_tool_use};
 use super::persistence::SessionTransaction;
 use super::statistics::{CallObservation, ModelCallPurpose, ModelCallRecord, ModelCallStatus};
-use super::{Entry, EntryOrigin, Session, SessionError, SessionEvent, ToolCall, ToolOutcome};
+use super::{
+  Entry, EntryId, EntryOrigin, Session, SessionError, SessionEvent, ToolCall, ToolOutcome,
+};
 use crate::storage::StorageError;
 use crate::{
   protocol::error::Error,
@@ -26,7 +28,8 @@ impl Session {
     self.record.active.0
   }
   pub(crate) fn advance(&mut self) -> Result<SessionAction, SessionError> {
-    self.update(move |transaction| transaction.advance())
+    let claimed = self.deferred_input;
+    self.update(move |transaction| transaction.advance(claimed))
   }
   pub(crate) fn accept_response(
     &mut self,
@@ -124,7 +127,7 @@ impl Session {
   }
 }
 impl SessionTransaction<'_, '_> {
-  fn advance(&mut self) -> Result<SessionAction, SessionError> {
+  fn advance(&mut self, claimed: Option<EntryId>) -> Result<SessionAction, SessionError> {
     match self.record.state.clone() {
       SessionState::Idle => Ok(SessionAction::Finished(RunOutcome::Completed)),
       SessionState::Suspended { outcome } => match self.load_event(outcome)?.as_ref() {
@@ -132,7 +135,7 @@ impl SessionTransaction<'_, '_> {
         _ => Err(StorageError::Corrupt("invalid run outcome reference".into()).into()),
       },
       SessionState::Ready { completed_turns, needs_model } => {
-        self.start_turn(completed_turns, needs_model)
+        self.start_turn(completed_turns, needs_model, claimed)
       }
       SessionState::CallingModel { .. } | SessionState::Compacting { .. } => {
         Err(SessionError::UnexpectedPhase)
@@ -148,8 +151,9 @@ impl SessionTransaction<'_, '_> {
     &mut self,
     completed_turns: usize,
     needs_model: bool,
+    claimed: Option<EntryId>,
   ) -> Result<SessionAction, SessionError> {
-    let consumed = self.consume_inputs()?;
+    let consumed = self.consume_inputs(claimed)?;
     if !needs_model && !consumed {
       self.finish_run(RunOutcome::Completed)?;
       return Ok(SessionAction::Finished(RunOutcome::Completed));

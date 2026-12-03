@@ -121,6 +121,7 @@ impl Session {
       record,
       legacy_instructions_ambiguous: false,
       arrivals: Default::default(),
+      deferred_input: None,
     };
     session.legacy_instructions_ambiguous = session.classify_legacy_instructions()?;
     Ok(session)

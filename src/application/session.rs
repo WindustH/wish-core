@@ -219,6 +219,8 @@ pub struct SessionSlot {
   observation: Mutex<status::ObservationState>,
   /// The running operation's, while one runs.
   control: Mutex<Option<ExecutionControl>>,
+  // Serializes admission, new app input, cancellation, stop, and real operation settlement.
+  delivery: Mutex<run::DeferredDelivery>,
 }
 impl SessionSlot {
   pub async fn open(
@@ -276,6 +278,7 @@ impl SessionSlot {
         .and_then(|projection| projection.unseen);
     }
     let status = Mutex::new(status);
+    let delivery = run::DeferredDelivery::reopened(&session)?;
     let (events, _) = broadcast::channel(256);
     let slot = Arc::new_cyclic(|slot| Self {
       tools: SessionTools::new(slot.clone(), shell_config, &session, &descriptor.id),
@@ -305,6 +308,7 @@ impl SessionSlot {
       status,
       observation: Default::default(),
       control: Mutex::new(None),
+      delivery: Mutex::new(delivery),
     });
     if acquired_temp_dir || alias_notice {
       slot.environment_notice(&slot.effective_shell.read().unwrap(), &slot.get_descriptor().cwd)?;
@@ -502,35 +506,41 @@ impl SessionSlot {
     Ok(self.describe())
   }
   /// Queues a message for the session's next run.
-  pub async fn enqueue(&self, message: Message) -> Result<EntryId, ApplicationError> {
+  pub async fn enqueue(self: &Arc<Self>, message: Message) -> Result<EntryId, ApplicationError> {
     let publication = self.publication().await?;
     self.enqueue_published(message, publication).await
   }
   /// Keep the caller's publication guard through durable enqueue. Reacquiring a read
   /// guard after copying peer resources could deadlock behind a waiting cleanup writer.
   pub(super) async fn enqueue_published(
-    &self,
+    self: &Arc<Self>,
     message: Message,
     publication: tokio::sync::OwnedRwLockReadGuard<()>,
   ) -> Result<EntryId, ApplicationError> {
     self
-      .enqueue_input(message, crate::session::InputMode::Steer, None, publication)
+      .enqueue_input(message, crate::session::InputMode::Steer, None, publication, false)
       .await
       .map(|(entry, _)| entry)
   }
   pub(super) async fn enqueue_input(
-    &self,
+    self: &Arc<Self>,
     mut message: Message,
     mode: crate::session::InputMode,
     request: Option<(uuid::Uuid, String)>,
     publication: tokio::sync::OwnedRwLockReadGuard<()>,
+    user_submission: bool,
   ) -> Result<(EntryId, bool), ApplicationError> {
     let admission = self.admit()?;
-    let sender = self.sender.clone();
+    let slot = self.clone();
     super::model_images::retain_input(&self.blob_dir, &mut message).await?;
     blocking(move || {
       let _guards = (admission, publication);
-      Ok(sender.enqueue_input(message, mode, request)?)
+      if user_submission && let Some(app) = slot.app.upgrade() {
+        // Register the scheduler alongside publication, even if the HTTP caller disconnects.
+        slot.enqueue_and_schedule(&app, message, mode, request)
+      } else {
+        Ok(slot.sender.enqueue_input(message, mode, request)?)
+      }
     })
     .await
   }

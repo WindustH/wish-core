@@ -13,11 +13,16 @@ use super::{
 use crate::application::{app::App, error::ApplicationError, provider::Provider};
 use crate::{
   executor::{self, BoundaryResult, ExecutionControl},
-  session::{ChatRunOutcome, EntryId, RunOutcome, Session, SessionError},
+  protocol::Message,
+  session::{ChatRunOutcome, EntryId, InputMode, RunOutcome, Session, SessionError},
 };
 use serde_json::json;
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+  collections::HashSet,
+  sync::{Arc, atomic::Ordering},
+};
 use tokio::sync::OwnedMutexGuard;
+use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -25,6 +30,54 @@ pub enum Operation {
   Run,
   /// Compact the context now.
   Compact,
+}
+
+/// A grant lives only in this process. A cold owner with durable deferred backlog always starts
+/// paused: old permissions cannot be recovered from queue membership or replayed receipts.
+pub(super) struct DeferredDelivery {
+  paused: bool,
+  active: bool,
+  claimed: Option<EntryId>,
+  ticket: Option<Uuid>,
+  fresh_steers: HashSet<EntryId>,
+}
+
+impl DeferredDelivery {
+  pub(super) fn reopened(session: &Session) -> Result<Self, SessionError> {
+    Ok(Self {
+      paused: super::super::input::QUEUE_MODE_AVAILABLE
+        && session.first_deferred_input()?.is_some(),
+      active: false,
+      claimed: None,
+      ticket: None,
+      fresh_steers: HashSet::new(),
+    })
+  }
+  fn issue(&mut self) -> Option<Uuid> {
+    if self.paused || self.active || self.ticket.is_some() {
+      return None;
+    }
+    let ticket = Uuid::new_v4();
+    self.ticket = Some(ticket);
+    Some(ticket)
+  }
+  fn pause(&mut self) {
+    self.paused = true;
+    self.ticket = None;
+  }
+  fn requested_steer(&mut self, session: &Session) -> Result<bool, SessionError> {
+    let mut requested = false;
+    for id in self.fresh_steers.drain() {
+      requested |= session.has_scheduled_input(Some(id))?;
+    }
+    Ok(requested)
+  }
+}
+
+#[derive(Clone, Copy)]
+enum Scheduled {
+  Steer(Option<EntryId>),
+  Deferred(Uuid),
 }
 
 impl SessionSlot {
@@ -69,6 +122,7 @@ impl SessionSlot {
     operation: Operation,
   ) -> Result<(), ApplicationError> {
     self.check_admission()?;
+    let epoch = self.get_schedule_epoch();
     let mut session = self.lock_idle_or_conflict().await?;
     let _admission = self.admit()?;
     let provider = self.execution_provider(app)?;
@@ -83,51 +137,141 @@ impl SessionSlot {
     app
       .lifecycle
       .while_open(|| -> Result<(), ApplicationError> {
-        let control = self.begin_operation(&mut session, operation)?;
-        app.lifecycle.tasks.spawn(self.clone().execute(provider, session, control, operation));
+        let mut delivery = self.delivery.lock().unwrap();
+        if super::super::input::QUEUE_MODE_AVAILABLE && epoch != self.get_schedule_epoch() {
+          return Err(ApplicationError::conflict("operation was superseded by an interrupt"));
+        }
+        let requested = operation == Operation::Run;
+        let control = self.begin_delivery(&mut session, operation, &mut delivery, None)?;
+        app
+          .lifecycle
+          .tasks
+          .spawn(self.clone().execute(provider, session, control, operation, requested));
         Ok(())
       })
       .unwrap_or_else(|| Err(ApplicationError::shutting_down()))
   }
-  /// Runs the queued input once the session is free, unless an interrupt comes first. A failure to
-  /// start is reported to live clients.
-  pub fn schedule(self: &Arc<Self>, app: &Arc<App>) {
-    self.schedule_for(app, None);
-  }
-
-  /// Resumes a replayed input only if that exact entry still belongs to the pending queue.
-  pub(crate) fn schedule_input(self: &Arc<Self>, app: &Arc<App>, entry: EntryId) {
-    self.schedule_for(app, Some(entry));
-  }
-
-  fn schedule_for(self: &Arc<Self>, app: &Arc<App>, entry: Option<EntryId>) {
-    if let Err(error) = self.check_admission() {
-      eprintln!("skipping scheduled run: {error}");
-      return;
+  pub(super) fn enqueue_and_schedule(
+    self: &Arc<Self>,
+    app: &Arc<App>,
+    message: Message,
+    mode: InputMode,
+    request: Option<(Uuid, String)>,
+  ) -> Result<(EntryId, bool), ApplicationError> {
+    let mut delivery = self.delivery.lock().unwrap();
+    let (entry, appended) = self.sender.enqueue_input(message, mode, request)?;
+    if mode.is_steer() {
+      if appended && delivery.paused {
+        delivery.fresh_steers.insert(entry);
+      }
+      let exact = (!appended).then_some(entry);
+      self.schedule_for(app, Scheduled::Steer(exact));
+    } else if appended && !delivery.active {
+      match self.sender.first_deferred_input() {
+        Ok(Some(first)) => {
+          // If the only paused entries were removed, a truly new idle Q is not held by them.
+          if first == entry {
+            delivery.paused = false;
+          }
+          if let Some(ticket) = delivery.issue() {
+            self.schedule_for(app, Scheduled::Deferred(ticket));
+          }
+        }
+        Ok(None) => {}
+        Err(error) => {
+          // The entry/receipt already committed; a failure to inspect it is not a failed send.
+          delivery.pause();
+          eprintln!("inspecting deferred input: {error}");
+        }
+      }
     }
+    Ok((entry, appended))
+  }
+
+  pub(in crate::application) fn cancel_waiting_input(
+    &self,
+    entry: EntryId,
+  ) -> Result<(), SessionError> {
+    let delivery = self.delivery.lock().unwrap();
+    if delivery.claimed == Some(entry) {
+      return Err(SessionError::InvalidEntry(entry));
+    }
+    self.sender.cancel_queued_input(entry)
+  }
+  pub(in crate::application) fn move_waiting_input(
+    &self,
+    entry: EntryId,
+    before: Option<EntryId>,
+  ) -> Result<(), SessionError> {
+    let delivery = self.delivery.lock().unwrap();
+    if delivery.claimed == Some(entry) {
+      return Err(SessionError::InvalidEntry(entry));
+    }
+    self.sender.move_queued_input(entry, before)
+  }
+
+  /// Existing background and interrupt schedulers can only start steering work.
+  pub fn schedule(self: &Arc<Self>, app: &Arc<App>) {
+    self.schedule_for(app, Scheduled::Steer(None));
+  }
+
+  /// Resumes an old steering receipt only when that exact entry still waits.
+  pub(crate) fn schedule_input(self: &Arc<Self>, app: &Arc<App>, entry: EntryId) {
+    self.schedule_for(app, Scheduled::Steer(Some(entry)));
+  }
+
+  fn schedule_for(self: &Arc<Self>, app: &Arc<App>, scheduled: Scheduled) {
     let epoch = self.get_schedule_epoch();
     let (slot, app) = (self.clone(), app.clone());
     let tasks = app.lifecycle.tasks.clone();
     tasks.spawn(async move {
       let mut session = slot.session.clone().lock_owned().await;
+      if matches!(scheduled, Scheduled::Deferred(_)) {
+        deferred_test_gate("before_claim").await;
+      }
       let begun = app.lifecycle.while_open(|| -> Result<_, ApplicationError> {
+        let mut delivery = slot.delivery.lock().unwrap();
         if epoch != slot.get_schedule_epoch() {
           return Ok(None);
         }
         let Ok(_admission) = slot.admit() else { return Ok(None) };
-        if !session.has_scheduled_input(entry)? {
-          return Ok(None);
+        let (claimed, requested) = match scheduled {
+          Scheduled::Steer(entry) => {
+            if !session.has_scheduled_input(entry)? {
+              return Ok(None);
+            }
+            (None, delivery.requested_steer(&session)?)
+          }
+          Scheduled::Deferred(ticket) => {
+            if delivery.paused || delivery.ticket != Some(ticket) {
+              return Ok(None);
+            }
+            delivery.ticket = None;
+            // Re-read the authoritative order and honor every move/cancellation that beat claim.
+            let Some(entry) = session.first_deferred_input()? else { return Ok(None) };
+            (Some(entry), false)
+          }
+        };
+        let started = (|| {
+          if !slot.settle_abandoned(&mut session)? {
+            return Err(ApplicationError::conflict("session has unfinished execution"));
+          }
+          let provider = slot.execution_provider(&app)?;
+          let control =
+            slot.begin_delivery(&mut session, Operation::Run, &mut delivery, claimed)?;
+          Ok(Some((provider, control, requested)))
+        })();
+        if started.is_err() && claimed.is_some() {
+          delivery.pause();
         }
-        if !slot.settle_abandoned(&mut session)? {
-          return Err(ApplicationError::conflict("session has unfinished execution"));
-        }
-        let provider = slot.execution_provider(&app)?;
-        let control = slot.begin_operation(&mut session, Operation::Run)?;
-        Ok(Some((provider, control)))
+        started
       });
       match begun.unwrap_or(Ok(None)) {
-        Ok(Some((provider, control))) => {
-          slot.execute(provider, session, control, Operation::Run).await
+        Ok(Some((provider, control, requested))) => {
+          if matches!(scheduled, Scheduled::Deferred(_)) {
+            deferred_test_gate("after_claim").await;
+          }
+          slot.execute(provider, session, control, Operation::Run, requested).await
         }
         Ok(None) => {}
         Err(error) => {
@@ -138,9 +282,15 @@ impl SessionSlot {
       }
     });
   }
+
   /// Cancels the running operation, if one runs, and any run scheduled so far. Returns whether one
   /// ran.
   pub fn interrupt(&self) -> bool {
+    let mut delivery = self.delivery.lock().unwrap();
+    if super::super::input::QUEUE_MODE_AVAILABLE {
+      delivery.pause();
+      delivery.fresh_steers.clear();
+    }
     self.schedule_epoch.fetch_add(1, Ordering::SeqCst);
     if let Some(control) = self.control.lock().unwrap().as_ref() {
       control.cancel();
@@ -167,6 +317,22 @@ impl SessionSlot {
   /// The epoch a run scheduled now would carry.
   pub(crate) fn get_schedule_epoch(&self) -> u64 {
     self.schedule_epoch.load(Ordering::SeqCst)
+  }
+  fn begin_delivery(
+    &self,
+    session: &mut Session,
+    operation: Operation,
+    delivery: &mut DeferredDelivery,
+    claimed: Option<EntryId>,
+  ) -> Result<ExecutionControl, ApplicationError> {
+    let control = self.begin_operation(session, operation)?;
+    delivery.active = true;
+    if operation == Operation::Run {
+      delivery.ticket = None;
+    }
+    delivery.claimed = claimed;
+    session.claim_deferred_input(claimed);
+    Ok(control)
   }
   /// Registers an operation on the session the caller holds: resumed for a run, reported as
   /// running, and saved so.
@@ -201,6 +367,7 @@ impl SessionSlot {
     mut session: OwnedMutexGuard<Session>,
     control: ExecutionControl,
     operation: Operation,
+    user_started: bool,
   ) {
     let model = SwitchingModel::new(self.make_model(provider));
     let result = match operation {
@@ -221,7 +388,42 @@ impl SessionSlot {
       }
       Operation::Compact => Box::pin(self.compact(&mut session, &model, &control)).await,
     };
-    self.finish_operation(&mut session, operation, result);
+    let mut delivery = self.delivery.lock().unwrap();
+    let normal = matches!(&result, Ok(RunOutcome::Completed)) && !control.is_cancelled();
+    let settled = self.finish_operation(&mut session, operation, result);
+    session.claim_deferred_input(None);
+    delivery.claimed = None;
+    delivery.active = false;
+    if super::super::input::QUEUE_MODE_AVAILABLE && operation == Operation::Run {
+      if normal && settled {
+        if user_started {
+          delivery.paused = false;
+        }
+        if !delivery.paused {
+          match session.first_deferred_input() {
+            Ok(Some(_)) => {
+              if let Some(app) = self.app.upgrade()
+                && let Some(ticket) = delivery.issue()
+              {
+                self.schedule_for(&app, Scheduled::Deferred(ticket));
+              }
+            }
+            Ok(None) => {}
+            Err(error) => {
+              delivery.pause();
+              eprintln!("inspecting pending deferred input after settlement: {error}");
+            }
+          }
+        }
+      } else {
+        delivery.pause();
+        // Interrupt already invalidated earlier requests. A steer submitted *after* the stop
+        // may be waiting for this owner to release the operation; don't revoke the new action.
+        if !control.is_cancelled() {
+          delivery.fresh_steers.clear();
+        }
+      }
+    }
   }
   /// Compacts the context, with a pending selection applied first so the model that continues the
   /// session writes the summary.
@@ -257,7 +459,7 @@ impl SessionSlot {
     session: &mut Session,
     operation: Operation,
     result: Result<RunOutcome, SessionError>,
-  ) {
+  ) -> bool {
     *self.control.lock().unwrap() = None;
     if result.is_err() && !session.get_state().is_stable() {
       let _ = session.settle_interrupted();
@@ -328,10 +530,30 @@ impl SessionSlot {
       Err(error) => eprintln!("session index: {error}"),
     }
     let _ = self.events.send(ending);
+    settlement.is_some()
   }
 }
 
 fn failed_operation(error: ApplicationError) -> serde_json::Value {
   json!({"type":"operation_failed","error":error.public_message(),
     "error_code":error.code(),"error_details":error.details})
+}
+
+// Enabled only in the distinct fault-injection binary, never in the capability-enabled candidate.
+async fn deferred_test_gate(point: &str) {
+  #[cfg(feature = "queued-delivery-test-faults")]
+  if std::env::var("WISH_QUEUE_TEST_POINT").as_deref() == Ok(point)
+    && let Some(path) = std::env::var_os("WISH_QUEUE_TEST_GATE")
+  {
+    let path = std::path::PathBuf::from(path);
+    // A gate is single-use per test, so recovery isn't held again at the same point.
+    let marker = path.with_extension("ready");
+    if std::fs::OpenOptions::new().write(true).create_new(true).open(marker).is_ok() {
+      let until = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+      while !path.exists() && tokio::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+      }
+    }
+  }
+  let _ = point;
 }

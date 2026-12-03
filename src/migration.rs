@@ -38,6 +38,7 @@ mod m0016_remove_history_search;
 mod m0017_session_parent;
 mod m0018_chat_run_settlement;
 mod m0019_custom_instructions;
+mod m0020_queued_delivery;
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -79,6 +80,7 @@ const STEPS: &[Step] = &[
   Step { summary: m0017_session_parent::SUMMARY, apply: m0017_session_parent::apply },
   Step { summary: m0018_chat_run_settlement::SUMMARY, apply: m0018_chat_run_settlement::apply },
   Step { summary: m0019_custom_instructions::SUMMARY, apply: m0019_custom_instructions::apply },
+  Step { summary: m0020_queued_delivery::SUMMARY, apply: m0020_queued_delivery::apply },
 ];
 
 /// The format this build reads.
