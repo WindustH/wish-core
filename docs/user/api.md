@@ -37,7 +37,7 @@ Everything [Wish Web](https://github.com/WindustH/wish-web) does runs over Wish'
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Public liveness check |
-| `GET` | `/version`, `/api/version` | Build name and version (`/api/version` requires auth) |
+| `GET` | `/version`, `/api/version` | Build name, version and capability flags (`/api/version` requires auth when configured) |
 | `GET` | `/api/status` | Session count, active scheduler queue, uptime |
 | `GET` | `/api/events` | Global event stream (SSE) |
 | `GET` | `/api/storage`, `/api/storage/detail`, `/api/storage/sessions` | Total, per-category, and per-session disk usage |
@@ -157,6 +157,20 @@ Retrying with the same `request_id` is idempotent (`409` if reused with differen
 For subsequent turns, `POST /api/sessions/{id}/input` queues input and starts execution when idle (`202 {"entry", "first_user_message"}`). Include `"background_shell": true` to move any blocking foreground shell commands to the background so the model handles your new message right away.
 
 While a session runs, `PATCH /api/sessions/{id}` (with `If-Match: <revision>`) still accepts renames or model/reasoning/output-cap changes, queuing model updates as `pending_selection` for the next model turn.
+
+### Per-session custom instructions
+
+`GET /api/version` (also `GET /version`) advertises `"session_custom_instructions": true`
+when the server explicitly supports this API. Check this flag independently of queue support.
+Some older builds supported the API without advertising it, so a missing flag is not an explicit denial.
+
+Send `custom_instructions` as a top-level string in `POST /api/sessions` or
+`PATCH /api/sessions/{id}`. Include `If-Match: <revision>` when updating instructions;
+an empty string clears them. For an existing session, use `status.custom_instructions`
+from `GET /api/sessions/{id}`: a string (including `""`) is known; `null` means legacy
+instructions are ambiguous, and editing them returns `409` (`session.instructions_legacy_ambiguous`).
+The capability flag describes the API, not whether a particular session can be edited;
+for example, running sessions can reject the edit. The field is not included in session list rows.
 
 ### Parent sessions and subagents
 
