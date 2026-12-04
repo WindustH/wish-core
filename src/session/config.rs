@@ -97,7 +97,9 @@ impl Session {
   pub fn set_config(&mut self, config: SessionConfig) -> Result<(), SessionError> {
     self.require_stable()?;
     config.validate()?;
-    self.update(move |tx| tx.put_config(config))
+    self.update(move |tx| tx.put_config(config))?;
+    self.failed_standby_spans.clear();
+    Ok(())
   }
   pub(crate) fn edit_settings(
     &mut self,
@@ -110,6 +112,7 @@ impl Session {
     if let Some(config) = &config {
       config.validate()?;
     }
+    let changed = config.is_some() || custom.is_some();
     self.update_with_durability(true, move |tx| {
       if let Some(config) = config {
         tx.put_config(config)?;
@@ -124,6 +127,9 @@ impl Session {
       settings_edit_gate("before_commit");
       Ok(())
     })?;
+    if changed {
+      self.failed_standby_spans.clear();
+    }
     settings_edit_gate("after_commit");
     Ok(())
   }
@@ -175,7 +181,9 @@ impl Session {
       }, super::InputMode::Steer)?;
       tx.record_event(SessionEvent::ConfigUpdated(Box::new(immediate)))?;
       Ok(())
-    })
+    })?;
+    self.failed_standby_spans.clear();
+    Ok(())
   }
   pub fn has_deferred_instruction(&self, source: &str) -> bool {
     self.record.next_generation_instructions.contains_key(source)
@@ -192,7 +200,7 @@ impl Session {
     use crate::protocol::{ContentBlock, Message};
     self.require_stable()?;
     config.validate()?;
-    self.update(move |tx| {
+    let changed = self.update(move |tx| {
       let active = tx.load_generation(tx.record.active)?;
       let ids = tx.store.read_from::<EntryId>(&active.entries, 0)?;
       let desired = Message::System {
@@ -241,8 +249,12 @@ impl Session {
       if config_changed {
         tx.record_event(SessionEvent::ConfigUpdated(Box::new(config)))?;
       }
-      Ok(())
-    })
+      Ok(config_changed || changed || positions.is_empty())
+    })?;
+    if changed {
+      self.failed_standby_spans.clear();
+    }
+    Ok(())
   }
 }
 

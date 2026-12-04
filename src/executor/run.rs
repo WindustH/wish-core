@@ -141,10 +141,10 @@ async fn run_session(
     }
     let action = session.advance()?;
     deliver_new_events(session, &mut delivered, &mut observe)?;
-    standby.start_next(session, &mut delivered, &mut observe).await?;
 
     match action {
       SessionAction::Finished(outcome) => {
+        // Never start speculative work at a terminal boundary.
         // A standby summary still in flight never holds back new input: input queued meanwhile is
         // collected at once, and the summary goes on beside the next model call or tool batch.
         return match standby.wait_after_finish(session, &mut delivered, &mut observe).await? {
@@ -154,6 +154,7 @@ async fn run_session(
         };
       }
       SessionAction::CallModel(request) => {
+        standby.start_next(session, &mut delivered, &mut observe).await?;
         let estimator = session.get_config().compaction.as_ref().map(|config| config.estimator);
         let calling = model::execute_model(
           model_caller,
@@ -207,6 +208,7 @@ async fn run_session(
         }
       }
       SessionAction::ExecuteTools(calls) => {
+        standby.start_next(session, &mut delivered, &mut observe).await?;
         let executing = tool::execute_tools(
           tool_executor,
           session,

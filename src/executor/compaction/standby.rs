@@ -154,7 +154,6 @@ async fn plan_standby_summaries(
     }
     let mut summary_request = build_summary_request(&request, eligible, start, end);
     constrain_text_call(caller, &mut summary_request);
-    caller.validate_request(&summary_request).await?;
     plans.push(StandbySummaryPlan {
       summary_request,
       input_entry_count: eligible as u64,
@@ -232,27 +231,6 @@ fn commit_standby_summary(
   deliver_new_events(session, delivered, observe)
 }
 
-/// Commits a summary that finished beside the run's work, or records why it failed. A standby
-/// summary is speculative maintenance: its failure stays visible in history and live state, but
-/// neither fails nor suspends the conversation it was preparing for.
-fn settle_standby_summary(
-  summary: SummaryOutcome,
-  session: &mut Session,
-  delivered: &mut u64,
-  observe: &mut (impl FnMut(&SessionEvent) + Send),
-) -> Result<(), SessionError> {
-  match summary {
-    Ok(result) => commit_standby_summary(session, result, delivered, observe),
-    Err(Failure::Outcome(outcome)) => record_and_deliver(
-      session,
-      delivered,
-      observe,
-      SessionEvent::CompactionSummaryFailed { outcome },
-    ),
-    Err(Failure::Session(error)) => Err(error),
-  }
-}
-
 /// Summarizes remaining spans two at a time, for a cutover. Each request repeats the same prefix
 /// and names its own span. They commit in order, since each continues
 /// the standby where the one before it ended; a failure keeps the spans committed before it.
@@ -267,6 +245,9 @@ pub(super) async fn catch_up(
     let plans = plan_standby_summaries(caller, session, control, 2).await?;
     if plans.is_empty() {
       break;
+    }
+    for plan in &plans {
+      caller.validate_request(&plan.summary_request).await?;
     }
     let started_at = Timestamp::now();
     session.record_events(plans.iter().map(|plan| (started_at, plan.started_event())).collect())?;
@@ -417,7 +398,7 @@ pub(in crate::executor) enum StandbyWait {
 pub(in crate::executor) struct StandbySummarizer<'a, C> {
   caller: &'a C,
   control: &'a ExecutionControl,
-  in_flight: Option<BoxFuture<'a, SummaryOutcome>>,
+  in_flight: Option<BoxFuture<'a, FinishedSummary>>,
 }
 impl<'a, C: ModelCaller> StandbySummarizer<'a, C> {
   pub fn new(caller: &'a C, control: &'a ExecutionControl) -> Self {
@@ -448,8 +429,19 @@ impl<'a, C: ModelCaller> StandbySummarizer<'a, C> {
     let Ok(Some(plan)) = plan_standby_summary(self.caller, session, self.control).await else {
       return Ok(());
     };
+    let span = (plan.generation, plan.start, plan.end);
+    if session.failed_standby_spans.contains(&span) {
+      return Ok(());
+    }
     record_and_deliver(session, delivered, observe, plan.started_event())?;
-    self.in_flight = Some(Box::pin(execute_standby_summary(self.caller, self.control, plan)));
+    let (caller, control) = (self.caller, self.control);
+    self.in_flight = Some(Box::pin(async move {
+      let outcome = match caller.validate_request(&plan.summary_request).await {
+        Ok(()) => execute_standby_summary(caller, control, plan).await,
+        Err(error) => Err(error.into()),
+      };
+      FinishedSummary { span, outcome }
+    }));
     Ok(())
   }
 
@@ -461,7 +453,7 @@ impl<'a, C: ModelCaller> StandbySummarizer<'a, C> {
     };
     pin_mut!(work);
     match select(task.as_mut(), work.as_mut()).await {
-      Either::Left((summary, _)) => (work.await, Some(FinishedSummary(summary))),
+      Either::Left((summary, _)) => (work.await, Some(summary)),
       Either::Right((output, _)) => {
         self.in_flight = Some(task);
         (output, None)
@@ -481,7 +473,7 @@ impl<'a, C: ModelCaller> StandbySummarizer<'a, C> {
     };
     match self.control.run_until_cancelled(task).await {
       Some(summary) => {
-        settle_standby_summary(summary, session, delivered, observe)?;
+        summary.settle(session, delivered, observe)?;
         Ok(StandbyWait::Settled)
       }
       None => Ok(StandbyWait::Cancelled),
@@ -515,7 +507,7 @@ impl<'a, C: ModelCaller> StandbySummarizer<'a, C> {
       };
       if let Some(summary) = summary {
         self.in_flight = None;
-        settle_standby_summary(summary, session, delivered, observe)?;
+        summary.settle(session, delivered, observe)?;
         return Ok(StandbyWait::Settled);
       }
     }
@@ -525,7 +517,10 @@ impl<'a, C: ModelCaller> StandbySummarizer<'a, C> {
 
 /// A summary that finished beside the run's work, to settle once the work no longer holds the
 /// session.
-pub(in crate::executor) struct FinishedSummary(SummaryOutcome);
+pub(in crate::executor) struct FinishedSummary {
+  span: (GenerationId, u64, u64),
+  outcome: SummaryOutcome,
+}
 impl FinishedSummary {
   pub fn settle(
     self,
@@ -533,6 +528,58 @@ impl FinishedSummary {
     delivered: &mut u64,
     observe: &mut (impl FnMut(&SessionEvent) + Send),
   ) -> Result<(), SessionError> {
-    settle_standby_summary(self.0, session, delivered, observe)
+    match self.outcome {
+      Ok(result) => commit_standby_summary(session, result, delivered, observe),
+      Err(Failure::Session(error)) => Err(error),
+      Err(Failure::Outcome(outcome)) => {
+        if deterministic_summary_failure(&outcome) {
+          let (generation, start, _) = self.span;
+          // Only the first still-unsummarized span can be scheduled again. Do not
+          // accumulate keys for earlier generations or already committed prefixes.
+          session.failed_standby_spans.retain(|&(g, s, _)| g == generation && s == start);
+          session.failed_standby_spans.insert(self.span);
+        }
+        record_and_deliver(
+          session,
+          delivered,
+          observe,
+          SessionEvent::CompactionSummaryFailed { outcome },
+        )
+      }
+    }
+  }
+}
+
+/// Request/content failures for which repeating the same background span is wasted work.
+/// Transport, credentials, cooldown and interruption are not properties of the span.
+fn deterministic_summary_failure(outcome: &RunOutcome) -> bool {
+  use crate::protocol::{StopReason, error::Error};
+  match outcome {
+    RunOutcome::Failed(error)
+      if error.account_failure().is_some()
+        || error.get_retry_after_ms().is_some()
+        || error.is_retryable() =>
+    {
+      false
+    }
+    RunOutcome::Failed(error) => {
+      error.is_context_length_exceeded()
+        || matches!(
+          error,
+          Error::Build(_)
+            | Error::Unsupported { .. }
+            | Error::Malformed(_)
+            | Error::Upstream { status: Some(400 | 413 | 415 | 422), .. }
+        )
+    }
+    RunOutcome::StreamFailed(partial) => matches!(partial.reason, IncompleteReason::OutputLimit),
+    RunOutcome::ModelStopped(response) => matches!(
+      response.stop_reason,
+      StopReason::ContentFilter
+        | StopReason::ContextLengthExceeded
+        | StopReason::MaxOutputLengthExceeded
+        | StopReason::MalformedToolUse
+    ),
+    _ => false,
   }
 }
