@@ -8,4 +8,5 @@ pub use compaction::{
   CompactionConfig, CompactionReason, TokenEstimator, TokenMeasurement, TokenMeasurementSource,
 };
 pub use generation::{Generation, GenerationId, GenerationStatus};
+pub(crate) use request::EntryRequest;
 pub(super) use validation::{is_input, is_valid_tool_use, validate_tool_pairs};

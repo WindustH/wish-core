@@ -39,6 +39,9 @@ pub struct ModelCallRecord {
   pub stream: bool,
   /// Active-generation prefix used to construct the request.
   pub input_entry_count: u64,
+  /// Disambiguates older conversation records that included the request-only instruction.
+  #[serde(default)]
+  input_entry_count_is_exact: bool,
   pub started_at: Timestamp,
   /// First decoded stream event, not the first network byte or necessarily first text token.
   /// Buffered responses do not have an event timestamp.

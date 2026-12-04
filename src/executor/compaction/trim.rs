@@ -4,44 +4,28 @@ use super::{Failure, check_cancelled, count_kept_prefix, measure, trigger::Cutov
 use crate::executor::{ExecutionControl, model::ModelCaller};
 use crate::{
   protocol::error::Error,
-  protocol::{Request, model_use::context::find_replay_unit_boundaries},
-  session::{CompactionReason, EntryId, GenerationId, Session},
+  protocol::model_use::context::find_replay_unit_boundaries,
+  session::{CompactionReason, EntryId, EntryRequest, Generation, Session, SessionError},
 };
 
 const MAX_COUNT_PROBES: usize = 8;
 
-/// The context a local cutover starts from, before anything is removed.
-struct Candidate {
-  generation: GenerationId,
-  /// The active generation's entries; a candidate that keeps them all changes nothing.
-  original: Vec<EntryId>,
-  entries: Vec<EntryId>,
-  /// The first of `entries` still eligible for a summary.
-  compaction_cursor: usize,
-  /// `entries` as a request sends them.
-  request: Request,
-}
-
-/// Standby plus the active tail it has not summarized, when the standby was built from the active
-/// generation; the active context itself otherwise. `kept` is the prefix no summary covers.
+/// Standby plus the active tail it has not summarized, or the active context itself.
+/// The returned cursor is the first candidate entry still eligible for a summary.
 fn build_candidate(
   session: &Session,
-  mut request: Request,
-  kept: usize,
-) -> Result<Candidate, Failure> {
-  let active = session.get_active_generation()?;
+  active: &Generation,
+  context: EntryRequest,
+) -> Result<(Vec<EntryId>, EntryRequest, usize), Failure> {
   let standby = session.get_standby_generation()?;
-  let original = session.reader().read_generation_entry_ids(active.id)?;
-  let (entries, compaction_cursor) = if let Some(end) = standby.summarized_end(&active) {
-    let mut entries = session.reader().read_generation_entry_ids(standby.id)?;
-    let compaction_cursor = entries.len();
-    entries.extend_from_slice(&original[end as usize..]);
-    (entries, compaction_cursor)
-  } else {
-    (original.clone(), (active.compaction_cursor as usize).max(kept))
+  let Some(end) = standby.summarized_end(active) else {
+    return Ok((context.entries.clone(), context, active.compaction_cursor as usize));
   };
-  request.conversation = session.build_request_from_entries(entries.clone())?.conversation;
-  Ok(Candidate { generation: active.id, original, entries, compaction_cursor, request })
+  let tail = context.entries.get(end as usize..).ok_or(SessionError::StaleGeneration)?;
+  let mut entries = session.reader().read_generation_entry_ids(standby.id)?;
+  let cursor = entries.len();
+  entries.extend_from_slice(tail);
+  Ok((context.entries, session.build_entry_context(entries)?, cursor))
 }
 
 /// Switches to the smallest structurally complete candidate that fits `target_tokens`, keeping
@@ -53,15 +37,16 @@ pub(super) async fn trim_context(
   control: &ExecutionControl,
   plan: CutoverPlan,
 ) -> Result<(), Failure> {
-  let CutoverPlan { reason, request, config, calibration } = plan;
-  let fixed = count_kept_prefix(&request.conversation);
-  let Candidate { generation, original, entries, compaction_cursor, request: initial } =
-    build_candidate(session, request, fixed)?;
-  let boundaries = find_replay_unit_boundaries(&initial.conversation)?;
+  let CutoverPlan { reason, active, context, config, calibration } = plan;
+  let (original, initial, compaction_cursor) = build_candidate(session, &active, context)?;
+  let fixed = count_kept_prefix(&initial.messages);
+  let boundaries = find_replay_unit_boundaries(&initial.messages)?;
   let boundaries: Vec<_> = std::iter::once(fixed)
-    .chain(boundaries.into_iter().filter(|end| *end > fixed && *end < initial.conversation.len()))
+    .chain(boundaries.into_iter().filter(|end| *end > fixed && *end < initial.messages.len()))
     .filter(|end| {
-      !(matches!(reason, CompactionReason::ContextRejected) && *end == fixed && entries == original)
+      !(matches!(reason, CompactionReason::ContextRejected)
+        && *end == fixed
+        && initial.entries == original)
     })
     .collect();
   // Bounded binary search counts only complete, protocol-valid candidates. Keep an actual
@@ -76,12 +61,9 @@ pub(super) async fn trim_context(
     let mut index = pivot;
     let candidate = loop {
       check_cancelled(control)?;
-      let mut request = initial.clone();
-      request.conversation = initial.conversation[..fixed]
-        .iter()
-        .chain(&initial.conversation[boundaries[index]..])
-        .cloned()
-        .collect();
+      let request = initial.request_with(
+        initial.messages[..fixed].iter().chain(&initial.messages[boundaries[index]..]).cloned(),
+      );
       if caller.validate_request(&request).await.is_ok() {
         break Some(request);
       }
@@ -115,13 +97,13 @@ pub(super) async fn trim_context(
   }
   if let Some((remove_end, measurement)) = fitting {
     let kept: Vec<EntryId> =
-      entries[..fixed].iter().chain(&entries[remove_end..]).copied().collect();
+      initial.entries[..fixed].iter().chain(&initial.entries[remove_end..]).copied().collect();
     if kept == original {
       return Ok(());
     }
     check_cancelled(control)?;
     session.commit_local_compaction(
-      generation,
+      active.id,
       kept,
       (fixed + compaction_cursor.saturating_sub(remove_end)) as u64,
       (remove_end - fixed) as u64,

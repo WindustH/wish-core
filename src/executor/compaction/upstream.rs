@@ -20,14 +20,11 @@ pub(super) async fn replace_with_upstream(
   observe: &mut (impl FnMut(&SessionEvent) + Send),
   plan: CutoverPlan,
 ) -> Result<(), Failure> {
-  let CutoverPlan { reason, mut request, config, calibration } = plan;
-  let fixed =
-    request.conversation.iter().take_while(|message| message.is_fixed_instruction()).count();
-  let active = session.get_active_generation()?;
-  let entries = session.reader().read_generation_entry_ids(active.id)?;
-  let continuation = continuation_notice(&request.conversation);
+  let CutoverPlan { reason, active, context, config, calibration } = plan;
+  let fixed = context.messages.iter().take_while(|message| message.is_fixed_instruction()).count();
+  let continuation = continuation_notice(&context.messages);
   check_cancelled(control)?;
-  session.start_model_call(ModelCallPurpose::UpstreamCompaction, entries.len() as u64)?;
+  session.start_model_call(ModelCallPurpose::UpstreamCompaction, context.entries.len() as u64)?;
   record_and_deliver(
     session,
     delivered,
@@ -39,12 +36,12 @@ pub(super) async fn replace_with_upstream(
   // prompt controls the conversation calls send, so a compaction made on a model call reads their
   // prompt cache.
   let input = UpstreamCompactionRequest {
-    model: request.model.clone(),
-    conversation: request.conversation.clone(),
-    tools: request.tools.clone(),
-    tool_choice: request.tool_choice,
-    reasoning: request.reasoning.clone(),
-    cache: request.cache.clone(),
+    model: context.settings.model.clone(),
+    conversation: context.conversation_with(context.messages.iter().cloned()),
+    tools: context.settings.tools.clone(),
+    tool_choice: context.settings.tool_choice,
+    reasoning: context.settings.reasoning.clone(),
+    cache: context.settings.cache.clone(),
   };
   let result = match control.run_until_cancelled(caller.compact_upstream(&input)).await {
     Some(result) => result.map_err(RunOutcome::Failed),
@@ -72,12 +69,9 @@ pub(super) async fn replace_with_upstream(
   if body.is_empty() {
     return Err(Error::Malformed("upstream compaction returned no compaction body".into()).into());
   }
-  request.conversation = request.conversation[..fixed]
-    .iter()
-    .chain(&body)
-    .chain(std::iter::once(&continuation))
-    .cloned()
-    .collect();
+  let request = context.request_with(
+    context.messages[..fixed].iter().chain(&body).chain(std::iter::once(&continuation)).cloned(),
+  );
   caller.validate_request(&request).await?;
   let measurement = measure(caller, control, &config, &request, calibration).await?;
   if measurement.tokens > config.target_tokens {
@@ -86,7 +80,7 @@ pub(super) async fn replace_with_upstream(
   check_cancelled(control)?;
   session.commit_upstream_compaction(
     active.id,
-    entries[..fixed].to_vec(),
+    context.entries[..fixed].to_vec(),
     body,
     continuation,
     measurement,

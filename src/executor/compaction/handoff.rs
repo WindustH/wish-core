@@ -18,7 +18,7 @@ use crate::{
     model_use::stream::{StreamEnd, StreamFinalization},
   },
   session::{
-    EntryId, GenerationId, RunOutcome, Session, SessionError, SessionEvent,
+    EntryId, EntryRequest, GenerationId, RunOutcome, Session, SessionError, SessionEvent,
     statistics::{CallObservation, ModelCallPurpose, ModelCallStatus},
   },
   utils::time::Timestamp,
@@ -31,10 +31,7 @@ const HANDOFF_PROMPT: &str = "The preceding encrypted compaction item contains e
 /// The encrypted items of the active context that a provider switch must hand off.
 pub(crate) struct HandoffPlan {
   generation: GenerationId,
-  /// The request the active context builds now.
-  request: Request,
-  /// The active context's entries, one per message of `request`.
-  entries: Vec<EntryId>,
+  context: EntryRequest,
   /// Where the items are. The first is handed off; the others are left out of the new context.
   positions: Vec<usize>,
 }
@@ -44,9 +41,9 @@ pub(crate) fn plan_handoff(
   session: &Session,
   needs_handoff: impl Fn(&Message) -> bool,
 ) -> Result<Option<HandoffPlan>, SessionError> {
-  let request = session.build_request()?;
-  let positions: Vec<_> = request
-    .conversation
+  let (generation, context) = session.build_active_context()?;
+  let positions: Vec<_> = context
+    .messages
     .iter()
     .enumerate()
     .filter(|(_, message)| needs_handoff(message))
@@ -55,12 +52,7 @@ pub(crate) fn plan_handoff(
   if positions.is_empty() {
     return Ok(None);
   }
-  let generation = session.get_active_generation()?.id;
-  let entries = session.reader().read_generation_entry_ids(generation)?;
-  if entries.len() != request.conversation.len() {
-    return Err(SessionError::StaleGeneration);
-  }
-  Ok(Some(HandoffPlan { generation, request, entries, positions }))
+  Ok(Some(HandoffPlan { generation: generation.id, context, positions }))
 }
 
 /// The context a switch continues from.
@@ -77,7 +69,7 @@ pub(crate) struct HandoffContext {
 impl HandoffPlan {
   /// The item to hand off.
   pub fn item(&self) -> &Message {
-    &self.request.conversation[self.positions[0]]
+    &self.context.messages[self.positions[0]]
   }
 
   /// The item replaced by `replacement`, the other items to hand off left out and every other
@@ -88,19 +80,21 @@ impl HandoffPlan {
     failure: Option<RunOutcome>,
   ) -> (HandoffContext, Vec<Message>) {
     let first = self.positions[0];
-    let after: Vec<_> =
-      (first + 1..self.entries.len()).filter(|index| !self.positions.contains(index)).collect();
-    let conversation = self.request.conversation[..first]
-      .iter()
-      .cloned()
-      .chain(std::iter::once(replacement.clone()))
-      .chain(after.iter().map(|index| self.request.conversation[*index].clone()))
+    let after: Vec<_> = (first + 1..self.context.entries.len())
+      .filter(|index| !self.positions.contains(index))
       .collect();
+    let conversation = self.context.conversation_with(
+      self.context.messages[..first]
+        .iter()
+        .cloned()
+        .chain(std::iter::once(replacement.clone()))
+        .chain(after.iter().map(|index| self.context.messages[*index].clone())),
+    );
     let context = HandoffContext {
       generation: self.generation,
-      prefix: self.entries[..first].to_vec(),
+      prefix: self.context.entries[..first].to_vec(),
       replacement,
-      suffix: after.into_iter().map(|index| self.entries[index]).collect(),
+      suffix: after.into_iter().map(|index| self.context.entries[index]).collect(),
       failure,
     };
     (context, conversation)
@@ -165,8 +159,7 @@ pub(crate) async fn write_handoff(
   }
   // Every entry up to and including the item, then the request for the handoff.
   let end = plan.positions[0] + 1;
-  let mut request = plan.request.clone();
-  request.conversation.truncate(end);
+  let mut request = plan.context.request_with(plan.context.messages[..end].iter().cloned());
   request.conversation.push(Message::User {
     metadata: serde_json::json!({"source":"wish_request_handoff","instruction_title":"上下文交接指令"}),
     content: vec![ContentBlock::Text { text: HANDOFF_PROMPT.into() }],

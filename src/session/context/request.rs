@@ -1,46 +1,80 @@
-use super::validate_tool_pairs;
+use super::{Generation, validate_tool_pairs};
 use crate::protocol::{Message, Request, model_use::request::ToolChoice};
 use crate::session::persistence::{SessionRecord, SessionTransaction};
 use crate::session::statistics::ModelCallRecord;
 use crate::session::{EntryId, Session, SessionConfig, SessionError, SessionSender, SessionState};
 use crate::utils::time::Timestamp;
 
+/// A generation's persisted entries and their one-for-one projection. The session's
+/// custom instruction is request-only: it is always sent first but has no entry position.
+pub(crate) struct EntryRequest {
+  pub entries: Vec<EntryId>,
+  pub messages: Vec<Message>,
+  pub settings: Request,
+  instruction: Option<Message>,
+}
+impl EntryRequest {
+  pub fn instruction(&self) -> Option<&Message> {
+    self.instruction.as_ref()
+  }
+
+  pub fn conversation_with(&self, messages: impl IntoIterator<Item = Message>) -> Vec<Message> {
+    self.instruction.iter().cloned().chain(messages).collect()
+  }
+
+  pub fn request_with(&self, messages: impl IntoIterator<Item = Message>) -> Request {
+    Request { conversation: self.conversation_with(messages), ..self.settings.clone() }
+  }
+
+  pub fn into_request(self) -> Request {
+    Request {
+      conversation: self.instruction.into_iter().chain(self.messages).collect(),
+      ..self.settings
+    }
+  }
+}
+
 impl Session {
   pub fn build_request(&self) -> Result<Request, SessionError> {
-    self.read(|transaction| transaction.build_request())
+    self.read(|tx| tx.build_request())
   }
   /// Fork transfers the trusted instruction separately, never as imported System text.
   pub(crate) fn build_request_for_fork(&self) -> Result<Request, SessionError> {
-    self.read(|tx| tx.request_with_current_entries(false))
+    self.read(|tx| {
+      let (_, mut context) = tx.build_active_context()?;
+      context.instruction = None;
+      Ok(context.into_request())
+    })
   }
-  /// The same request projection for a compaction candidate, including legacy reasoning provenance.
-  pub fn build_request_from_entries(&self, entries: Vec<EntryId>) -> Result<Request, SessionError> {
-    self.read(move |transaction| transaction.build_request_from_entries(entries, true))
+  pub(crate) fn build_active_context(&self) -> Result<(Generation, EntryRequest), SessionError> {
+    self.read(|tx| tx.build_active_context())
+  }
+  /// The same projection for a compaction candidate, including legacy reasoning provenance.
+  pub(crate) fn build_entry_context(
+    &self,
+    entries: Vec<EntryId>,
+  ) -> Result<EntryRequest, SessionError> {
+    self.read(move |tx| tx.build_entry_context(entries))
   }
 }
 impl SessionTransaction<'_, '_> {
   /// The request the active context makes, with the session's settings.
   pub fn build_request(&mut self) -> Result<Request, SessionError> {
-    self.request_with_current_entries(true)
+    Ok(self.build_active_context()?.1.into_request())
   }
-  fn request_with_current_entries(&mut self, custom: bool) -> Result<Request, SessionError> {
+  pub(in crate::session) fn build_active_context(
+    &mut self,
+  ) -> Result<(Generation, EntryRequest), SessionError> {
     let generation = self.load_generation(self.record.active)?;
     let entries = self.store.read_from::<EntryId>(&generation.entries, 0)?;
-    self.build_request_from_entries(entries.iter().map(|id| **id).collect(), custom)
+    let context = self.build_entry_context(entries.iter().map(|id| **id).collect())?;
+    Ok((generation, context))
   }
-  fn build_request_from_entries(
-    &mut self,
-    entries: Vec<EntryId>,
-    custom: bool,
-  ) -> Result<Request, SessionError> {
-    let mut messages = Vec::new();
-    if custom
-      && let Some(message) =
-        self.record.custom_instructions.as_ref().and_then(|slot| slot.request_message())
-    {
-      messages.push(message);
-    }
-    for id in entries {
+  fn build_entry_context(&mut self, entries: Vec<EntryId>) -> Result<EntryRequest, SessionError> {
+    let instruction =
+      self.record.custom_instructions.as_ref().and_then(|slot| slot.request_message());
+    let mut messages = Vec::with_capacity(entries.len());
+    for &id in &entries {
       let entry = self.load_entry(id)?;
       let mut message = entry.message.clone();
       // Old entries already retain their call id. Recover the model in this read-only
@@ -55,7 +89,8 @@ impl SessionTransaction<'_, '_> {
       }
       messages.push(message);
     }
-    Ok(self.record.config.build_request(messages))
+    let settings = self.record.config.build_request(Vec::new());
+    Ok(EntryRequest { entries, messages, settings, instruction })
   }
 }
 

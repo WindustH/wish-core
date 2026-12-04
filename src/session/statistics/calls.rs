@@ -23,6 +23,7 @@ impl ModelCallRecord {
       model,
       stream,
       input_entry_count,
+      input_entry_count_is_exact: true,
       started_at,
       first_event_at: None,
       finished_at: None,
@@ -35,6 +36,13 @@ impl ModelCallRecord {
       stream_recoveries: 0,
     }
   }
+  /// A prefix definitely seen by this conversation call. Legacy records may have counted
+  /// one request-only instruction; today's setting cannot tell us what the call sent then.
+  pub(crate) fn observed_entry_count(&self) -> u64 {
+    debug_assert_eq!(self.purpose, ModelCallPurpose::Conversation);
+    self.input_entry_count.saturating_sub(u64::from(!self.input_entry_count_is_exact))
+  }
+
   /// Ends the call as `status`, with what the caller observed of it.
   fn finish(&mut self, status: ModelCallStatus, observation: CallObservation) {
     self.first_event_at = observation.first_event_at;

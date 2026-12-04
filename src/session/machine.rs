@@ -159,8 +159,9 @@ impl SessionTransaction<'_, '_> {
       return Ok(SessionAction::Finished(RunOutcome::Completed));
     }
     let turn = completed_turns + 1;
-    let request = Arc::new(self.build_request()?);
-    self.start_model_call(ModelCallPurpose::Conversation, request.conversation.len() as u64)?;
+    let (_, context) = self.build_active_context()?;
+    self.start_model_call(ModelCallPurpose::Conversation, context.entries.len() as u64)?;
+    let request = Arc::new(context.into_request());
     self.transition_to(SessionState::CallingModel { turn })?;
     self.record_event(SessionEvent::TurnStarted { turn })?;
     Ok(SessionAction::CallModel(request))

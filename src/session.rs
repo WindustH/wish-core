@@ -20,6 +20,7 @@ pub use crate::storage::chat_run_projection::{ChatRunOutcome, LastRun, UnseenCom
 pub use config::RunOptions;
 pub(crate) use config::SettingsCommit;
 pub use config::{SessionConfig, ToolMode};
+pub(crate) use context::EntryRequest;
 pub use context::{
   CompactionConfig, CompactionReason, Generation, GenerationId, GenerationStatus, TokenEstimator,
   TokenMeasurement, TokenMeasurementSource,

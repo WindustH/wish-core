@@ -19,8 +19,8 @@ use crate::{
     },
   },
   session::{
-    GenerationId, RunOutcome, Session, SessionError, SessionEvent, SessionState, TokenMeasurement,
-    statistics::CallObservation,
+    EntryRequest, GenerationId, RunOutcome, Session, SessionError, SessionEvent, SessionState,
+    TokenMeasurement, statistics::CallObservation,
   },
   utils::time::Timestamp,
 };
@@ -87,19 +87,21 @@ async fn plan_standby_summaries(
   if caller.supports_upstream_compaction() || control.is_cancelled() {
     return Ok(Vec::new());
   }
-  let UsageReading { active, request, last_call, calibration } = read_usage(session)?;
-  let fixed = count_kept_prefix(&request.conversation);
+  let UsageReading { active, context, last_call, calibration } = read_usage(session)?;
+  let messages = &context.messages;
+  let fixed = count_kept_prefix(messages);
   let standby = session.get_standby_generation()?;
   let processed = standby
     .summarized_end(&active)
     .map(|end| end as usize)
     .unwrap_or((active.compaction_cursor as usize).max(fixed));
-  let eligible = last_call.as_ref().map(|call| call.input_entry_count as usize).unwrap_or(0);
+  let eligible =
+    last_call.as_ref().map_or(0, |call| call.observed_entry_count() as usize).min(messages.len());
   let mut plans = Vec::new();
-  if eligible <= processed || processed >= request.conversation.len() {
+  if eligible <= processed {
     return Ok(plans);
   }
-  let eligible = request.conversation[processed..eligible]
+  let eligible = messages[processed..eligible]
     .iter()
     .position(|message| matches!(message, Message::UpstreamCompaction { .. }))
     .map(|offset| processed + offset)
@@ -107,7 +109,7 @@ async fn plan_standby_summaries(
   if eligible <= processed {
     return Ok(plans);
   }
-  let boundaries = find_replay_unit_boundaries(&request.conversation)?;
+  let boundaries = find_replay_unit_boundaries(messages)?;
   let Some(first_end) = boundaries.iter().copied().find(|end| *end > processed && *end <= eligible)
   else {
     return Ok(plans);
@@ -115,7 +117,7 @@ async fn plan_standby_summaries(
   // Standby work is speculative. Small contexts must not wait for an upstream token
   // count (or image projection) before every conversation/tool turn.
   let last_end = boundaries.iter().copied().rfind(|end| *end <= eligible).unwrap();
-  let pending = build_span_request(&request, &request.conversation[processed..last_end]);
+  let pending = build_span_request(&context.settings, &messages[processed..last_end]);
   // A whole-conversation ratio can dilute the framing cost of this standalone span.
   // Use it to raise the admission estimate, never to suppress a locally eligible span.
   if config
@@ -128,7 +130,7 @@ async fn plan_standby_summaries(
   }
   // Count the first complete span once, then calibrate local probes of larger spans.
   // A whole-tail ratio would dilute the fixed framing cost of a small summary segment.
-  let span = build_span_request(&request, &request.conversation[processed..first_end]);
+  let span = build_span_request(&context.settings, &messages[processed..first_end]);
   let measured = measure(caller, control, &config, &span, calibration).await?;
   let local = config.estimator.estimate_request(&span);
   let calibration = if matches!(
@@ -143,7 +145,7 @@ async fn plan_standby_summaries(
   let mut start = processed;
   for end in boundaries.into_iter().filter(|end| *end > processed && *end <= eligible) {
     check_cancelled(control)?;
-    let span_request = build_span_request(&request, &request.conversation[start..end]);
+    let span_request = build_span_request(&context.settings, &messages[start..end]);
     let measurement = if start == processed && end == first_end {
       measured
     } else {
@@ -152,7 +154,7 @@ async fn plan_standby_summaries(
     if measurement.tokens < config.segment_tokens {
       continue;
     }
-    let mut summary_request = build_summary_request(&request, eligible, start, end);
+    let mut summary_request = build_summary_request(&context, eligible, start, end);
     constrain_text_call(caller, &mut summary_request);
     plans.push(StandbySummaryPlan {
       summary_request,
@@ -263,19 +265,28 @@ pub(super) async fn catch_up(
 
 const SUMMARY_EXCERPT_CHARS: usize = 240;
 
-/// The summary call: the conversation the last completed conversation call sent, unchanged, so it
-/// reads that call's prompt cache, then one instruction naming the span to summarize by its first
-/// and last entries. Tool declarations, reasoning and cache settings stay intact; the caller
+/// Replay the observed conversation prefix and the current request-only instruction for prompt
+/// caching, then name the span to summarize by its first and last entries. Tool declarations,
+/// reasoning and cache settings stay intact; the caller
 /// constrains tool selection separately so a summary cannot continue the task.
-fn build_summary_request(original: &Request, prefix: usize, start: usize, end: usize) -> Request {
-  let conversation = &original.conversation;
+fn build_summary_request(
+  context: &EntryRequest,
+  prefix: usize,
+  start: usize,
+  end: usize,
+) -> Request {
+  let conversation = &context.messages;
   let describe = |position: usize| {
     let (kind, excerpt) = describe_entry(&conversation[position])?;
     let same = |message: &Message| {
       describe_entry(message).is_some_and(|(other, text)| other == kind && text == excerpt)
     };
-    let occurrence = conversation[..=position].iter().filter(|message| same(message)).count();
-    let total = conversation[..prefix].iter().filter(|message| same(message)).count();
+    // The locator refers to visible occurrences; the request-only prefix can be a match too,
+    // although it is never itself a span boundary.
+    let leading = usize::from(context.instruction().is_some_and(same));
+    let occurrence =
+      leading + conversation[..=position].iter().filter(|message| same(message)).count();
+    let total = leading + conversation[..prefix].iter().filter(|message| same(message)).count();
     let excerpt = serde_json::to_string(&excerpt).expect("a string serializes");
     Some(if total > 1 {
       format!(
@@ -291,23 +302,14 @@ fn build_summary_request(original: &Request, prefix: usize, start: usize, end: u
   let instruction = format!(
     "Produce compact replacement context for one span of the conversation above.\n\nStart at {first}. Stop after {last}.\n\nPreserve goals, constraints, decisions, useful facts, tool outcomes and unfinished work that later development needs. Do not summarize or restate entries before the start boundary or after the end boundary. Do not call tools or continue the task. Return only the replacement summary."
   );
-  let mut messages = conversation[..prefix].to_vec();
-  messages.push(Message::User {
+  let prompt = Message::User {
     metadata: serde_json::json!({"source":"wish_request_compaction","instruction_title":"上下文压缩指令"}),
     content: vec![ContentBlock::Text { text: instruction }],
-  });
-  Request {
-    // A summary can run long. Stream it so the first-byte deadline covers only upstream admission,
-    // not the complete summary generation.
-    stream: true,
-    model: original.model.clone(),
-    conversation: messages,
-    tools: original.tools.clone(),
-    tool_choice: original.tool_choice,
-    max_output_tokens: original.max_output_tokens,
-    reasoning: original.reasoning.clone(),
-    cache: original.cache.clone(),
-  }
+  };
+  let mut request = context.request_with(conversation[..prefix].iter().cloned().chain([prompt]));
+  // A summary can run long. Stream it so the first-byte deadline covers only upstream admission.
+  request.stream = true;
+  request
 }
 
 /// The kind and whitespace-normalized opening of an entry the model can see.

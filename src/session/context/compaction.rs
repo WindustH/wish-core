@@ -118,8 +118,17 @@ impl Session {
       standby.compaction_cursor = compaction_cursor;
       transaction.save_generation(&standby)?;
       let previous = transaction.promote_standby()?;
-      let seed = &entries[..compaction_cursor as usize];
-      transaction.append_standby(seed, compaction_cursor, Some((standby.id, compaction_cursor)))?;
+      // Activation can replace generation-floor instructions and adjust the cursor. Seed
+      // the next standby from the committed coordinates, not from the pre-activation list.
+      let active = transaction.load_generation(standby.id)?;
+      let cursor = active.compaction_cursor;
+      if cursor == 0 {
+        transaction.append_standby(&[], 0, None)?;
+      } else {
+        let prefix = transaction.store.read_page::<EntryId>(&active.entries, 0, cursor as usize)?;
+        let seed: Vec<_> = prefix.items.iter().map(|id| **id).collect();
+        transaction.append_standby(&seed, cursor, Some((active.id, cursor)))?;
+      }
       transaction.record_event(SessionEvent::ContextCompacted {
         previous,
         active: standby.id,
