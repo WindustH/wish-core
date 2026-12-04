@@ -1,5 +1,5 @@
 //! The session list's records: one per session, `{"session": descriptor, "status": status}`, as
-//! `SessionSlot::persist_index` saves it. Parent sessions are independent of folder placement.
+//! `SessionSlot::persist_index` saves it. Only top-level sessions have folder placements.
 use super::{
   ManagementStore,
   folders::{folder_size, require_folder},
@@ -188,6 +188,9 @@ impl ManagementStore {
       Value::String(parent) => Some(parent.as_str()),
       _ => return Err(RepositoryError::internal("invalid session parent id")),
     };
+    if parent.is_some() && folder.is_some() {
+      return Err(RepositoryError::invalid("a subagent cannot have a separate folder"));
+    }
     let json = record.to_string();
     let mut db = self.lock()?;
     // The hot path (status/index updates) needs just one UPDATE. Parent changes and creation use
@@ -242,7 +245,9 @@ impl ManagementStore {
                      THEN json_remove(json_set(excluded.record,'$.session.updated_at',max(sessions.updated_at,excluded.updated_at)),'$.status.unseen_completion')
                      WHEN excluded.updated_at < sessions.updated_at
                      THEN json_set(excluded.record,'$.session.updated_at',sessions.updated_at) ELSE excluded.record END,
-         parent_id=excluded.parent_id, folder=coalesce(excluded.folder,sessions.folder)",
+         parent_id=excluded.parent_id,
+         folder=CASE WHEN excluded.parent_id IS NULL THEN coalesce(excluded.folder,sessions.folder) END,
+         pinned=CASE WHEN excluded.parent_id IS NULL THEN sessions.pinned ELSE 0 END",
       params![id, timestamp, json, parent, folder],
     )?;
     tx.commit()?;
@@ -298,7 +303,8 @@ impl ManagementStore {
     descriptor["updated_at"] = json!(updated_at);
     descriptor["revision"] = json!(revision);
     tx.execute(
-      "UPDATE sessions SET parent_id=?2,updated_at=?3,record=?4 WHERE id=?1",
+      "UPDATE sessions SET parent_id=?2,updated_at=?3,record=?4,
+       folder=CASE WHEN ?2 IS NULL THEN folder END,pinned=CASE WHEN ?2 IS NULL THEN pinned ELSE 0 END WHERE id=?1",
       params![id, parent, updated_at, record.to_string()],
     )?;
     tx.commit()?;
@@ -486,13 +492,14 @@ impl ManagementStore {
           )?.collect::<Result<Vec<_>, _>>()?;
         (rows, total)
       } else {
-        let parents = parent_filter(q.scope, None);
+        // A directory is never a flat/all-sessions view. Children belong to the parent session.
+        let parents = "parent_id IS NULL";
         let total: i64 = tx.query_row(
           &format!(
             "SELECT (SELECT count(*) FROM folders WHERE parent IS :folder) + \
                     (SELECT count(*) FROM sessions WHERE folder IS :folder AND {parents})"
           ),
-          named_params! {":folder": q.folder, ":parent": q.parent},
+          named_params! {":folder": q.folder},
           |row| row.get(0),
         )?;
         let mut statement = tx.prepare(&format!(
@@ -501,10 +508,9 @@ impl ManagementStore {
            UNION ALL SELECT 0,id,folder,pinned,'',updated_at FROM sessions WHERE folder IS :folder AND {parents}) \
            ORDER BY is_folder DESC,pinned DESC,name COLLATE NOCASE,updated_at {direction},id LIMIT :limit OFFSET :start"
         ))?;
-        let rows = statement.query_map(
-          named_params!{":folder": q.folder, ":parent": q.parent, ":limit": limit, ":start": start},
-          read,
-        )?.collect::<Result<Vec<_>, _>>()?;
+        let rows = statement
+          .query_map(named_params! {":folder": q.folder, ":limit": limit, ":start": start}, read)?
+          .collect::<Result<Vec<_>, _>>()?;
         (rows, total)
       }
     };

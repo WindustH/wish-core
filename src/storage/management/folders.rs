@@ -145,6 +145,7 @@ impl ManagementStore {
       require_folder(&tx, folder)?;
     }
     for id in ids {
+      require_list_entry(&tx, id)?;
       if let Some(folder) = folder
         && is_folder(&tx, id)?
         && within(&tx, folder, id)?
@@ -167,6 +168,7 @@ impl ManagementStore {
     let mut db = self.lock()?;
     let tx = db.transaction()?;
     for id in ids {
+      require_list_entry(&tx, id)?;
       let changed = ENTRIES.iter().try_fold(0, |changed, (table, _)| {
         tx.execute(&format!("UPDATE {table} SET pinned=?2 WHERE id=?1"), params![id, pinned])
           .map(|count| changed + count)
@@ -188,7 +190,7 @@ impl ManagementStore {
 }
 
 /// How many entries a folder shows by default. Child sessions are reached through their parent,
-/// not counted in the folder listing, even when they have separate folder placements.
+/// not counted in the folder listing.
 pub(super) fn folder_size(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<u64> {
   db.query_row(
     "SELECT (SELECT count(*) FROM folders WHERE parent=?1) + \
@@ -206,6 +208,18 @@ pub(super) fn folder_row(row: &Row) -> rusqlite::Result<FolderRecord> {
     pinned: row.get(3)?,
     created_at: row.get::<_, i64>(4)? as u64,
   })
+}
+fn require_list_entry(tx: &Transaction, id: &str) -> Result<(), RepositoryError> {
+  if tx.query_row(
+    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND parent_id IS NOT NULL)",
+    [id],
+    |r| r.get::<_, bool>(0),
+  )? {
+    return Err(RepositoryError::invalid(
+      "a subagent belongs to its parent session; detach it before moving or pinning it in a folder",
+    ));
+  }
+  Ok(())
 }
 fn is_folder(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<bool> {
   Ok(db.query_row("SELECT 1 FROM folders WHERE id=?1", [id], |_| Ok(())).optional()?.is_some())

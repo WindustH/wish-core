@@ -25,6 +25,11 @@ impl App {
     source: Option<Arc<SessionSlot>>,
   ) -> Result<Arc<SessionSlot>, ApplicationError> {
     self.lifecycle.require_open()?;
+    if input.parent_id.is_some() && input.folder.is_some() {
+      return Err(ApplicationError::invalid(
+        "a subagent belongs to its parent session, not a folder",
+      ));
+    }
     let custom_instructions = std::mem::take(&mut input.custom_instructions).take_text()?;
     if custom_instructions.as_ref().is_some_and(|text| text.len() > MAX_CUSTOM_INSTRUCTIONS) {
       return Err(ApplicationError::invalid("custom instructions exceed 64 KiB"));

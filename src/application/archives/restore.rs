@@ -86,9 +86,9 @@ fn plan(app: &App, id: &str) -> Result<Plan, Error> {
     .iter()
     .map(|(id, member)| Placement {
       id: id.clone(),
-      folder: member.folder.clone(),
+      folder: member.folder.clone().filter(|_| member.descriptor.parent_id.is_none()),
       parent: member.descriptor.parent_id.clone(),
-      pinned: member.pinned,
+      pinned: member.pinned && member.descriptor.parent_id.is_none(),
     })
     .collect::<Vec<_>>();
   let destination = app.management.restore_destination(&placements, &package.folders)?;

@@ -58,6 +58,9 @@ impl ManagementStore {
       "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
     )?;
     db.execute_batch(SCHEMA)?;
+    // Older catalogs could retain a folder or folder pin after reparenting. These are
+    // independent list metadata, not session history or creator/parent relationships.
+    db.execute("UPDATE sessions SET folder=NULL,pinned=0 WHERE parent_id IS NOT NULL AND (folder IS NOT NULL OR pinned!=0)", [])?;
     db.execute_batch(archives::SCHEMA)?;
     db.execute_batch(restore::SCHEMA)?;
     Ok(Self { db: Mutex::new(db), sample_limit: AtomicU64::new(0) })

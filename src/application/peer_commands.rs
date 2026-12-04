@@ -212,11 +212,13 @@ pub(super) async fn create_inner(
       inherited_legacy_instructions: false,
       created_by: Some(mine.id.clone()),
       parent_id: (!input.top_level).then(|| mine.id.clone()),
-      // Keep the creator's folder placement independently of the session parent.
-      folder: {
+      // Only a top-level peer has an independent folder placement.
+      folder: if input.top_level {
         let store = app.management.clone();
         let id = mine.id.clone();
         blocking(move || Ok(store.folder_of(&id)?)).await?
+      } else {
+        None
       },
       initial_messages: Vec::new(),
       initial_origins: Vec::new(),

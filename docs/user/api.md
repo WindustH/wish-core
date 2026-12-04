@@ -205,8 +205,12 @@ omit it. Global `session_changed` events include a compact `status` with `phase`
 
 `GET /api/v1/sessions` and `GET /api/v1/conversations` default to `scope=root` (only top-level sessions).
 Use `scope=all` to include descendants, or `parent=<id>` to select only the direct children of that
-session. Session listings report the matching `total` before paging. Parent and folder links do
-not share a namespace.
+session. Session listings report the matching `total` before paging. A directory listing contains
+only top-level sessions. Attaching a session to a parent clears its folder and folder pin;
+detaching returns it to the top level, not its former folder. Folder move and pin operations
+reject child sessions without changing any member of the batch. Flat search and direct parent
+queries still reach children. Folder archive/delete retains its separate external-child guard;
+use session group actions to explicitly release a parent and its subagents.
 
 `POST /api/v1/sessions/{id}/parent` requires the `parent` key; `null` removes the parent link. The
 parent must be a live session ID and cannot be the session itself or one of its descendants.
