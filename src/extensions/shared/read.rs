@@ -1,9 +1,6 @@
-//! Per-attempt deadlines and retry policy shared by auxiliary read operations.
+//! Operation deadlines and retry policy shared by auxiliary read operations.
 use crate::protocol::retry::{RetryObserver, RetryOperation, classify_read_retry, retry_upstream};
-use crate::{
-  protocol::error::{Error, TransportFailure},
-  utils::retry::RetryPolicy,
-};
+use crate::{protocol::error::Error, utils::retry::RetryPolicy};
 pub(super) async fn read<T, F, Fut>(
   policy: &RetryPolicy,
   operation: RetryOperation,
@@ -15,23 +12,11 @@ where
   F: FnMut() -> Fut,
   Fut: Future<Output = Result<T, Error>>,
 {
-  retry_upstream(
+  let read = retry_upstream(
     policy,
     operation,
     observer,
-    |_| {
-      let future = attempt();
-      async move {
-        tokio::time::timeout(std::time::Duration::from_secs(60), future).await.unwrap_or_else(
-          |_| {
-            Err(Error::Transport(TransportFailure {
-              retryable: false,
-              message: "web request: no answer within 60 seconds".into(),
-            }))
-          },
-        )
-      }
-    },
+    |_| attempt(),
     |e| {
       if pooled && (e.account_failure().is_some() || matches!(e, Error::Transport(_))) {
         crate::utils::retry::RetryDecision::Stop
@@ -39,8 +24,10 @@ where
         classify_read_retry(e)
       }
     },
-  )
-  .await
+  );
+  tokio::time::timeout(std::time::Duration::from_secs(60), read)
+    .await
+    .unwrap_or(Err(Error::ReadDeadline))
 }
 
 /// Read-only extension calls share retry mechanics, not a feature-specific request type.

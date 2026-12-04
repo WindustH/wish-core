@@ -187,15 +187,18 @@ impl<T: Transport + Send + Sync> EventStream<T> {
     {
       return Err(error.unwrap_or_else(fallback));
     }
-    self.observer.take();
-    self.records.take();
-    r.hops += 1;
     let delay = if r.continuation {
       0
     } else {
       r.failures += 1;
       r.policy.calculate_backoff_ms(r.failures, error.as_ref().and_then(Error::get_retry_after_ms))
     };
+    if !r.wait_budget.admit(delay) {
+      return Err(error.unwrap_or_else(fallback));
+    }
+    self.observer.take();
+    self.records.take();
+    r.hops += 1;
     r.continuation = false;
     r.waiting = Some(delay);
     self.pending.push_back(StreamEvent::Rewind { revision: r.revision });

@@ -61,6 +61,9 @@ pub enum Error {
   /// No account could be tried within the configured pool because all are cooling down.
   #[error("all accounts in {pool} pool are cooling down; retry after {}s", retry_after_ms.div_ceil(1000).max(1))]
   PoolCoolingDown { pool: String, retry_after_ms: u64 },
+  /// A read operation used its entire wall-clock budget, not a recoverable socket reset.
+  #[error("transport failed: web request: no answer within 60 seconds")]
+  ReadDeadline,
   /// The attempt itself failed: the layer that performs it reported a failure of the network, in
   /// its own words.
   #[error("transport failed: {0}")]
@@ -176,12 +179,22 @@ impl Error {
   pub fn is_retryable(&self) -> bool {
     match self {
       Error::Build(_)
+      | Error::ReadDeadline
       | Error::Unsupported { .. }
       | Error::Malformed(_)
       | Error::McpRead(_)
       | Error::McpCallHttp { .. }
       | Error::Renewal { .. } => false,
       Error::Transport(failure) => failure.retryable,
+      Error::Upstream { code, retry_after_ms, .. }
+        if matches!(self.account_failure(), Some(AccountFailure::QuotaExhausted)) =>
+      {
+        // Google also uses RESOURCE_EXHAUSTED for transient per-minute limits. Only
+        // retry that ambiguous code when the upstream actually specifies a wait.
+        code.as_deref() == Some("RESOURCE_EXHAUSTED")
+          && retry_after_ms.is_some()
+          && matches!(self, Error::Upstream { status: Some(429), .. })
+      }
       Error::Upstream { status: Some(status), .. } => {
         *status == 429 || (500..=599).contains(status)
       }

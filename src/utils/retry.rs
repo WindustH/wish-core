@@ -48,6 +48,20 @@ impl RetryPolicy {
   }
 }
 
+/// A logical operation may spend at most two minutes waiting to retry. Never shorten a
+/// supplier's minimum: if it will not fit, return the original error with its deadline intact.
+#[derive(Default)]
+pub(crate) struct WaitBudget(u64);
+impl WaitBudget {
+  pub fn admit(&mut self, delay_ms: u64) -> bool {
+    if delay_ms > 120_000 - self.0 {
+      return false;
+    }
+    self.0 += delay_ms;
+    true
+  }
+}
+
 /// The caller decides whether repeating its operation is safe and useful.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetryDecision {
@@ -90,6 +104,7 @@ where
   Decide: FnMut(&E) -> RetryDecision,
   Observe: FnMut(RetryEvent<'_, E>),
 {
+  let mut budget = WaitBudget::default();
   let mut number = 1;
   loop {
     match attempt(number).await {
@@ -102,6 +117,9 @@ where
           return Err(error);
         };
         let delay = policy.calculate_backoff_ms(number, minimum_delay_ms);
+        if !budget.admit(delay) {
+          return Err(error);
+        }
         observe(RetryEvent::Waiting {
           retry: number,
           max_retries: policy.max_attempts.saturating_sub(1),

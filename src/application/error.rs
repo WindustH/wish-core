@@ -295,7 +295,9 @@ impl From<crate::protocol::error::Error> for ApplicationError {
         "account.pool_cooling_down",
         Some(json!({"retry_after_ms":retry_after_ms})),
       ),
-      Error::Transport(_) => (ErrorKind::Upstream, "upstream.transport", None),
+      Error::Transport(_) | Error::ReadDeadline => {
+        (ErrorKind::Upstream, "upstream.transport", None)
+      }
       Error::Renewal { expires_at } => {
         (ErrorKind::Upstream, "upstream.credential_expired", Some(json!({"expires_at":expires_at})))
       }

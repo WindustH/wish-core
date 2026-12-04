@@ -25,6 +25,8 @@ Active sessions snapshot a shared renewal handle before each logical call (`Sess
 - **Auxiliary lane (`RetryPolicy::auxiliary`)**: Up to 3 retries (`2 + [0, 1)` s) for read-only calls (`count_tokens`, `get_model_list`, `get_account_state`, `search`, `fetch`), which can safely retry across all transport phases.
 - **OAuth / device-code exchanges**: Single attempt, never retried.
 
+Explicit quota exhaustion stops retries on the same account. Google `RESOURCE_EXHAUSTED` on HTTP 429 may also indicate a short-term limit; retry it locally only with an upstream delay. A retry loop (including native stream recovery) has a cumulative 120 s **sleep** budget. If the next wait does not fit, return the original error rather than retrying early. Auxiliary extension reads additionally have one 60 s deadline across attempts and backoff; reaching it is not a reason to restart on another account.
+
 Upstream `Retry-After` headers (capped at 1 hour) raise the wait floor. Observers emit `waiting`, `attempting`, and `finished` notifications as transient `upstream_retry` SSE events so reconnected clients can restore retry countdowns.
 
 ## Timeouts and deferred stream headers
