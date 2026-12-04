@@ -22,31 +22,32 @@ pub async fn grant(
   let version = hex::encode(&Sha256::digest(source.version.as_bytes())[..16]);
   let path = format!("/sessions/{owner}/blobs/{blob}");
   let expires = crate::utils::time::unix_seconds() + TTL;
-  let path = if let Some(key) = &app.bearer_token {
-    format!(
-      "{path}?expires={expires}&v={version}&signature={}",
-      hex::encode(signature(key, &path, expires, Some(&version)).finalize().into_bytes())
+  let path = format!(
+    "{path}?expires={expires}&v={version}&signature={}",
+    hex::encode(
+      signature(app.download_grant_key(), &path, expires, Some(&version)).finalize().into_bytes()
     )
-  } else {
-    format!("{path}?v={version}")
-  };
+  );
   Ok(Json(json!({"path":path,"expires_at":expires})))
 }
 pub(super) fn package_url(app: &App, path: &str, expires: u64) -> String {
-  if let Some(key) = &app.bearer_token {
-    format!(
-      "/api{path}?expires={expires}&signature={}",
-      hex::encode(signature(key, path, expires, None).finalize().into_bytes())
-    )
-  } else {
-    format!("/api{path}")
-  }
+  format!(
+    "/api/v1{path}?expires={expires}&signature={}",
+    hex::encode(signature(app.download_grant_key(), path, expires, None).finalize().into_bytes())
+  )
 }
 pub fn authorized(request: &Request, key: &str) -> bool {
   if !matches!(*request.method(), Method::GET | Method::HEAD) {
     return false;
   }
-  let path = request.uri().path().strip_prefix("/api").unwrap_or(request.uri().path());
+  let uri = request.uri().path();
+  // Normally the route layer receives a nested URI. Keep the signed path relative
+  // to the API so a gateway or existing signed download may retain its prefix.
+  let path = uri
+    .strip_prefix("/api/v1")
+    .filter(|p| p.starts_with('/'))
+    .or_else(|| uri.strip_prefix("/api").filter(|p| p.starts_with('/')))
+    .unwrap_or(uri);
   let parts: Vec<_> = path.split('/').collect();
   let blob = matches!(parts.as_slice(),["","sessions",owner,"blobs",id] if uuid::Uuid::parse_str(owner).is_ok() && crate::storage::blobs::is_blob_id(id));
   let export = matches!(parts.as_slice(),["","exports",id] if uuid::Uuid::parse_str(id).is_ok());
@@ -63,8 +64,14 @@ pub fn authorized(request: &Request, key: &str) -> bool {
   let mut version = None;
   for field in query.split('&') {
     match field.split_once('=') {
-      Some(("expires", value)) if expires.is_none() => expires = value.parse::<u64>().ok(),
-      Some(("signature", value)) if signed.is_none() => signed = hex::decode(value).ok(),
+      Some(("expires", value)) if expires.is_none() => {
+        let Ok(value) = value.parse::<u64>() else { return false };
+        expires = Some(value);
+      }
+      Some(("signature", value)) if signed.is_none() => {
+        let Ok(value) = hex::decode(value) else { return false };
+        signed = Some(value);
+      }
       Some(("v", value))
         if version.is_none()
           && value.len() == 32

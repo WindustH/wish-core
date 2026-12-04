@@ -1,6 +1,7 @@
 //! The HTTP API: the routes, and the layers every request passes - the checks a server without a
 //! token makes (see [`web`]), cross-origin rules and the bearer token. Everything lives under
 //! `/api` except the unauthenticated `/health` and `/version`; other paths are the web app's.
+mod api_contract;
 mod archives;
 mod ask;
 mod bridge;
@@ -38,7 +39,7 @@ use crate::server::{
   web::{self, WebFront},
 };
 use axum::{
-  Json, Router,
+  Extension, Json, Router,
   extract::{Request, State},
   http::{HeaderValue, Method, StatusCode, header},
   middleware::{self, Next},
@@ -50,7 +51,7 @@ use std::sync::Arc;
 
 pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
   let preview_proxy = website::Proxy::new(app.clone());
-  let api = Router::new()
+  let operator = Router::new()
     .route("/sessions/{id}/delete-preview",get(manage::delete_preview))
     .route("/sessions/{id}/export", post(archives::export))
     .route("/exports/{id}", get(archives::download_export))
@@ -63,7 +64,6 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route("/archive-restores/{id}",get(archives::restore_status))
     .route("/status", get(status::status))
     .route("/events", get(status::events))
-    .route("/version", get(version))
     .route("/storage", get(storage::storage))
     .route("/storage/sessions", get(storage::session_storage))
     .route("/storage/sessions/{id}/preview", get(storage::session_preview))
@@ -212,13 +212,15 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route("/mcp/servers", get(mcp::list))
     .route("/skills", get(skills::list))
     .route("/skills/{name}", get(skills::show))
-    .route("/mcp/servers/{id}/check", post(mcp::check))
-    .route_layer(middleware::from_fn_with_state(app.clone(), authorize))
-    // These two mutations verify an operator or a live shell bearer in the handler.
+    .route("/mcp/servers/{id}/check", post(mcp::check));
+  // These two mutations verify an operator or a live shell bearer before reading the body.
+  let mixed = Router::new()
     .route("/sessions/{id}/parent", post(manage::set_parent))
-    .route("/sessions/{id}/archive", post(archives::archive))
+    .route("/sessions/{id}/archive", post(archives::archive));
+  let sockets = Router::new()
     .route("/sessions/{id}/terminal/socket", get(terminal::upgrade))
-    .route("/sessions/{id}/browser/socket", get(browser::upgrade))
+    .route("/sessions/{id}/browser/socket", get(browser::upgrade));
+  let scoped = Router::new()
     // The bridge a session's shell reaches its MCP servers through checks that session's own token
     // instead of the application's.
     .route(
@@ -238,11 +240,26 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     )
     .route("/sessions/{id}/peers/{target}/send", post(peers::send))
     .route("/sessions/{id}/peers/{target}/parent", post(peers::set_parent))
-    .route("/sessions/{id}/peers/{target}/archive", post(peers::archive))
+    .route("/sessions/{id}/peers/{target}/archive", post(peers::archive));
+  use api_contract::Surface;
+  let refuse_old = middleware::from_fn_with_state((app.clone(), Surface::Legacy), api_contract::gate);
+  let require_v1 = middleware::from_fn_with_state((app.clone(), Surface::V1), api_contract::gate);
+  let discovery = Router::new().route("/version", get(version)).route_layer(require_v1.clone());
+  let legacy = operator.clone().route_layer(refuse_old)
+    .merge(discovery)
+    .merge(mixed.clone().layer(Extension(Surface::Legacy)))
+    .merge(sockets.clone())
+    .merge(scoped);
+  let paired = operator.route_layer(require_v1)
+    .merge(mixed.layer(Extension(Surface::V1)))
+    .merge(sockets);
+  let apis = Router::new()
+    .nest("/api/v1", paired)
+    .nest("/api", legacy)
     .layer(middleware::from_fn(compress_json))
     .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024));
   Router::new()
-    .nest("/api", api)
+    .merge(apis)
     .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
     .route("/version", get(version))
     .fallback({
@@ -254,14 +271,15 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .layer(middleware::from_fn_with_state(preview_proxy, website::dispatch))
     .with_state(app)
 }
-async fn version() -> Json<Value> {
-  Json(json!({
+async fn version() -> impl IntoResponse {
+  ([(header::CACHE_CONTROL, "no-store")], Json(json!({
     "name": "wish",
     "version": env!("CARGO_PKG_VERSION"),
     "input_request_id": true,
     "input_queue_mode": true,
     "session_custom_instructions": true,
-  }))
+    "api_contract": api_contract::VERSION,
+  })))
 }
 /// Pages from other origins may call a server that requires a token: they cannot
 /// act without knowing it. A server without one answers its own origin only, so
@@ -280,11 +298,11 @@ async fn cross_origin(State(app): State<Arc<App>>, request: Request, next: Next)
   if preflight {
     headers.insert(
       header::ACCESS_CONTROL_ALLOW_METHODS,
-      HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE"),
+      HeaderValue::from_static("GET, HEAD, POST, PUT, PATCH, DELETE"),
     );
     headers.insert(
       header::ACCESS_CONTROL_ALLOW_HEADERS,
-      HeaderValue::from_static("authorization, content-type, if-match, last-event-id"),
+      HeaderValue::from_static("authorization, content-type, if-match, last-event-id, x-wish-api-contract"),
     );
     headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
     // Chrome asks before a public page reaches a server on a private address.
@@ -294,22 +312,6 @@ async fn cross_origin(State(app): State<Arc<App>>, request: Request, next: Next)
   }
   response
 }
-async fn authorize(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-  if let Some(token) = &app.bearer_token {
-    let supplied = request
-      .headers()
-      .get("authorization")
-      .and_then(|h| h.to_str().ok())
-      .and_then(|h| h.strip_prefix("Bearer "));
-    if !supplied.is_some_and(|supplied| crate::utils::token::matches(token, supplied))
-      && !media_grant::authorized(&request, token)
-    {
-      return crate::server::error::ApiError::unauthorized().into_response();
-    }
-  }
-  next.run(request).await
-}
-
 const GZIP_MIN_BYTES: usize = 1024;
 const GZIP_CPU_POOL_BYTES: usize = 64 * 1024;
 const GZIP_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;

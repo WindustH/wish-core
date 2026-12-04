@@ -61,6 +61,7 @@ pub struct App {
   retired_sessions: Mutex<BTreeMap<String, std::sync::Weak<SessionSlot>>>,
   pub(super) data_dir: DataDir,
   pub bearer_token: Option<String>,
+  local_download_key: String,
   pub lifecycle: Lifecycle,
   pub(crate) previews: super::websites::Previews,
   /// How sessions' shells reach this server: `wish mcp` and `wish skill` go through it.
@@ -129,6 +130,12 @@ struct PreparedConfig {
 }
 
 impl App {
+  /// Existing token-authenticated read grants use the configured key. Even a tokenless
+  /// server needs an unguessable short-lived read grant for media elements without headers.
+  pub(crate) fn download_grant_key(&self) -> &str {
+    self.bearer_token.as_deref().unwrap_or(&self.local_download_key)
+  }
+
   pub async fn open(config: &Config, config_path: PathBuf) -> Result<Arc<Self>, ApplicationError> {
     let mut canonical = config.clone();
     canonical.migrate_accounts()?;
@@ -191,6 +198,7 @@ impl App {
       retired_sessions: Mutex::new(BTreeMap::new()),
       data_dir,
       bearer_token,
+      local_download_key: format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()),
       previews: Default::default(),
       lifecycle,
       bridge,

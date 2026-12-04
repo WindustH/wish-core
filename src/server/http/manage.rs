@@ -33,11 +33,10 @@ pub async fn update_session(
 }
 pub async fn set_parent(
   State(app): State<Arc<App>>,
+  super::bridge::ManagementActor(actor): super::bridge::ManagementActor,
   Path(id): Path<String>,
-  headers: HeaderMap,
   Json(input): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-  let actor = super::bridge::management_actor(&app, &headers).await?;
   let object = input
     .as_object()
     .filter(|o| o.len() == 1)
@@ -91,7 +90,8 @@ pub async fn delete_session(
     return Err(ApiError::invalid("force is not available for archives"));
   }
   if options.archive {
-    return Ok(super::archives::archive(State(app), Path(id), headers).await?.into_response());
+    let actor = super::bridge::management_actor(&app, &headers).await?;
+    return Ok(super::archives::archive_as(&app, id, actor).await?.into_response());
   }
   session_commands::delete_session(app, id, options.force).await?;
   Ok(StatusCode::NO_CONTENT.into_response())
