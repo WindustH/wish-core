@@ -137,6 +137,7 @@ pub async fn message(blob_dir: &Path, mut input: Input) -> Result<Message, Appli
             mime_type: prepared.mime.into(),
             blob_id: blobs::blob_id(&prepared.bytes),
             byte_count: prepared.bytes.len(),
+            dimensions: Some(prepared.output_dimensions),
           })
         })
         .await

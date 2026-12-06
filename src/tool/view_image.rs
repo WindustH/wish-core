@@ -1,4 +1,5 @@
 //! Read a local image as native model input, without modifying the source file.
+use crate::utils::model_image::Prepared;
 use crate::{
   protocol::{ContentBlock, Tool},
   session::{ToolCall, ToolOutcome},
@@ -8,7 +9,7 @@ use crate::{
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::json;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Default)]
 pub struct ViewImageTool;
@@ -26,7 +27,10 @@ impl ViewImageTool {
       input_schema: json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","description":"Absolute path to a local image file."}}}),
     }
   }
-  async fn read_image(&self, args: Arguments) -> Result<ToolOutcome, String> {
+  async fn read_image(
+    &self,
+    args: Arguments,
+  ) -> Result<(serde_json::Value, Arc<Prepared>), String> {
     if !args.path.is_absolute() {
       return Err("path must be absolute".into());
     }
@@ -40,20 +44,19 @@ impl ViewImageTool {
     }
     let prepared = crate::utils::model_image::prepare_file(&args.path).await?;
     let mime_type = prepared.mime;
-    Ok(ToolOutcome::SuccessWithInput {
-      model_text: Some(String::new()),
-      output: json!({"path":args.path,"mime_type":mime_type,"byte_count":prepared.bytes.len(),"original_byte_count":metadata.len(),"model_image_max_edge":2048}),
-      input: vec![ContentBlock::Image {
-        mime_type: mime_type.into(),
-        data_base64: base64::engine::general_purpose::STANDARD.encode(&prepared.bytes),
-      }],
-    })
+    Ok((
+      json!({"path":args.path,"mime_type":mime_type,"byte_count":prepared.bytes.len(),"original_byte_count":metadata.len(),"model_image_max_edge":2048}),
+      prepared,
+    ))
   }
-}
-impl ToolExecutor for ViewImageTool {
-  async fn execute(&self, call: &ToolCall, control: &ExecutionControl) -> ToolOutcome {
+  /// Session execution stores the already prepared bytes directly; standalone tools inline them.
+  pub(crate) async fn prepare(
+    &self,
+    call: &ToolCall,
+    control: &ExecutionControl,
+  ) -> Result<(serde_json::Value, Arc<Prepared>), ToolOutcome> {
     if control.is_cancelled() {
-      return ToolOutcome::Cancelled;
+      return Err(ToolOutcome::Cancelled);
     }
     let parsed =
       super::arguments::normalize(&call.arguments, &self.get_specification().input_schema)
@@ -61,19 +64,35 @@ impl ToolExecutor for ViewImageTool {
     let args: Arguments = match parsed {
       Ok(args) => args,
       Err(error) => {
-        return ToolOutcome::Failed(super::arguments::error(
+        return Err(ToolOutcome::Failed(super::arguments::error(
           "view_image",
           error,
           r#"{"path":"/absolute/path/image.png"}"#,
-        ));
+        )));
       }
     };
     let path = args.path.clone();
     match control.run_until_cancelled(self.read_image(args)).await {
-      Some(result) => result.unwrap_or_else(|error| {
+      Some(result) => result.map_err(|error| {
         ToolOutcome::Failed(format!("Unable to read image {}: {error}", json!(path)))
       }),
-      None => ToolOutcome::Cancelled,
+      None => Err(ToolOutcome::Cancelled),
+    }
+  }
+}
+
+impl ToolExecutor for ViewImageTool {
+  async fn execute(&self, call: &ToolCall, control: &ExecutionControl) -> ToolOutcome {
+    match self.prepare(call, control).await {
+      Ok((output, prepared)) => ToolOutcome::SuccessWithInput {
+        output,
+        input: vec![ContentBlock::Image {
+          mime_type: prepared.mime.into(),
+          data_base64: base64::engine::general_purpose::STANDARD.encode(&prepared.bytes),
+        }],
+        model_text: Some(String::new()),
+      },
+      Err(outcome) => outcome,
     }
   }
 }

@@ -21,7 +21,6 @@ use crate::{
     web_search::{SearchBackend, SearchService},
   },
 };
-use base64::Engine;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{
@@ -299,52 +298,41 @@ impl SessionTools {
         Err(error) => return ToolOutcome::Failed(error.to_string()),
       }
     }
-    let outcome = ViewImageTool.execute(&call, control).await;
-    let ToolOutcome::SuccessWithInput { mut output, mut input, model_text } = outcome else {
-      return outcome;
+    let (mut output, image) = match ViewImageTool.prepare(&call, control).await {
+      Ok(prepared) => prepared,
+      Err(outcome) => return outcome,
     };
     let Some(slot) = self.slot.upgrade() else {
       return ToolOutcome::Failed("the session is closed".into());
     };
-    for block in &mut input {
-      if let ContentBlock::Image { data_base64, .. } = block {
-        let (directory, data) = (slot.blob_dir.clone(), std::mem::take(data_base64));
-        let decoded = crate::utils::blocking::cpu(move || {
-          base64::engine::general_purpose::STANDARD.decode(data)
-        })
-        .await;
-        let bytes = match decoded {
-          Ok(Ok(bytes)) => bytes,
-          Ok(Err(error)) => return ToolOutcome::Failed(error.to_string()),
-          Err(error) => return ToolOutcome::Failed(error.to_string()),
-        };
-        let publication = publication.clone();
-        let saved = blocking(move || {
-          let _publication = publication;
-          let path =
-            blobs::save_image_bytes(&directory, &bytes).map_err(ApplicationError::internal)?;
-          crate::application::env_aliases::Aliases::open(&directory)?
-            .blob(path.file_name().unwrap().to_str().unwrap())?;
-          Ok((path, bytes.len()))
-        })
-        .await;
-        match saved {
-          Ok((path, byte_count)) => {
-            output["session_path"] = json!(path);
-            let ContentBlock::Image { mime_type, .. } = block else { unreachable!() };
-            *block = ContentBlock::ImageRef {
-              mime_type: mime_type.clone(),
-              blob_id: path.file_name().unwrap().to_string_lossy().into_owned(),
-              byte_count,
-            };
-          }
-          Err(error) => return ToolOutcome::Failed(error.to_string()),
+    let saved = blocking(move || {
+      let _publication = publication;
+      let path = blobs::save_image_bytes(&slot.blob_dir, &image.bytes)
+        .map_err(ApplicationError::internal)?;
+      let blob_id = path.file_name().unwrap().to_string_lossy().into_owned();
+      slot.aliases.blob(&blob_id)?;
+      Ok((
+        path,
+        ContentBlock::ImageRef {
+          mime_type: image.mime.into(),
+          blob_id,
+          byte_count: image.bytes.len(),
+          dimensions: Some(image.output_dimensions),
+        },
+      ))
+    })
+    .await;
+    match saved {
+      Ok((path, block)) => {
+        output["session_path"] = json!(path);
+        ToolOutcome::SuccessWithInput {
+          output,
+          input: vec![block],
+          model_text: Some(String::new()),
         }
       }
+      Err(error) => ToolOutcome::Failed(error.to_string()),
     }
-    input
-      .retain(|block| matches!(block, ContentBlock::Image { .. } | ContentBlock::ImageRef { .. }));
-    ToolOutcome::SuccessWithInput { output, input, model_text }
   }
 }
 /// Searches with the application's search providers as they stand at the moment of the search.

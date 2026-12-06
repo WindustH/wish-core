@@ -80,7 +80,7 @@ pub(super) async fn project_images(
         None
       };
       let (path, image) = match block {
-        ContentBlock::ImageRef { blob_id, byte_count, mime_type } => {
+        ContentBlock::ImageRef { blob_id, byte_count, mime_type, dimensions } => {
           if !blobs::is_blob_id(&blob_id) {
             return Err(Error::Build("invalid stored image reference".into()));
           }
@@ -115,7 +115,7 @@ pub(super) async fn project_images(
                 .map_err(|e| Error::Build(e.to_string()))??,
               )
             } else {
-              Some(ContentBlock::ImageRef { blob_id, byte_count, mime_type })
+              Some(ContentBlock::ImageRef { blob_id, byte_count, mime_type, dimensions })
             }
           };
           (path, image)
@@ -146,6 +146,7 @@ pub(super) async fn project_images(
                     mime_type: prepared.mime.into(),
                     blob_id: id.clone(),
                     byte_count: bytes.len(),
+                    dimensions: Some(prepared.dimensions), // this reference names the original bytes
                   }
                 });
               }
@@ -232,6 +233,7 @@ pub async fn retain_input(blob_dir: &Path, message: &mut Message) -> Result<(), 
           mime_type: prepared.mime.into(),
           blob_id: blobs::blob_id(&prepared.bytes),
           byte_count: prepared.bytes.len(),
+          dimensions: Some(prepared.output_dimensions),
         })
       })
       .await
@@ -273,10 +275,14 @@ pub(super) fn project_message_image_references(message: &mut Value) {
     };
     for block in blocks {
       if let Some(image) = block.get("ImageRef") {
-        *block = serde_json::json!({"Image": {
+        let mut projected = serde_json::json!({"Image": {
           "mime_type": image["mime_type"], "image_blob_id": image["blob_id"],
           "byte_count": image["byte_count"], "data_base64": "[image bytes represented by blob reference]"
         }});
+        if let Some(size) = image.get("dimensions") {
+          projected["Image"]["dimensions"] = size.clone();
+        }
+        *block = projected;
         continue;
       }
       let Some(image) = block.get_mut("Image").and_then(Value::as_object_mut) else { continue };

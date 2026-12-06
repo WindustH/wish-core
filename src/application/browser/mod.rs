@@ -357,14 +357,14 @@ pub(crate) async fn execute(
       return Ok(ToolOutcome::Unknown("Browser action timed out. Observe before retrying.".into()));
     }
   };
-  let (name, bytes, image_mime) = match out {
+  let (name, bytes, image_info) = match out {
     Output::Image(bytes) => {
       let image =
         crate::utils::model_image::process(move || crate::utils::model_image::prepare(&bytes))
           .await
           .map_err(Error::invalid)?;
       let name = if image.mime == "image/jpeg" { "browser.jpg" } else { "browser.png" };
-      (name, image.bytes.clone(), Some(image.mime))
+      (name, image.bytes.clone(), Some((image.mime, image.output_dimensions)))
     }
     Output::Json(value) => {
       let bytes = serde_json::to_vec(&value).map_err(Error::internal)?;
@@ -386,13 +386,14 @@ pub(crate) async fn execute(
   )
   .await?;
   let output = json!({"blob":blob.id,"name":name,"bytes":blob.byte_count,"path":blob.path});
-  Ok(if let Some(mime) = image_mime {
+  Ok(if let Some((mime, dimensions)) = image_info {
     ToolOutcome::SuccessWithInput {
       output,
       input: vec![ContentBlock::ImageRef {
         mime_type: mime.into(),
         blob_id: blob.id,
         byte_count: blob.byte_count,
+        dimensions: Some(dimensions),
       }],
       model_text: None,
     }
