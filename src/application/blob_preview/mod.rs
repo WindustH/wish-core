@@ -10,10 +10,29 @@ use tokio::{
 };
 const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const CACHE_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-type Entries = VecDeque<(String, bytes::Bytes, std::time::Instant)>;
+#[derive(Clone)]
+enum CachedPreview {
+  Image(image::Preview),
+  Binary(bytes::Bytes),
+}
+impl CachedPreview {
+  fn len(&self) -> usize {
+    match self {
+      Self::Image(preview) => preview.bytes.len(),
+      Self::Binary(bytes) => bytes.len(),
+    }
+  }
+}
+type Entries = VecDeque<(String, CachedPreview, std::time::Instant)>;
 static CACHE: LazyLock<Mutex<Entries>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
 static WORKERS: Semaphore = Semaphore::const_new(2);
 pub(super) async fn cached(key: &str) -> Option<bytes::Bytes> {
+  match cached_preview(key).await? {
+    CachedPreview::Binary(bytes) => Some(bytes),
+    CachedPreview::Image(_) => None,
+  }
+}
+async fn cached_preview(key: &str) -> Option<CachedPreview> {
   let mut cache = CACHE.lock().await;
   let position = cache.iter().position(|(id, _, _)| id == key)?;
   let mut entry = cache.remove(position)?;
@@ -33,15 +52,18 @@ pub struct Preview {
 }
 pub(super) async fn remember(key: String, bytes: Vec<u8>) -> bytes::Bytes {
   let bytes = bytes::Bytes::from(bytes);
+  remember_preview(key, CachedPreview::Binary(bytes.clone())).await;
+  bytes
+}
+async fn remember_preview(key: String, data: CachedPreview) {
   let mut cache = CACHE.lock().await;
   cache.retain(|(existing, _, _)| existing != &key);
-  cache.push_back((key, bytes.clone(), std::time::Instant::now()));
+  cache.push_back((key, data, std::time::Instant::now()));
   while cache.len() > 128
-    || cache.iter().map(|(_, bytes, _)| bytes.len()).sum::<usize>() > MAX_CACHE_BYTES
+    || cache.iter().map(|(_, preview, _)| preview.len()).sum::<usize>() > MAX_CACHE_BYTES
   {
     cache.pop_front();
   }
-  bytes
 }
 pub(super) async fn execute(
   mut command: tokio::process::Command,

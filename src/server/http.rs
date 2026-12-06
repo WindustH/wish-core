@@ -310,6 +310,12 @@ async fn cross_origin(State(app): State<Arc<App>>, request: Request, next: Next)
       headers.insert("access-control-allow-private-network", HeaderValue::from_static("true"));
     }
   }
+  if headers.contains_key(image_preview::WIDTH) {
+    headers.append(
+      header::ACCESS_CONTROL_EXPOSE_HEADERS,
+      HeaderValue::from_static(image_preview::EXPOSED_HEADERS),
+    );
+  }
   response
 }
 const GZIP_MIN_BYTES: usize = 1024;

@@ -1,5 +1,6 @@
 //! Private subprocess entry point. Rust codecs run outside the server's allocator/runtime;
 //! the parent owns concurrency, output limits, cancellation and a hard wall-clock timeout.
+use super::image::Dimensions;
 use image::{ImageDecoder, ImageEncoder};
 use lopdf::{Document, Object, dictionary};
 use std::{
@@ -82,6 +83,7 @@ fn image(path: &Path, width: u32, out: &mut impl Write) -> Result<()> {
   let orientation = decoder.orientation()?;
   let mut image = image::DynamicImage::from_decoder(decoder)?;
   image.apply_orientation(orientation);
+  Dimensions { width: image.width(), height: image.height() }.write(out)?;
   let image =
     if image.width().max(image.height()) > width { image.thumbnail(width, width) } else { image };
   let image = image.to_rgba8();
