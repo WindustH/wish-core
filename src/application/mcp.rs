@@ -31,6 +31,8 @@ use std::{
   },
   time::{Duration, Instant},
 };
+use tokio::runtime::Handle;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
 /// Headers a server's configuration may not set: the transport sends them itself.
 const RESERVED_HEADERS: &[&str] =
@@ -181,6 +183,7 @@ impl McpConfig {
 /// Why an MCP request could not be served.
 #[derive(Debug)]
 pub enum McpFailure {
+  ShuttingDown,
   /// No such server or tool, or the server is switched off.
   NotFound,
   /// The server could not be started or reached.
@@ -203,6 +206,7 @@ impl McpFailure {
   fn public(&self) -> ApplicationError {
     use crate::application::error::ErrorKind;
     let (category, kind, code, message) = match self {
+      Self::ShuttingDown => return ApplicationError::shutting_down(),
       Self::NotFound => {
         (ErrorKind::NotFound, "not_found", "mcp.not_found", "MCP server or tool not found")
       }
@@ -259,9 +263,48 @@ struct InstanceKey {
 struct Instance {
   endpoint: Endpoint,
   cwd: PathBuf,
-  connection: tokio::sync::OnceCell<Connection>,
+  connection: tokio::sync::OnceCell<TrackedConnection>,
   last_used: Mutex<Instant>,
   active: AtomicUsize,
+  // Also counts an instance whose handshake hasn't produced a connection yet.
+  _lifetime: TaskTrackerToken,
+}
+impl Instance {
+  fn connection(&self) -> Option<&Connection> {
+    self.connection.get().map(TrackedConnection::get)
+  }
+}
+
+/// Own the connection as soon as the handshake finishes, even if discovery is cancelled
+/// before the connection is published. Without this, rmcp closes in the background but
+/// shutdown cannot wait for it.
+struct TrackedConnection {
+  connection: Option<Connection>,
+  lifetime: TaskTrackerToken,
+  runtime: Handle,
+}
+impl TrackedConnection {
+  fn new(connection: Connection, lifetime: TaskTrackerToken) -> Self {
+    Self { connection: Some(connection), lifetime, runtime: Handle::current() }
+  }
+  fn get(&self) -> &Connection {
+    self.connection.as_ref().unwrap()
+  }
+  fn start_close(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+    let connection = self.connection.take()?;
+    Some(self.lifetime.task_tracker().spawn_on(connection.close(), &self.runtime))
+  }
+  async fn close(mut self) {
+    if let Some(task) = self.start_close() {
+      let _ = task.await;
+    }
+  }
+}
+impl Drop for TrackedConnection {
+  fn drop(&mut self) {
+    // Register explicit close before releasing the token, even when cancelled.
+    drop(self.start_close());
+  }
 }
 
 /// What is known of a server's tools, kept across its instances: the same configuration offers the
@@ -275,7 +318,8 @@ struct ServerCatalog {
 }
 
 pub struct McpHub {
-  closing: tokio_util::task::TaskTracker,
+  /// Tracks admitted instances, settings checks and explicit transport closes.
+  closing: TaskTracker,
   settings: RwLock<Settings>,
   instances: Mutex<HashMap<InstanceKey, Arc<Instance>>>,
   catalogs: Arc<Mutex<HashMap<String, ServerCatalog>>>,
@@ -284,7 +328,7 @@ pub struct McpHub {
 impl McpHub {
   pub fn new(config: McpConfig, proxy: ProxyConfig, default_cwd: PathBuf) -> Self {
     Self {
-      closing: tokio_util::task::TaskTracker::new(),
+      closing: TaskTracker::new(),
       settings: RwLock::new(Settings { config, proxy, default_cwd }),
       instances: Mutex::new(HashMap::new()),
       catalogs: Arc::new(Mutex::new(HashMap::new())),
@@ -348,37 +392,41 @@ impl McpHub {
       .ok_or(McpFailure::NotFound)
   }
 
-  /// The instance a caller uses for a server, created when it has none yet. A closed one is replaced.
+  /// Lease a current instance before releasing the registry lock, so the reaper cannot
+  /// retire it between lookup and use. A closed connection is replaced.
   fn get_instance(
     &self,
     id: &str,
-    server: &McpServerConfig,
     caller: &Caller,
     providers: &Providers,
-  ) -> Result<Arc<Instance>, McpFailure> {
+  ) -> Result<(Busy, Duration), McpFailure> {
+    let mut instances = self.instances.lock().unwrap();
+    if self.closing.is_closed() {
+      return Err(McpFailure::ShuttingDown);
+    }
+    let server = self.find_server(id)?;
+    let timeout = Duration::from_secs(server.timeout);
     let key = InstanceKey {
       server: id.to_owned(),
       session: (server.scope == McpScope::Session).then(|| caller.session.clone()),
     };
-    let mut instances = self.instances.lock().unwrap();
     if let Some(instance) = instances.get(&key)
-      && !instance.connection.get().is_some_and(Connection::is_closed)
+      && !instance.connection().is_some_and(Connection::is_closed)
     {
-      return Ok(instance.clone());
+      return Ok((Busy::new(instance.clone()), timeout));
     }
-    let cwd = self.start_directory(server, Some(caller));
-    let endpoint = self.resolve(server, &cwd, providers)?;
+    let cwd = self.start_directory(&server, Some(caller));
+    let endpoint = self.resolve(&server, &cwd, providers)?;
     let instance = Arc::new(Instance {
       endpoint,
       cwd,
       connection: tokio::sync::OnceCell::new(),
       last_used: Mutex::new(Instant::now()),
       active: AtomicUsize::new(0),
+      _lifetime: self.closing.token(),
     });
-    if let Some(previous) = instances.insert(key, instance.clone()) {
-      self.close_later(previous);
-    }
-    Ok(instance)
+    instances.insert(key, instance.clone());
+    Ok((Busy::new(instance), timeout))
   }
 
   /// The instance's connection, opened on first use. Opening lists the tools into the catalog.
@@ -402,10 +450,11 @@ impl McpHub {
           }
         };
         let connection = Connection::open(&instance.endpoint, stale).await?;
-        let tools = connection.list_tools().await;
+        let connection = TrackedConnection::new(connection, self.closing.token());
+        let tools = connection.get().list_tools().await;
         let mut catalogs = catalogs.lock().unwrap();
         let catalog = catalogs.entry(id.to_owned()).or_default();
-        catalog.server = connection.describe_server();
+        catalog.server = connection.get().describe_server();
         catalog.checked_at = Some(crate::utils::time::Timestamp::now().0);
         match tools {
           Ok(tools) => {
@@ -418,7 +467,7 @@ impl McpHub {
       })
       .await;
     match result {
-      Ok(connection) => Ok(connection),
+      Ok(connection) => Ok(connection.get()),
       Err(error) => {
         let mut catalogs = self.catalogs.lock().unwrap();
         let catalog = catalogs.entry(id.to_owned()).or_default();
@@ -439,11 +488,11 @@ impl McpHub {
   ) -> Result<Vec<Value>, McpFailure> {
     let cached = || self.catalogs.lock().unwrap().get(id).and_then(|c| c.tools.clone());
     if let Some(tools) = cached() {
+      self.find_server(id)?;
       return Ok(tools);
     }
-    let server = self.find_server(id)?;
-    let instance = self.get_instance(id, &server, caller, providers)?;
-    let connection = self.connect(id, &instance).await?;
+    let (busy, _) = self.get_instance(id, caller, providers)?;
+    let connection = self.connect(id, &busy.0).await?;
     if let Some(tools) = cached() {
       return Ok(tools);
     }
@@ -496,7 +545,6 @@ impl McpHub {
     caller: &Caller,
     providers: &Providers,
   ) -> Result<Value, McpFailure> {
-    self.find_server(id)?;
     self
       .get_tools(id, caller, providers)
       .await?
@@ -514,12 +562,9 @@ impl McpHub {
     caller: &Caller,
     providers: &Providers,
   ) -> Result<Value, McpFailure> {
-    let server = self.find_server(id)?;
-    let instance = self.get_instance(id, &server, caller, providers)?;
-    let connection = self.connect(id, &instance).await?;
-    instance.active.fetch_add(1, Ordering::AcqRel);
-    let _busy = Busy(&instance);
-    Ok(connection.call_tool(tool, arguments, Duration::from_secs(server.timeout)).await?)
+    let (busy, timeout) = self.get_instance(id, caller, providers)?;
+    let connection = self.connect(id, &busy.0).await?;
+    Ok(connection.call_tool(tool, arguments, timeout).await?)
   }
 
   /// Opens a connection of its own to a server, reads its tools into the catalog and closes it: the
@@ -529,6 +574,13 @@ impl McpHub {
       self.settings.read().unwrap().config.servers.get(id).cloned().ok_or(McpFailure::NotFound)?;
     let cwd = self.start_directory(&server, None);
     let endpoint = self.resolve(&server, &cwd, providers)?;
+    let lifetime = {
+      let _instances = self.instances.lock().unwrap();
+      if self.closing.is_closed() {
+        return Err(McpFailure::ShuttingDown);
+      }
+      self.closing.token()
+    };
     let opened = Connection::open(&endpoint, || {}).await;
     let mut catalog = ServerCatalog {
       checked_at: Some(crate::utils::time::Timestamp::now().0),
@@ -536,9 +588,10 @@ impl McpHub {
     };
     let result = match opened {
       Ok(connection) => {
-        catalog.server = connection.describe_server();
-        let tools = connection.list_tools().await;
-        let stderr = connection.get_stderr();
+        let connection = TrackedConnection::new(connection, lifetime);
+        catalog.server = connection.get().describe_server();
+        let tools = connection.get().list_tools().await;
+        let stderr = connection.get().get_stderr();
         connection.close().await;
         match tools {
           Ok(tools) => {
@@ -581,13 +634,13 @@ impl McpHub {
         let live: Vec<_> = instances
           .iter()
           .filter(|(server, instance)| {
-            server == id && instance.connection.get().is_some_and(|c| !c.is_closed())
+            server == id && instance.connection().is_some_and(|c| !c.is_closed())
           })
           .map(|(_, instance)| instance.clone())
           .collect();
         let stderr = live
           .iter()
-          .filter_map(|i| i.connection.get())
+          .filter_map(|i| i.connection())
           .map(Connection::get_stderr)
           .find(|s| !s.is_empty());
         let (error, code, details) = Diagnostic::parts(catalog.error.as_ref());
@@ -615,6 +668,8 @@ impl McpHub {
     default_cwd: PathBuf,
     providers: &Providers,
   ) {
+    // Publish new settings and retire old instances in the same admission order as lookup.
+    let mut instances = self.instances.lock().unwrap();
     let previous = {
       let mut settings = self.settings.write().unwrap();
       let previous = std::mem::replace(&mut settings.config, config);
@@ -629,84 +684,58 @@ impl McpHub {
         current.servers.get(id) == previous.servers.get(id) && current.servers.contains_key(id)
       });
     }
-    let mut closing = Vec::new();
-    self.instances.lock().unwrap().retain(|key, instance| {
-      let keep =
-        current.servers.get(&key.server).filter(|server| server.enabled).is_some_and(|server| {
-          previous.servers.get(&key.server) == Some(server)
-            && self.resolve(server, &instance.cwd, providers).is_ok_and(|e| e == instance.endpoint)
-        });
-      if !keep {
-        closing.push(instance.clone());
-      }
-      keep
+    instances.retain(|key, instance| {
+      current.servers.get(&key.server).filter(|server| server.enabled).is_some_and(|server| {
+        previous.servers.get(&key.server) == Some(server)
+          && self.resolve(server, &instance.cwd, providers).is_ok_and(|e| e == instance.endpoint)
+      })
     });
-    closing.into_iter().for_each(|instance| self.close_later(instance));
   }
 
   /// Closes instances nobody has called for their server's idle time, and ones already closed.
   pub fn reap(&self) {
-    let timeouts: HashMap<String, u64> = {
-      let settings = self.settings.read().unwrap();
-      settings.config.servers.iter().map(|(id, s)| (id.clone(), s.idle_timeout)).collect()
-    };
-    let mut closing = Vec::new();
-    self.instances.lock().unwrap().retain(|key, instance| {
-      let closed = instance.connection.get().is_some_and(Connection::is_closed);
-      let idle = timeouts.get(&key.server).copied().unwrap_or(0);
+    let mut instances = self.instances.lock().unwrap();
+    let settings = self.settings.read().unwrap();
+    instances.retain(|key, instance| {
+      let closed = instance.connection().is_some_and(Connection::is_closed);
+      let idle = settings.config.servers.get(&key.server).map_or(0, |s| s.idle_timeout);
       let expired = idle > 0
         && instance.active.load(Ordering::Acquire) == 0
         && instance.last_used.lock().unwrap().elapsed() >= Duration::from_secs(idle);
-      if closed || expired {
-        closing.push(instance.clone());
-      }
       !(closed || expired)
     });
-    closing.into_iter().for_each(|instance| self.close_later(instance));
   }
 
-  /// Closes a session's own instances, when it is deleted or switches MCP off.
+  /// Retires a session's own instances when it is deleted or switches MCP off.
+  /// Already-admitted calls keep their leases until they finish.
   pub fn close_session(&self, session: &str) {
-    let mut closing = Vec::new();
-    self.instances.lock().unwrap().retain(|key, instance| {
-      let mine = key.session.as_deref() == Some(session);
-      if mine {
-        closing.push(instance.clone());
-      }
-      !mine
-    });
-    closing.into_iter().for_each(|instance| self.close_later(instance));
+    self.instances.lock().unwrap().retain(|key, _| key.session.as_deref() != Some(session));
   }
 
-  fn close_later(&self, instance: Arc<Instance>) {
-    self.closing.spawn(close(instance));
-  }
-
-  /// Closes every instance and waits for them to go.
+  /// Stop admitting instances and wait for all leases and transport closes, including
+  /// instances already removed by an earlier reap or settings change.
   pub async fn close_all(&self) {
-    let instances: Vec<_> = self.instances.lock().unwrap().drain().map(|(_, i)| i).collect();
-    for instance in instances {
-      self.close_later(instance);
+    {
+      let mut instances = self.instances.lock().unwrap();
+      self.closing.close();
+      instances.clear();
     }
-    self.closing.close();
     self.closing.wait().await;
   }
 }
 
-/// Marks an instance in use for as long as a call through it runs.
-struct Busy<'a>(&'a Instance);
-impl Drop for Busy<'_> {
-  fn drop(&mut self) {
-    *self.0.last_used.lock().unwrap() = Instant::now();
-    self.0.active.fetch_sub(1, Ordering::AcqRel);
+/// Holds a live instance through handshake, discovery, and the request that needs it.
+struct Busy(Arc<Instance>);
+impl Busy {
+  fn new(instance: Arc<Instance>) -> Self {
+    instance.active.fetch_add(1, Ordering::AcqRel);
+    Self(instance)
   }
 }
-
-async fn close(instance: Arc<Instance>) {
-  // A call still running holds its own reference; the connection goes when the last one does.
-  if let Ok(instance) = Arc::try_unwrap(instance)
-    && let Some(connection) = instance.connection.into_inner()
-  {
-    connection.close().await;
+impl Drop for Busy {
+  fn drop(&mut self) {
+    let mut last_used = self.0.last_used.lock().unwrap();
+    *last_used = Instant::now();
+    self.0.active.fetch_sub(1, Ordering::AcqRel);
   }
 }

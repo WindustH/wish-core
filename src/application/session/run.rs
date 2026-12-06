@@ -226,10 +226,20 @@ impl SessionSlot {
     let (slot, app) = (self.clone(), app.clone());
     let tasks = app.lifecycle.tasks.clone();
     tasks.spawn(async move {
-      let mut session = slot.session.clone().lock_owned().await;
-      if matches!(scheduled, Scheduled::Deferred(_)) {
-        deferred_test_gate("before_claim").await;
-      }
+      // Nothing has been claimed yet. Don't keep shutdown waiting for this owner
+      // when the scheduler cannot begin an operation any more.
+      let waiting = async {
+        let session = slot.session.clone().lock_owned().await;
+        if matches!(scheduled, Scheduled::Deferred(_)) {
+          deferred_test_gate("before_claim").await;
+        }
+        session
+      };
+      let mut session = tokio::select! {
+        biased;
+        _ = app.lifecycle.stop.cancelled() => return,
+        session = waiting => session,
+      };
       let begun = app.lifecycle.while_open(|| -> Result<_, ApplicationError> {
         let mut delivery = slot.delivery.lock().unwrap();
         if epoch != slot.get_schedule_epoch() {

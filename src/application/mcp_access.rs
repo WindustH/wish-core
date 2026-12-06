@@ -22,6 +22,7 @@ async fn authenticate_bridge_caller(
   id: &str,
   token: Option<&str>,
 ) -> Result<AdmittedCaller, ApplicationError> {
+  app.lifecycle.require_open()?;
   let slot = bridge::authenticate_session(app, id, token).await?;
   // Said to the model through the command's output, so it knows why and who can change it.
   let descriptor = slot.get_descriptor();
@@ -48,7 +49,8 @@ pub async fn servers(
   token: Option<&str>,
 ) -> Result<Value, ApplicationError> {
   let admitted = authenticate_bridge_caller(&app, &id, token).await?;
-  Ok(json!(app.mcp.list(&admitted.caller, &admitted.providers, query.server.as_deref()).await?))
+  let list = app.mcp.list(&admitted.caller, &admitted.providers, query.server.as_deref());
+  Ok(json!(app.lifecycle.until_shutdown(list).await??))
 }
 
 #[derive(Deserialize)]
@@ -63,12 +65,9 @@ pub async fn tool(
   token: Option<&str>,
 ) -> Result<Value, ApplicationError> {
   let admitted = authenticate_bridge_caller(&app, &id, token).await?;
-  Ok(
-    app
-      .mcp
-      .describe_tool(&query.server, &query.name, &admitted.caller, &admitted.providers)
-      .await?,
-  )
+  let tool =
+    app.mcp.describe_tool(&query.server, &query.name, &admitted.caller, &admitted.providers);
+  Ok(app.lifecycle.until_shutdown(tool).await??)
 }
 
 #[derive(Deserialize)]
@@ -88,7 +87,6 @@ pub async fn call(
   token: Option<&str>,
   input: CallInput,
 ) -> Result<Value, ApplicationError> {
-  app.lifecycle.require_open()?;
   let admitted = authenticate_bridge_caller(&app, &id, token).await?;
   let call = app.mcp.call(
     &input.server,

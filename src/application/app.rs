@@ -642,16 +642,32 @@ impl App {
     self.lifecycle.tasks.close();
     self.lifecycle.tasks.wait().await;
     self.mcp.close_all().await;
+    // A supervisor can report an unknown task outcome even after stopping its other
+    // processes. Still stop the other sessions and explicitly checkpoint/close storage.
+    let mut shell_error = None;
     for slot in slots {
-      if let Some(shell) = slot.tools.tasks() {
-        shell.shutdown().await.map_err(ApplicationError::internal)?;
+      if let Some(shell) = slot.tools.tasks()
+        && let Err(error) = shell.shutdown().await
+      {
+        if shell_error.is_none() {
+          shell_error = Some(ApplicationError::internal(error));
+        } else {
+          eprintln!("shutting down shell for {}: {error}", slot.get_descriptor().id);
+        }
       }
     }
     let storage = self.storage.clone();
-    blocking(move || {
+    let storage_result = blocking(move || {
       storage.shutdown()?;
       Ok(())
     })
-    .await
+    .await;
+    if let Some(error) = shell_error {
+      if let Err(storage_error) = storage_result {
+        eprintln!("shutting down storage: {storage_error}");
+      }
+      return Err(error);
+    }
+    storage_result
   }
 }
