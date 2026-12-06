@@ -275,11 +275,13 @@ fn restore(config: &mut Value, stored: &Value) -> Result<(), ApplicationError> {
   Ok(())
 }
 
-/// The items a group of secrets sits in, by key.
+/// The items a group of secrets sits in, by key. A missing or non-object path is skipped: the
+/// traversal reads the document, and neither inserts missing keys nor panics on a scalar.
 fn items<'a>(config: &'a mut Value, secrets: &Secrets) -> Vec<(String, &'a mut Value)> {
   let mut value = config;
   for name in secrets.items {
-    value = &mut value[name];
+    let Some(next) = value.get_mut(*name) else { return Vec::new() };
+    value = next;
   }
   if !secrets.each {
     return vec![(String::new(), value)];
