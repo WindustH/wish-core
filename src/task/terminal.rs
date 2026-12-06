@@ -570,8 +570,12 @@ impl Terminal {
     if !self.running() {
       return;
     }
+    // PID 0 would signal this server's own group, PID 1 every process it may signal, and a PID
+    // outside pid_t an unrelated process. None can be the terminal's child.
+    #[cfg(unix)]
+    let pid = self.pid.filter(|pid| (2..=i32::MAX as u32).contains(pid));
     #[cfg(target_os = "linux")]
-    if let Some(pid) = self.pid {
+    if let Some(pid) = pid {
       kill_session_jobs(pid);
     }
     // Interactive shells give foreground jobs their own process group. Signal that group
@@ -583,7 +587,7 @@ impl Terminal {
       }
     }
     #[cfg(unix)]
-    if let Some(pid) = self.pid {
+    if let Some(pid) = pid {
       unsafe {
         libc::kill(-(pid as i32), libc::SIGKILL);
         libc::kill(pid as i32, libc::SIGKILL);
@@ -611,6 +615,10 @@ impl Drop for Terminal {
 // session ID remains reserved while those jobs exist, even after its leader exits.
 #[cfg(target_os = "linux")]
 fn kill_session_jobs(session: u32) {
+  // Session 0 is the caller's own and session 1 belongs to init; neither can be this terminal's.
+  if !(2..=i32::MAX as u32).contains(&session) {
+    return;
+  }
   let Ok(entries) = std::fs::read_dir("/proc") else { return };
   for entry in entries.flatten() {
     let Some(pid) =

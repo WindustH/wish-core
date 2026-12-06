@@ -10,6 +10,12 @@ impl ProcessTree {
     Ok(Self { pid: child.id().ok_or_else(super::missing_process)?, armed: true })
   }
   pub fn signal(&self, force: bool) -> io::Result<()> {
+    // A group is addressed by a negated PID. PID 0 would signal the caller's own group and PID 1
+    // every process the caller may signal; neither can be a child this tree owns. A PID outside
+    // pid_t would wrap to an unrelated target.
+    if !(2..=i32::MAX as u32).contains(&self.pid) {
+      return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid child process id"));
+    }
     // SAFETY: the child was launched with process_group(0); a negative PID addresses that group.
     let result =
       unsafe { libc::kill(-(self.pid as i32), if force { libc::SIGKILL } else { libc::SIGTERM }) };
