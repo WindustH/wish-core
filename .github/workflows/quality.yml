@@ -20,7 +20,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: 0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: wish-core
       - uses: dtolnay/rust-toolchain@stable
@@ -38,13 +38,13 @@ jobs:
       - name: Build
         working-directory: wish-core
         run: cargo build --locked
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: ${{ inputs.test_repository != '' || vars.WISH_TEST_REPOSITORY != '' }}
         with:
           repository: ${{ inputs.test_repository || vars.WISH_TEST_REPOSITORY }}
           ref: ${{ inputs.test_ref || vars.WISH_TEST_REF || 'main' }}
           path: wish-test
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Local media fixture dependencies
