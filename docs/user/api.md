@@ -304,7 +304,7 @@ replayed on startup without an archive. That is not a failed deletion to retry.
 
 - `GET /api/v1/sessions/{id}/history?limit=40&order=desc&before=&after=&include_outcomes=false` returns timeline items and a `next` cursor (`after_sequence`).
 - `GET /api/v1/sessions/{id}/generations/{g}/structure` accepts `order=asc` (default) or `order=desc`. Start with `start=0` and pass each returned `next` as `start` with the same order and filters. The `positions` always refer to the original context order.
-- `POST /api/v1/sessions/{id}/history/query` filters chronologically by `kind` (`message` | `event`), `message_types`, `event_types`, `origins`, `generation`, `model_call_id`, `tool_name`, `since`/`until`, and JSON path `metadata` predicates (`{"operation": "equals"|"exists", "path": "$.key", "value"}`).
+- `POST /api/v1/sessions/{id}/history/query` filters chronologically by `kind` (`message` | `event`), `message_types`, `event_types`, `origins`, `generation`, `model_call_id`, `tool_name`, `since`/`until`, and JSON path `metadata` predicates (`{"operation": "equals"|"exists", "path": "$.key", "value"}`). Each query accepts at most 128 choices across `message_types`, `event_types`, and `origins`, plus 16 metadata predicates. Event and tool names are limited to 256 UTF-8 bytes, metadata paths to 512 bytes (no NUL), and scalar string values to 4096 bytes.
 - `POST /api/v1/sessions/{id}/history/search` takes `{"query": {"text": "...", "mode": "terms"|"substring", "limit": 20}, "filter": {...}}`.
 - `POST /api/v1/sessions/{id}/tasks` runs task management actions (`{"action": "list"}`, `show`, `background`, `remove`, or `execute` with `start`/`poll`/`write`/`kill`).
 

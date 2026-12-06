@@ -30,9 +30,6 @@ pub(crate) struct IndexHit {
   pub event_type: Option<String>,
   pub tool_name: Option<String>,
 }
-fn quote_literal(text: &str) -> String {
-  format!("'{}'", text.replace('\'', "''"))
-}
 fn integer(value: u64) -> Result<Value, StorageError> {
   Ok(Value::Integer(super::to_integer(value)?))
 }
@@ -117,12 +114,16 @@ fn push_filters(
   for condition in filter.metadata {
     match condition {
       MetadataCondition::Exists { path } => {
-        predicates.push(format!("json_type(h.metadata,{}) IS NOT NULL", quote_literal(&path)))
+        predicates.push("json_type(h.metadata,?) IS NOT NULL".into());
+        values.push(Value::Text(path));
       }
       MetadataCondition::Equals { path, value } => {
-        let path = quote_literal(&path);
-        predicates.push(format!("json_extract(h.metadata,{path}) IS json_extract(?,'$') AND json_type(h.metadata,{path})=json_type(?,'$')"));
-        values.extend([Value::Text(value.clone()), Value::Text(value)]);
+        // Reuse numbered bindings to compare both the value and its JSON type. The
+        // path is data too; only placeholder numbers are interpolated into SQL.
+        let path_param = values.len() + 1;
+        let value_param = path_param + 1;
+        predicates.push(format!("json_extract(h.metadata,?{path_param}) IS json_extract(?{value_param},'$') AND json_type(h.metadata,?{path_param})=json_type(?{value_param},'$')"));
+        values.extend([Value::Text(path), Value::Text(value)]);
       }
     }
   }

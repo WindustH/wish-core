@@ -235,13 +235,34 @@ fn validate_limit(limit: usize) -> Result<(), SessionError> {
   }
   Ok(())
 }
+const MAX_FILTER_CHOICES: usize = 128;
+const MAX_METADATA_PREDICATES: usize = 16;
+const MAX_NAME_BYTES: usize = 256;
+const MAX_PATH_BYTES: usize = 512;
+const MAX_VALUE_BYTES: usize = 4096;
+
 fn validate_path(path: &str) -> Result<(), SessionError> {
+  if path.len() > MAX_PATH_BYTES || path.contains('\0') {
+    return Err(SessionError::InvalidHistoryQuery(
+      "metadata path exceeds 512 bytes or contains NUL".into(),
+    ));
+  }
   if !path.starts_with('$') {
     return Err(SessionError::InvalidHistoryQuery("metadata path must start with $".into()));
   }
   Ok(())
 }
 fn convert_filter(filter: HistoryFilter) -> Result<IndexFilter, SessionError> {
+  // All callers (HTTP and history tools) go through here before occupying the storage worker.
+  if filter.message_types.len() + filter.event_types.len() + filter.origins.len()
+    > MAX_FILTER_CHOICES
+    || filter.metadata.len() > MAX_METADATA_PREDICATES
+  {
+    return Err(SessionError::InvalidHistoryQuery("too many history filter conditions".into()));
+  }
+  if filter.event_types.iter().chain(&filter.tool_name).any(|name| name.len() > MAX_NAME_BYTES) {
+    return Err(SessionError::InvalidHistoryQuery("history filter name exceeds 256 bytes".into()));
+  }
   if filter.since.zip(filter.until).is_some_and(|(start, end)| start > end) {
     return Err(SessionError::InvalidHistoryQuery("since is later than until".into()));
   }
@@ -257,6 +278,11 @@ fn convert_filter(filter: HistoryFilter) -> Result<IndexFilter, SessionError> {
         if value.is_array() || value.is_object() {
           return Err(SessionError::InvalidHistoryQuery(
             "metadata equality requires a scalar JSON value".into(),
+          ));
+        }
+        if value.as_str().is_some_and(|s| s.len() > MAX_VALUE_BYTES) {
+          return Err(SessionError::InvalidHistoryQuery(
+            "metadata string exceeds 4096 bytes".into(),
           ));
         }
         MetadataCondition::Equals { path, value: value.to_string() }
