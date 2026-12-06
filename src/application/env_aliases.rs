@@ -502,17 +502,28 @@ pub async fn shorten_outcome(
   let aliases = aliases.clone();
   let management = management.clone();
   let result = blocking(move || {
-    match &mut outcome {
+    let discovered = match &outcome {
       ToolOutcome::Report { text, output, .. } => {
         let mut texts = vec![text.as_str()];
         strings(output, &mut texts);
-        aliases.discover_texts(texts, &management)?;
-        *text = aliases.shorten(text);
+        aliases.discover_texts(texts, &management)
       }
       ToolOutcome::Success(output) | ToolOutcome::SuccessWithMetadata { output, .. } => {
         let mut texts = Vec::new();
         strings(output, &mut texts);
-        aliases.discover_texts(texts, &management)?;
+        aliases.discover_texts(texts, &management)
+      }
+      ToolOutcome::Failed(text) | ToolOutcome::Unknown(text) => aliases.discover(text, &management),
+      _ => Ok(()),
+    };
+    // The tool has already settled. Registering the identifiers its output names is bookkeeping:
+    // when that fails, the result stays what the tool produced, not a failure the model acts on.
+    if let Err(error) = discovered {
+      eprintln!("session alias discovery: {error}");
+    }
+    match &mut outcome {
+      ToolOutcome::Report { text, .. } => *text = aliases.shorten(text),
+      ToolOutcome::Success(output) | ToolOutcome::SuccessWithMetadata { output, .. } => {
         let mut model_output = output.clone();
         aliases.shorten_value(&mut model_output);
         if model_output != *output {
@@ -528,10 +539,7 @@ pub async fn shorten_outcome(
           *model_text = Some(projected.to_string());
         }
       }
-      ToolOutcome::Failed(text) | ToolOutcome::Unknown(text) => {
-        aliases.discover(text, &management)?;
-        *text = aliases.shorten(text);
-      }
+      ToolOutcome::Failed(text) | ToolOutcome::Unknown(text) => *text = aliases.shorten(text),
       _ => {}
     }
     Ok(outcome)
