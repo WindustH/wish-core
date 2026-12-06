@@ -8,16 +8,21 @@ pub struct Transaction<'a> {
   pub(super) sql: rusqlite::Transaction<'a>,
   pub(super) cache: &'a mut Cache,
   pub(super) dirty: HashSet<CacheKey>,
+  // Bulk imports can fill many pages. Track the whole list once, not every position.
+  pub(super) dirty_lists: HashSet<String>,
 }
 impl Transaction<'_> {
+  fn is_dirty(&self, key: &CacheKey) -> bool {
+    self.dirty.contains(key) || (!self.dirty_lists.is_empty() && key.in_lists(&self.dirty_lists))
+  }
   fn load_cached<T: Send + Sync + 'static>(&mut self, key: &CacheKey) -> Option<Arc<T>> {
-    if self.dirty.contains(key) {
+    if self.is_dirty(key) {
       return None;
     }
     self.cache.get(key)?.value.downcast::<T>().ok()
   }
   fn cache_value<T: Send + Sync + 'static>(&mut self, key: CacheKey, value: Arc<T>, bytes: usize) {
-    if !self.dirty.contains(&key) {
+    if !self.is_dirty(&key) {
       self.cache.insert(key, CachedValue { value, weight: bytes.saturating_add(128) as u64 });
     }
   }

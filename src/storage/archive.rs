@@ -109,6 +109,9 @@ impl super::Transaction<'_> {
       self.dirty.insert(super::cache::CacheKey::Object(name));
     }
     for (name, list) in rows.lists {
+      // Settlement reads these raw inserts before commit; never serve or publish shared
+      // item/page cache entries for them, including when a later member rolls back.
+      self.dirty_lists.insert(name.clone());
       self.sql.execute(
         "INSERT INTO wish_lists(name,kind,length) VALUES(?,?,?)",
         params![name, list.kind, list.length as i64],

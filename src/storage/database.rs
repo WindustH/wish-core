@@ -196,11 +196,17 @@ impl Storage {
         let result = (|| {
           let sql =
             database.connection.transaction().map_err(StorageError::from).map_err(E::from)?;
-          let mut tx = Transaction { sql, cache: &mut database.cache, dirty: HashSet::new() };
+          let mut tx = Transaction {
+            sql,
+            cache: &mut database.cache,
+            dirty: HashSet::new(),
+            dirty_lists: HashSet::new(),
+          };
           let result = edit(&mut tx)?;
-          let Transaction { sql, cache, dirty } = tx;
+          let Transaction { sql, cache, dirty, dirty_lists } = tx;
           if commit {
             sql.commit().map_err(StorageError::from).map_err(E::from)?;
+            cache.invalidate_lists(&dirty_lists);
             for key in dirty {
               cache.invalidate(&key);
             }

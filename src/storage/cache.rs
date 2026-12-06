@@ -1,11 +1,19 @@
 use lru::LruCache;
-use std::{any::Any, sync::Arc};
+use std::{any::Any, collections::HashSet, sync::Arc};
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum CacheKey {
   Object(String),
   Item(String, u64),
   Page(String, u64),
+}
+impl CacheKey {
+  pub(super) fn in_lists(&self, lists: &HashSet<String>) -> bool {
+    match self {
+      Self::Page(list, _) | Self::Item(list, _) => lists.contains(list),
+      Self::Object(_) => false,
+    }
+  }
 }
 #[derive(Clone)]
 pub(crate) struct CachedValue {
@@ -44,16 +52,21 @@ impl Cache {
     }
   }
   pub fn invalidate_namespace(&mut self, namespace: &str, prefix: &str) {
-    let keys: Vec<_> = self
-      .values
-      .iter()
-      .filter_map(|(key, _)| {
-        let name = match key {
-          CacheKey::Object(name) | CacheKey::Item(name, _) | CacheKey::Page(name, _) => name,
-        };
-        (name == namespace || name.starts_with(prefix)).then(|| key.clone())
-      })
-      .collect();
+    self.invalidate_matching(|key| {
+      let name = match key {
+        CacheKey::Object(name) | CacheKey::Item(name, _) | CacheKey::Page(name, _) => name,
+      };
+      name == namespace || name.starts_with(prefix)
+    });
+  }
+  pub(super) fn invalidate_lists(&mut self, lists: &HashSet<String>) {
+    if !lists.is_empty() {
+      self.invalidate_matching(|key| key.in_lists(lists));
+    }
+  }
+  fn invalidate_matching(&mut self, matches: impl Fn(&CacheKey) -> bool) {
+    let keys: Vec<_> =
+      self.values.iter().filter(|(key, _)| matches(key)).map(|(key, _)| key.clone()).collect();
     for key in keys {
       self.invalidate(&key);
     }
