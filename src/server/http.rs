@@ -317,12 +317,30 @@ const GZIP_CPU_POOL_BYTES: usize = 64 * 1024;
 const GZIP_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 async fn compress_json(request: Request, next: Next) -> Response {
+  use axum::body::HttpBody as _;
   let want_gzip = accepts_gzip(request.headers());
+  let head = request.method() == Method::HEAD;
   let response = next.run(request).await;
-  if !want_gzip || !is_compressible_json(&response) {
+  if !want_gzip || head || !is_compressible_json(&response) {
     return response;
   }
   let (mut parts, body) = response.into_parts();
+  // A range reply describes selected bytes of the stored representation, an attachment is saved
+  // as produced, and a body without a known bounded size is a stream. Compressing any of them
+  // would change the bytes the client asked for, or buffer a stream that has no end in sight.
+  if parts.status == StatusCode::PARTIAL_CONTENT
+    || parts.headers.contains_key(header::CONTENT_RANGE)
+    || parts.headers.contains_key(header::CONTENT_DISPOSITION)
+  {
+    return Response::from_parts(parts, body);
+  }
+  if !body
+    .size_hint()
+    .exact()
+    .is_some_and(|length| length <= GZIP_MAX_BODY_BYTES as u64)
+  {
+    return Response::from_parts(parts, body);
+  }
   let Ok(bytes) = axum::body::to_bytes(body, GZIP_MAX_BODY_BYTES).await else {
     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
   };
