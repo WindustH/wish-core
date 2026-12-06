@@ -65,22 +65,21 @@ struct StandbySummaryResult {
 /// How a summary call ended.
 type SummaryOutcome = Result<StandbySummaryResult, Failure>;
 
-async fn plan_standby_summary(
-  caller: &impl ModelCaller,
-  session: &Session,
-  control: &ExecutionControl,
-) -> Result<Option<StandbySummaryPlan>, Failure> {
-  Ok(plan_standby_summaries(caller, session, control, 1).await?.pop())
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Planning {
+  Standby,
+  Cutover,
 }
 
-/// Up to `limit` consecutive spans, the first starting at the first unsummarized entry and each
-/// later one where the previous ends.
+/// Plans the next speculative span, or up to two consecutive spans for cutover. Start at the
+/// first unsummarized entry; a later span starts where the previous one ends.
 async fn plan_standby_summaries(
   caller: &impl ModelCaller,
   session: &Session,
   control: &ExecutionControl,
-  limit: usize,
+  planning: Planning,
 ) -> Result<Vec<StandbySummaryPlan>, Failure> {
+  let limit = if planning == Planning::Standby { 1 } else { 2 };
   let Some(config) = session.get_config().compaction.clone() else {
     return Ok(Vec::new());
   };
@@ -114,8 +113,7 @@ async fn plan_standby_summaries(
   else {
     return Ok(plans);
   };
-  // Standby work is speculative. Small contexts must not wait for an upstream token
-  // count (or image projection) before every conversation/tool turn.
+  // Do not count small tails, even during cutover.
   let last_end = boundaries.iter().copied().rfind(|end| *end <= eligible).unwrap();
   let pending = build_span_request(&context.settings, &messages[processed..last_end]);
   // A whole-conversation ratio can dilute the framing cost of this standalone span.
@@ -128,31 +126,39 @@ async fn plan_standby_summaries(
   {
     return Ok(plans);
   }
-  // Count the first complete span once, then calibrate local probes of larger spans.
-  // A whole-tail ratio would dilute the fixed framing cost of a small summary segment.
   let span = build_span_request(&context.settings, &messages[processed..first_end]);
-  let measured = measure(caller, control, &config, &span, calibration).await?;
-  let local = config.estimator.estimate_request(&span);
-  let calibration = if matches!(
-    measured.source,
-    crate::session::TokenMeasurementSource::ProviderCount
-  ) && local > 0
-  {
-    Some(measured.tokens as f64 / local as f64)
-  } else {
-    calibration
+  // Only cutover counts the first complete span to calibrate larger probes. Speculative
+  // planning runs before the next model/tool action: even a span that will be skipped
+  // must not project images or await a provider count and its retries here.
+  let measured = match planning {
+    Planning::Standby => estimate(&config, &span, calibration),
+    Planning::Cutover => measure(caller, control, &config, &span, calibration).await?,
   };
+  let calibration =
+    if matches!(measured.source, crate::session::TokenMeasurementSource::ProviderCount) {
+      let local = config.estimator.estimate_request(&span);
+      (local > 0).then(|| measured.tokens as f64 / local as f64).or(calibration)
+    } else {
+      calibration
+    };
   let mut start = processed;
   for end in boundaries.into_iter().filter(|end| *end > processed && *end <= eligible) {
     check_cancelled(control)?;
-    let span_request = build_span_request(&context.settings, &messages[start..end]);
     let measurement = if start == processed && end == first_end {
       measured
     } else {
+      let span_request = build_span_request(&context.settings, &messages[start..end]);
       estimate(&config, &span_request, calibration)
     };
     if measurement.tokens < config.segment_tokens {
       continue;
+    }
+    if planning == Planning::Standby
+      && session.failed_standby_spans.contains(&(active.id, start as u64, end as u64))
+    {
+      // Leave the cursor where it is. A later boundary may produce a different span;
+      // cutover can explicitly retry the same one.
+      break;
     }
     let mut summary_request = build_summary_request(&context, eligible, start, end);
     constrain_text_call(caller, &mut summary_request);
@@ -244,7 +250,7 @@ pub(super) async fn catch_up(
   observe: &mut (impl FnMut(&SessionEvent) + Send),
 ) -> Result<(), Failure> {
   loop {
-    let plans = plan_standby_summaries(caller, session, control, 2).await?;
+    let plans = plan_standby_summaries(caller, session, control, Planning::Cutover).await?;
     if plans.is_empty() {
       break;
     }
@@ -428,13 +434,13 @@ impl<'a, C: ModelCaller> StandbySummarizer<'a, C> {
     {
       return Ok(());
     }
-    let Ok(Some(plan)) = plan_standby_summary(self.caller, session, self.control).await else {
+    let Ok(mut plans) =
+      plan_standby_summaries(self.caller, session, self.control, Planning::Standby).await
+    else {
       return Ok(());
     };
+    let Some(plan) = plans.pop() else { return Ok(()) };
     let span = (plan.generation, plan.start, plan.end);
-    if session.failed_standby_spans.contains(&span) {
-      return Ok(());
-    }
     record_and_deliver(session, delivered, observe, plan.started_event())?;
     let (caller, control) = (self.caller, self.control);
     self.in_flight = Some(Box::pin(async move {
