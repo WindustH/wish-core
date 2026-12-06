@@ -1,6 +1,6 @@
 //! Short-lived, single-blob read grants for native media elements (which cannot set auth headers).
 use super::*;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 const TTL: u64 = 3600;
 fn signature(key: &str, path: &str, expires: u64, version: Option<&str>) -> Hmac<Sha256> {

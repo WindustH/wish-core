@@ -11,7 +11,7 @@
 //! where AWS splits it, by the helpers below, so a caller of [`sign`] hands over the URL exactly as
 //! it will be sent and nothing needs to agree with anything else.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::utils::time::{civil_date, unix_seconds};

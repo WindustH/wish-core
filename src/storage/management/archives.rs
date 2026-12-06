@@ -90,7 +90,8 @@ impl SessionTree {
   pub(crate) fn revision(&self) -> Result<String, RepositoryError> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
-    serde_json::to_writer(&mut digest, self).map_err(RepositoryError::internal)?;
+    serde_json::to_writer(crate::utils::DigestWriter(&mut digest), self)
+      .map_err(RepositoryError::internal)?;
     Ok(hex::encode(digest.finalize()))
   }
 }
@@ -458,7 +459,7 @@ impl UsageSnapshot {
   ) -> Result<(), E> {
     let table = USAGE_TABLES[usize::from(samples)];
     let mut q = self.db.prepare(&format!("SELECT * FROM old_{table} ORDER BY source_row"))?;
-    let names = q.column_names().iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let names = q.column_names().map(|s| s.to_string()).collect::<Vec<_>>();
     let mut rows = q.query([])?;
     while let Some(row) = rows.next()? {
       let mut data = serde_json::Map::new();

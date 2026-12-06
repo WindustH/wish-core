@@ -52,7 +52,7 @@ fn interrupted() -> Error {
 }
 fn digest(value: &impl Serialize) -> Result<String, Error> {
   let mut digest = Sha256::new();
-  serde_json::to_writer(&mut digest, value).map_err(Error::internal)?;
+  serde_json::to_writer(crate::utils::DigestWriter(&mut digest), value).map_err(Error::internal)?;
   Ok(hex::encode(digest.finalize()))
 }
 struct Plan {

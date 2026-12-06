@@ -29,7 +29,7 @@ pub fn is_blob_id(id: &str) -> bool {
 
 /// A blob's id for its bytes.
 pub fn blob_id(bytes: &[u8]) -> String {
-  format!("{:x}", Sha256::digest(bytes))
+  hex::encode(Sha256::digest(bytes))
 }
 
 /// Where an upload's description is.
@@ -86,7 +86,7 @@ where
   }
   file.sync_all().await.map_err(RepositoryError::internal)?;
   drop(file);
-  let id = format!("{:x}", hash.finalize());
+  let id = hex::encode(hash.finalize());
   let _catalog = catalog::Mutation(directory);
   let path = directory.join(&id);
   tokio::fs::rename(&temporary.0, &path).await.map_err(RepositoryError::internal)?;

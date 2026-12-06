@@ -59,7 +59,7 @@ where
       .map_err(RepositoryError::internal)?
       .map_err(RepositoryError::invalid)?;
   }
-  let id = format!("{:x}", hash.finalize());
+  let id = hex::encode(hash.finalize());
   let _catalog = super::blobs::catalog::Mutation(directory);
   let path = directory.join(&id);
   tokio::fs::rename(&temporary.0, &path).await.map_err(RepositoryError::internal)?;

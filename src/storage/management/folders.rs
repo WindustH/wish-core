@@ -38,7 +38,8 @@ impl FolderTree {
   pub fn revision(&self) -> Result<String, RepositoryError> {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
-    serde_json::to_writer(&mut digest, self).map_err(RepositoryError::internal)?;
+    serde_json::to_writer(crate::utils::DigestWriter(&mut digest), self)
+      .map_err(RepositoryError::internal)?;
     Ok(hex::encode(digest.finalize()))
   }
 }

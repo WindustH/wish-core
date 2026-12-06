@@ -26,7 +26,8 @@ pub(super) struct Pending {
 }
 fn digest(value: &impl serde::Serialize) -> [u8; 32] {
   let mut hash = Sha256::new();
-  serde_json::to_writer(&mut hash, value).expect("protocol values serialize");
+  serde_json::to_writer(crate::utils::DigestWriter(&mut hash), value)
+    .expect("protocol values serialize");
   hash.finalize().into()
 }
 impl Pending {

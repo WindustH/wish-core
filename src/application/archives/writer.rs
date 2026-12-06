@@ -351,7 +351,8 @@ pub(super) fn open_owned(root: &Path, relative: &Path) -> io::Result<File> {
 pub(super) fn digest(path: &Path) -> Result<(String, u64), Error> {
   let mut file = File::open(path).map_err(Error::internal)?;
   let mut hasher = Sha256::new();
-  let count = io::copy(&mut file, &mut hasher).map_err(Error::internal)?;
+  let count =
+    io::copy(&mut file, &mut crate::utils::DigestWriter(&mut hasher)).map_err(Error::internal)?;
   Ok((hex::encode(hasher.finalize()), count))
 }
 pub(super) fn read_manifest(path: &Path, id: &str) -> Result<Value, Error> {

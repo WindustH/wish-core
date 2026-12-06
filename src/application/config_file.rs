@@ -85,7 +85,7 @@ impl ConfigFile {
 }
 
 fn hash(bytes: &[u8]) -> String {
-  format!("{:x}", Sha256::digest(bytes))
+  hex::encode(Sha256::digest(bytes))
 }
 
 /// Replaces a file whole or not at all, keeping its permissions.

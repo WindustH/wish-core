@@ -57,7 +57,7 @@ pub async fn prepare(
 
   // Older representations did not carry original dimensions; revalidate those with a 200.
   let key = format!("image-rust-v3:{:?}:{owner}:{}:{width}", app.data_dir.root(), opened.version);
-  let etag = format!("\"image-{:x}\"", Sha256::digest(key.as_bytes()));
+  let etag = format!("\"image-{}\"", hex::encode(Sha256::digest(key.as_bytes())));
   Ok(Source { etag, key, file: opened.path })
 }
 pub async fn render(

@@ -21,7 +21,7 @@ pub async fn prepare(
     return Err(ApplicationError::invalid("PDF page must be positive"));
   }
   let key = format!("pdf-native-v2:{:?}:{owner}:{}:{page:?}", app.data_dir.root(), opened.version);
-  let etag = format!("\"pdf-{:x}\"", Sha256::digest(key.as_bytes()));
+  let etag = format!("\"pdf-{}\"", hex::encode(Sha256::digest(key.as_bytes())));
   Ok(Source { etag, key, file: opened.path })
 }
 pub async fn extract(

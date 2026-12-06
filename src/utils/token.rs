@@ -1,5 +1,5 @@
 //! Compare bearer material without an early exit at the first differing byte.
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 pub fn matches(expected: &str, supplied: &str) -> bool {

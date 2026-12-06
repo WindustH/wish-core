@@ -34,7 +34,7 @@ pub fn store_binary_content(result: &mut Value, directory: &Path) -> std::io::Re
       _ => "",
     };
     use sha2::Digest;
-    let path = directory.join(format!("{:x}{extension}", sha2::Sha256::digest(&bytes)));
+    let path = directory.join(format!("{}{extension}", hex::encode(sha2::Sha256::digest(&bytes))));
     std::fs::create_dir_all(directory)?;
     let temporary = directory.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
     if let Err(error) =

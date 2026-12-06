@@ -1,7 +1,7 @@
 //! Volcengine OpenAPI HMAC signing (distinct from AWS SigV4 and Ark bearer auth).
 use super::Credentials;
 use crate::protocol::{attempt::Call, error::Error};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 

@@ -179,8 +179,10 @@ impl Terminal {
       std::path::Path::new(&selected_shell).file_stem().and_then(|name| name.to_str()),
       Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "csh" | "tcsh" | "nu")
     );
-    let name =
-      format!("wish-{:x}", Sha256::digest(config.capture_dir.to_string_lossy().as_bytes()));
+    let name = format!(
+      "wish-{}",
+      hex::encode(Sha256::digest(config.capture_dir.to_string_lossy().as_bytes()))
+    );
     let mut command = match settings.persistence {
       Persistence::None => native,
       Persistence::Tmux => {
@@ -219,9 +221,10 @@ impl Terminal {
           {
             use std::os::unix::fs::PermissionsExt;
             std::fs::create_dir_all(&config.capture_dir)?;
-            let launcher = config
-              .capture_dir
-              .join(format!("terminal-login-{:x}.sh", Sha256::digest(selected_shell.as_bytes())));
+            let launcher = config.capture_dir.join(format!(
+              "terminal-login-{}.sh",
+              hex::encode(Sha256::digest(selected_shell.as_bytes()))
+            ));
             let script = format!(
               "#!/bin/sh\nexec '{}' {} \"$@\"\n",
               selected_shell.replace('\'', "'\"'\"'"),

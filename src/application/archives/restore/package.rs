@@ -135,7 +135,8 @@ pub(super) fn checksum(file: &mut File, max: u64) -> Result<(String, u64), Error
   }
   let mut digest = Sha256::new();
   file.rewind().map_err(|_| invalid())?;
-  let n = io::copy(&mut file.take(max + 1), &mut digest).map_err(|_| invalid())?;
+  let n = io::copy(&mut file.take(max + 1), &mut crate::utils::DigestWriter(&mut digest))
+    .map_err(|_| invalid())?;
   if n > max {
     return Err(too_large());
   }
