@@ -1,21 +1,60 @@
 //! Uploads and reads attachments owned by a session.
-use super::{app::App, error::ApplicationError};
+use super::{
+  app::App,
+  error::{ApplicationError, blocking},
+};
 use crate::storage::blobs;
 pub use crate::storage::blobs::Blob;
 use serde::Serialize;
-use std::sync::Arc;
-/// Requires an existing session: the owners of `blobs/<id>`.
+use std::{path::Path, sync::Arc};
+/// An existence probe must not initialize files. A cold SessionSlot initializes its Library
+/// while holding the session opening lock, the same lock acquired by release preparation.
 pub(super) async fn require_owner(app: &Arc<App>, id: &str) -> Result<(), ApplicationError> {
   let management = app.management.clone();
-  let data = app.data_dir.clone();
-  let storage = app.storage.clone();
   let id = id.to_owned();
   super::error::blocking(move || {
     if !management.exists(&id)? {
       return Err(ApplicationError::not_found());
     }
-    super::library::ensure(&data, &storage, &id)?;
     Ok(())
+  })
+  .await
+}
+/// Metadata changes (and catalog reads which register aliases) publish alongside uploads.
+/// Move the lease into the blocking job: dropping an HTTP future cannot cancel a disk write.
+async fn with_library<T: Send + 'static>(
+  app: &Arc<App>,
+  owner: &str,
+  operation: impl FnOnce(&Path) -> Result<T, ApplicationError> + Send + 'static,
+) -> Result<T, ApplicationError> {
+  let slot = match app.cached_session(owner).await {
+    Some(slot) => slot,
+    None => {
+      // Do not start a cold Session just to browse or organize files. Release takes this
+      // same lock before it examines the slot; recheck after waiting for an opener.
+      let opening = app.lock_session_open(owner).await;
+      if let Some(slot) = app.cached_session(owner).await {
+        slot
+      } else {
+        let app = app.clone();
+        let id = owner.to_owned();
+        return blocking(move || {
+          let _opening = opening;
+          if !app.management.exists(&id)? {
+            return Err(ApplicationError::not_found());
+          }
+          super::library::ensure(&app.data_dir, &app.storage, &id)?;
+          operation(&app.data_dir.blobs(&id))
+        })
+        .await;
+      }
+    }
+  };
+  let publication = slot.publication().await?;
+  blocking(move || {
+    let _publication = publication;
+    slot.require_live()?;
+    operation(&slot.blob_dir)
   })
   .await
 }
@@ -59,7 +98,6 @@ where
   E: std::fmt::Display,
 {
   app.lifecycle.require_open()?;
-  require_owner(app, owner).await?;
   if name.as_ref().is_some_and(|name| name.len() > 1024) {
     return Err(ApplicationError::invalid("file name exceeds 1024 bytes"));
   }
@@ -75,7 +113,7 @@ where
   super::error::blocking(move || {
     let _publication = publication;
     slot.require_live()?;
-    super::env_aliases::Aliases::open(&directory)?.blob(&id)?;
+    slot.aliases.blob(&id)?;
     Ok(blobs::library::record_upload(&directory, &id, name, temporary)?)
   })
   .await?;
@@ -88,14 +126,12 @@ pub async fn link(
   temporary: bool,
 ) -> Result<Blob, ApplicationError> {
   app.lifecycle.require_open()?;
-  require_owner(app, owner).await?;
   let directory = app.data_dir.blobs(owner);
-  let dir = directory.clone();
   let input = path.to_owned();
-  let path =
-    super::error::blocking(move || super::env_aliases::Aliases::open(&dir)?.expand(&input)).await?;
   let slot = app.get_session(owner).await?;
   let publication = slot.publication().await?;
+  let aliases = slot.aliases.clone();
+  let path = super::error::blocking(move || aliases.expand(&input)).await?;
   slot.require_live()?;
   let blob = blobs::linked::register(&directory, &path).await?;
   let id = blob.id.clone();
@@ -103,7 +139,7 @@ pub async fn link(
   super::error::blocking(move || {
     let _publication = publication;
     slot.require_live()?;
-    super::env_aliases::Aliases::open(&directory)?.blob(&id)?;
+    slot.aliases.blob(&id)?;
     Ok(blobs::library::record_upload(&directory, &id, name, temporary)?)
   })
   .await?;
@@ -127,19 +163,17 @@ pub async fn list_in(
   include_hidden: bool,
   folder: Option<String>,
 ) -> Result<blobs::catalog::Page, ApplicationError> {
-  require_owner(app, owner).await?;
   super::pagination::validate_limit(limit, 200)?;
   if start > i64::MAX as usize {
     return Err(ApplicationError::invalid("start is too large"));
   }
-  let directory = app.data_dir.blobs(owner);
-  super::error::blocking(move || {
+  with_library(app, owner, move |directory| {
     let page = if let Some(folder) = folder {
-      blobs::catalog::list_in(&directory, start, limit, include_hidden, Some(&folder))?
+      blobs::catalog::list_in(directory, start, limit, include_hidden, Some(&folder))?
     } else {
-      blobs::catalog::list(&directory, start, limit, include_hidden)?
+      blobs::catalog::list(directory, start, limit, include_hidden)?
     };
-    let aliases = super::env_aliases::Aliases::open(&directory)?;
+    let aliases = super::env_aliases::Aliases::open(directory)?;
     aliases.register(&page.items.iter().map(|item| item.id.clone()).collect::<Vec<_>>(), &[])?;
     Ok(page)
   })
@@ -151,9 +185,8 @@ pub async fn create_folder(
   input: blobs::library::FolderInput,
 ) -> Result<blobs::library::Folder, ApplicationError> {
   app.lifecycle.require_open()?;
-  require_owner(app, owner).await?;
-  let directory = app.data_dir.blobs(owner);
-  super::error::blocking(move || Ok(blobs::library::create_folder(&directory, input)?)).await
+  with_library(app, owner, move |directory| Ok(blobs::library::create_folder(directory, input)?))
+    .await
 }
 pub async fn rename_folder(
   app: &Arc<App>,
@@ -162,9 +195,10 @@ pub async fn rename_folder(
   name: String,
 ) -> Result<blobs::library::Folder, ApplicationError> {
   app.lifecycle.require_open()?;
-  require_owner(app, owner).await?;
-  let directory = app.data_dir.blobs(owner);
-  super::error::blocking(move || Ok(blobs::library::rename_folder(&directory, &id, &name)?)).await
+  with_library(app, owner, move |directory| {
+    Ok(blobs::library::rename_folder(directory, &id, &name)?)
+  })
+  .await
 }
 pub async fn delete_folder(
   app: &Arc<App>,
@@ -172,9 +206,8 @@ pub async fn delete_folder(
   id: String,
 ) -> Result<(), ApplicationError> {
   app.lifecycle.require_open()?;
-  require_owner(app, owner).await?;
-  let directory = app.data_dir.blobs(owner);
-  super::error::blocking(move || Ok(blobs::library::delete_folder(&directory, &id)?)).await
+  with_library(app, owner, move |directory| Ok(blobs::library::delete_folder(directory, &id)?))
+    .await
 }
 pub async fn move_library_items(
   app: &Arc<App>,
@@ -182,9 +215,7 @@ pub async fn move_library_items(
   input: blobs::library::FolderMove,
 ) -> Result<(), ApplicationError> {
   app.lifecycle.require_open()?;
-  require_owner(app, owner).await?;
-  let directory = app.data_dir.blobs(owner);
-  super::error::blocking(move || Ok(blobs::library::move_items(&directory, input)?)).await
+  with_library(app, owner, move |directory| Ok(blobs::library::move_items(directory, input)?)).await
 }
 pub async fn update_library(
   app: &Arc<App>,
@@ -193,20 +224,17 @@ pub async fn update_library(
   patch: blobs::library::Patch,
 ) -> Result<blobs::library::Entry, ApplicationError> {
   app.lifecycle.require_open()?;
-  require_owner(app, owner).await?;
-  let directory = app.data_dir.blobs(owner);
   let blob = blob.to_owned();
-  super::error::blocking(move || {
-    if !blobs::catalog::contains(&directory, &blob)? {
+  with_library(app, owner, move |directory| {
+    if !blobs::catalog::contains(directory, &blob)? {
       return Err(ApplicationError::not_found());
     }
-    Ok(blobs::library::update(&directory, &blob, patch)?)
+    Ok(blobs::library::update(directory, &blob, patch)?)
   })
   .await
 }
 pub async fn delete(app: &Arc<App>, owner: &str, blob: &str) -> Result<(), ApplicationError> {
   app.lifecycle.require_open()?;
-  require_owner(app, owner).await?;
   if !blobs::is_blob_id(blob) {
     return Err(ApplicationError::not_found());
   }
@@ -259,12 +287,11 @@ pub async fn batch_library(
   if input.ids.is_empty() || input.ids.len() > 500 {
     return Err(ApplicationError::invalid("ids must contain between 1 and 500 items"));
   }
-  require_owner(app, owner).await?;
   let mut seen = std::collections::HashSet::with_capacity(input.ids.len());
   let ids: Vec<String> = input.ids.into_iter().filter(|id| seen.insert(id.clone())).collect();
-  let directory = app.data_dir.blobs(owner);
 
   if input.action == LibraryBatchAction::Delete {
+    let directory = app.data_dir.blobs(owner);
     let slot = app.get_session(owner).await?;
     let owner = owner.to_owned();
     slot.check_admission()?;
@@ -326,8 +353,8 @@ pub async fn batch_library(
     }
     LibraryBatchAction::Delete => unreachable!(),
   };
-  super::error::blocking(move || {
-    let (updated, update_failed) = blobs::library::update_batch(&directory, &ids, patch)?;
+  with_library(app, owner, move |directory| {
+    let (updated, update_failed) = blobs::library::update_batch(directory, &ids, patch)?;
     let succeeded: Vec<serde_json::Value> = updated
       .into_iter()
       .map(|(id, entry)| serde_json::json!({ "id": id, "entry": entry }))
@@ -387,10 +414,9 @@ pub async fn metadata(
   blob: &str,
 ) -> Result<BlobMetadata, ApplicationError> {
   let item = open(app, owner, blob).await?;
-  let directory = app.data_dir.blobs(owner);
   let id = blob.to_owned();
   let (library, folder) =
-    super::error::blocking(move || Ok(blobs::library::item(&directory, &id)?)).await?;
+    with_library(app, owner, move |directory| Ok(blobs::library::item(directory, &id)?)).await?;
   Ok(BlobMetadata {
     id: blob.into(),
     mime_type: item.mime_type,
