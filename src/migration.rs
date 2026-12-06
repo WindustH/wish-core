@@ -13,7 +13,7 @@
 //! formats and refuses others.
 //!
 //! Before the first pending step, the databases and the configuration file are copied to
-//! `backups/before-migration-<from>-to-<to>-<time>/` in the data directory. The steps then run in
+//! `backups/before-migration-<from>-to-<to>-<time>-<id>/` in the data directory. The steps then run in
 //! one transaction per database and against the configuration in memory, so nothing is written
 //! unless every step succeeds. The databases commit, then the configuration file is replaced, then
 //! the new version is recorded. Steps are written to be repeatable, so a crash between those writes
@@ -40,9 +40,13 @@ mod m0018_chat_run_settlement;
 mod m0019_custom_instructions;
 mod m0020_queued_delivery;
 
+use crate::utils::atomic_file;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+  fs, io,
+  path::{Path, PathBuf},
+};
 
 /// What a step works on: the configuration file's JSON, and each database the directory has, inside
 /// its transaction.
@@ -103,7 +107,7 @@ pub fn run(config_path: &Path) -> Result<(), String> {
   for (index, step) in STEPS.iter().enumerate().skip(from as usize) {
     eprintln!("  {}: {}", index + 1, step.summary);
   }
-  let backup = back_up(config_path, &data_dir, from)?;
+  let backup = back_up(&source, &data_dir, from)?;
   let open = |name: &str| -> Result<Option<Connection>, String> {
     let path = data_dir.join(name);
     if !path.exists() {
@@ -217,14 +221,16 @@ fn write_version(data_dir: &Path, version: u32) -> Result<(), String> {
 }
 
 /// Copies the databases (consistently, through SQLite) and the configuration file aside.
-fn back_up(config_path: &Path, data_dir: &Path, from: u32) -> Result<PathBuf, String> {
+fn back_up(config: &[u8], data_dir: &Path, from: u32) -> Result<PathBuf, String> {
   let time = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .map(|elapsed| elapsed.as_secs())
     .unwrap_or_default();
-  let directory =
-    data_dir.join("backups").join(format!("before-migration-{from}-to-{LATEST}-{time}"));
-  std::fs::create_dir_all(&directory)
+  let root = data_dir.join("backups");
+  backup_root(&root).map_err(|error| format!("open {}: {error}", root.display()))?;
+  let id = uuid::Uuid::new_v4();
+  let directory = root.join(format!("before-migration-{from}-to-{LATEST}-{time}-{id}"));
+  atomic_file::create_private_dir(&directory)
     .map_err(|error| format!("create {}: {error}", directory.display()))?;
   for name in [MANAGEMENT, WISH] {
     let source = data_dir.join(name);
@@ -232,23 +238,55 @@ fn back_up(config_path: &Path, data_dir: &Path, from: u32) -> Result<PathBuf, St
       continue;
     }
     let target = directory.join(name);
+    // VACUUM INTO accepts a pre-existing empty file, so copies also start private.
+    atomic_file::create_private_file(&target)
+      .map_err(|error| format!("create backup {name}: {error}"))?;
     Connection::open(&source)
       .and_then(|connection| connection.execute("VACUUM INTO ?1", [target.to_string_lossy()]))
       .map_err(|error| format!("back up {name}: {error}"))?;
   }
-  std::fs::copy(config_path, directory.join("config.json"))
-    .map_err(|error| format!("back up {}: {error}", config_path.display()))?;
+  atomic_file::write_sync(&directory.join("config.json"), config)
+    .map_err(|error| format!("back up configuration: {error}"))?;
   Ok(directory)
 }
 
-/// Writes a file whole or not at all, keeping its permissions.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-  let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-  std::fs::write(&temporary, bytes)?;
-  if let Ok(metadata) = std::fs::metadata(path) {
-    std::fs::set_permissions(&temporary, metadata.permissions())?;
+/// Accept plain, trusted directories from previous releases, never a redirected backup root.
+fn backup_root(path: &Path) -> io::Result<()> {
+  match atomic_file::create_private_dir(path) {
+    Ok(()) => return Ok(()),
+    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+    Err(error) => return Err(error),
   }
-  std::fs::rename(&temporary, path).inspect_err(|_| {
-    let _ = std::fs::remove_file(&temporary);
-  })
+  let metadata = fs::symlink_metadata(path)?;
+  if !metadata.is_dir() {
+    return Err(io::Error::other("backup root is not a plain directory"));
+  }
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+      return Err(io::Error::other(
+        "backup root must be owned by the server and not writable by other users",
+      ));
+    }
+  }
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+      return Err(io::Error::other("backup root is a reparse point"));
+    }
+  }
+  Ok(())
+}
+
+/// Writes a file whole or not at all, keeping its permissions when it already exists.
+fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+  let permissions = match fs::metadata(path) {
+    Ok(metadata) => Some(metadata.permissions()),
+    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+    Err(error) => return Err(error),
+  };
+  atomic_file::write_sync_with_permissions(path, bytes, permissions)
 }

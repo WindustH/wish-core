@@ -26,11 +26,26 @@ async fn session_roots(
     ));
   }
   let config = app.config_file.lock().await.config.skills.clone();
-  Ok((skills::roots(Some(&descriptor.cwd), &app.skills_dir, &config), config))
+  Ok((
+    skills::roots(Some(&descriptor.cwd), &app.skills_dir, &config)
+      .map_err(ApplicationError::invalid)?,
+    config,
+  ))
 }
 
 fn summary(skill: &Skill) -> Value {
   json!({"name": skill.name, "description": skill.description, "category": skill.category})
+}
+
+fn show_skill(roots: &[Root], skill: &Skill) -> Result<Value, ApplicationError> {
+  let shown = skills::show(roots, skill).map_err(|error| {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+      ApplicationError::invalid(error.to_string())
+    } else {
+      ApplicationError::internal(error)
+    }
+  })?;
+  Ok(json!(shown))
 }
 
 #[derive(Deserialize)]
@@ -46,8 +61,11 @@ pub async fn session_list(
   token: Option<&str>,
 ) -> Result<Value, ApplicationError> {
   let (roots, config) = session_roots(&app, &id, token).await?;
+  if query.query.as_ref().is_some_and(|query| query.len() > skills::QUERY_BYTES) {
+    return Err(ApplicationError::invalid("skill query exceeds 256 bytes"));
+  }
   blocking(move || {
-    let found = skills::discover(&roots);
+    let found = skills::discover(&roots).map_err(ApplicationError::invalid)?;
     let usable = found.usable(&config);
     let shown = match query.query.as_deref().map(str::trim).filter(|query| !query.is_empty()) {
       Some(query) => skills::find(&usable, query),
@@ -64,7 +82,7 @@ pub async fn session_show(
 ) -> Result<Value, ApplicationError> {
   let (roots, config) = session_roots(&app, &id, token).await?;
   blocking(move || {
-    let found = skills::discover(&roots);
+    let found = skills::discover(&roots).map_err(ApplicationError::invalid)?;
     let usable = found.usable(&config);
     // A name the model gets slightly wrong in case still finds the skill.
     let skill = usable
@@ -72,7 +90,7 @@ pub async fn session_show(
       .find(|skill| skill.name == name)
       .or_else(|| usable.iter().find(|skill| skill.name.eq_ignore_ascii_case(&name)))
       .ok_or_else(ApplicationError::not_found)?;
-    Ok(json!(skills::show(skill).map_err(ApplicationError::internal)?))
+    show_skill(&roots, skill)
   })
   .await
 }
@@ -81,10 +99,10 @@ pub async fn session_show(
 /// same name keeps out and those switched off included - and what could not be read.
 pub async fn list(app: Arc<App>) -> Result<Value, ApplicationError> {
   let config = app.config_file.lock().await.config.skills.clone();
-  let roots = skills::roots(None, &app.skills_dir, &config);
+  let roots = skills::roots(None, &app.skills_dir, &config).map_err(ApplicationError::invalid)?;
   let own = app.skills_dir.clone();
   blocking(move || {
-    let found = skills::discover(&roots);
+    let found = skills::discover(&roots).map_err(ApplicationError::invalid)?;
     let skills: Vec<Value> = found
       .skills
       .iter()
@@ -92,19 +110,19 @@ pub async fn list(app: Arc<App>) -> Result<Value, ApplicationError> {
       .map(|(skill, standing)| {
         json!({
           "name": skill.name, "description": skill.description, "category": skill.category,
-          "path": skill.path, "dir": skill.dir, "source": skill.source,
+          "path": skill.path, "dir": skill.dir.to_string_lossy(), "source": skill.source,
           "disabled": config.disabled.contains(&skill.name), "standing": standing,
         })
       })
       .collect();
     let roots: Vec<Value> = roots
       .iter()
-      .map(|root| json!({"source": root.source, "dir": root.dir, "exists": root.dir.is_dir()}))
+      .map(|root| json!({"source": root.source, "dir": root.dir.to_string_lossy(), "exists": root.exists()}))
       .collect();
     let problems: Vec<Value> = found
       .problems
       .iter()
-      .map(|(path, message)| json!({"path": path, "message": message}))
+      .map(|(path, message)| json!({"path": path.to_string_lossy(), "message": message}))
       .collect();
     Ok(json!({"dir": own, "roots": roots, "skills": skills, "problems": problems}))
   })
@@ -123,15 +141,15 @@ pub async fn show(
   query: ShowQuery,
 ) -> Result<Value, ApplicationError> {
   let config = app.config_file.lock().await.config.skills.clone();
-  let roots = skills::roots(None, &app.skills_dir, &config);
+  let roots = skills::roots(None, &app.skills_dir, &config).map_err(ApplicationError::invalid)?;
   blocking(move || {
-    let found = skills::discover(&roots);
+    let found = skills::discover(&roots).map_err(ApplicationError::invalid)?;
     let skill = found
       .skills
       .iter()
       .find(|skill| skill.name == name && query.dir.as_ref().is_none_or(|dir| skill.dir == *dir))
       .ok_or_else(ApplicationError::not_found)?;
-    Ok(json!(skills::show(skill).map_err(ApplicationError::internal)?))
+    show_skill(&roots, skill)
   })
   .await
 }

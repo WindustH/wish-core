@@ -1,37 +1,90 @@
-//! Publish complete files without exposing partial writes; remove abandoned temporaries.
-use std::path::{Path, PathBuf};
+//! Publish complete files without exposing partial writes or staging contents.
+use std::{
+  fs::{self, File, OpenOptions, Permissions},
+  io::{self, Write},
+  path::{Path, PathBuf},
+};
 
-struct Temporary(PathBuf);
-impl Drop for Temporary {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_file(&self.0);
+#[cfg(windows)]
+mod windows;
+
+/// Create one directory exclusively, with no access for other local users from creation.
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new().mode(0o700).create(path)?;
+    if !fs::symlink_metadata(path)
+      .is_ok_and(|metadata| metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0)
+    {
+      let _ = fs::remove_dir(path);
+      return Err(io::Error::other("filesystem did not create a private directory"));
+    }
+    Ok(())
+  }
+  #[cfg(windows)]
+  windows::create_private_dir(path)
+}
+
+pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
+  let mut options = OpenOptions::new();
+  options.create_new(true).write(true);
+  #[cfg(unix)]
+  std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+  // On Windows this is used only inside an exclusively created directory with a private DACL.
+  options.open(path)
+}
+
+/// The private directory lets us apply the destination's existing permissions before publishing,
+/// without giving those permissions to a temporary name in a public directory.
+struct Staging {
+  dir: PathBuf,
+  file: PathBuf,
+}
+impl Staging {
+  fn new(destination: &Path) -> io::Result<Self> {
+    let dir = destination.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    create_private_dir(&dir)?;
+    Ok(Self { file: dir.join("write"), dir })
   }
 }
-pub fn write_sync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-  use std::io::Write;
-  let temporary = Temporary(path.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4())));
-  let mut file = std::fs::File::create(&temporary.0)?;
+impl Drop for Staging {
+  fn drop(&mut self) {
+    let _ = fs::remove_file(&self.file);
+    let _ = fs::remove_dir(&self.dir);
+  }
+}
+
+pub fn write_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
+  write_sync_with_permissions(path, bytes, None)
+}
+pub(crate) fn write_sync_with_permissions(
+  path: &Path,
+  bytes: &[u8],
+  permissions: Option<Permissions>,
+) -> io::Result<()> {
+  let staging = Staging::new(path)?;
+  let mut file = create_private_file(&staging.file)?;
   file.write_all(bytes)?;
+  if let Some(permissions) = permissions {
+    file.set_permissions(permissions)?;
+  }
   file.sync_all()?;
   drop(file);
-  std::fs::rename(&temporary.0, path)
+  fs::rename(&staging.file, path)
 }
-pub async fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub async fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
   write_with_permissions(path, bytes, None).await
 }
 pub async fn write_with_permissions(
   path: &Path,
   bytes: &[u8],
-  permissions: Option<std::fs::Permissions>,
-) -> std::io::Result<()> {
-  use tokio::io::AsyncWriteExt;
-  let temporary = Temporary(path.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4())));
-  let mut file = tokio::fs::File::create(&temporary.0).await?;
-  if let Some(permissions) = permissions {
-    file.set_permissions(permissions).await?;
-  }
-  file.write_all(bytes).await?;
-  file.sync_all().await?;
-  drop(file);
-  tokio::fs::rename(&temporary.0, path).await
+  permissions: Option<Permissions>,
+) -> io::Result<()> {
+  let path = path.to_owned();
+  let bytes = bytes.to_owned();
+  // Keep the cleanup guard on the writer even if its async caller goes away.
+  super::blocking::io(move || write_sync_with_permissions(&path, &bytes, permissions))
+    .await
+    .map_err(io::Error::other)?
 }
