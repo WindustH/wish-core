@@ -29,7 +29,8 @@ httpdate = "1"
 # The application owns the runtime; built-in tools use its process and file I/O facilities.
 tokio = { version = "1", features = ["sync", "time", "rt", "rt-multi-thread", "net", "signal", "process", "fs", "io-util", "macros"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-russh = { version = "0.66.1", default-features = false, features = ["flate2", "ring", "rsa"] }
+# russh 0.66 gates ECDSA separately; mobile WebCrypto identities use P-256.
+russh = { version = "0.66.1", default-features = false, features = ["flate2", "ring", "key-rsa", "key-ecdsa"] }
 axum = { version = "0.8", features = ["ws"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 # Byte-level stream reading, for bodies that must stay under a ceiling while being read.
