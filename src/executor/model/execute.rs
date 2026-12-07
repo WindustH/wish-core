@@ -27,11 +27,23 @@ pub(in crate::executor) enum ContinuationBudget {
   Conversation,
   Summary { segments: u32, output_tokens: u64 },
 }
-fn cap_output(caller: &impl ModelCaller, request: &mut Request, remaining: u64) {
-  let limit = request.max_output_tokens.map_or(remaining, |limit| limit.min(remaining));
-  request.max_output_tokens = caller
-    .get_model_use_protocol()
-    .map_or(Some(limit), |protocol| protocol.output_token_limit(limit));
+impl ContinuationBudget {
+  /// Tighten a known cap before validating the first summary request. An implicit provider
+  /// default stays implicit, since sending a new cap could actually raise it.
+  pub fn cap_summary_request(self, caller: &impl ModelCaller, request: &mut Request) {
+    if let Self::Summary { output_tokens, .. } = self {
+      tighten_output_cap(caller, request, output_tokens);
+    }
+  }
+}
+
+fn tighten_output_cap(caller: &impl ModelCaller, request: &mut Request, remaining: u64) {
+  if let Some(limit) = request.max_output_tokens {
+    let limit = limit.min(remaining);
+    request.max_output_tokens = caller
+      .get_model_use_protocol()
+      .map_or(Some(limit), |protocol| protocol.output_token_limit(limit));
+  }
 }
 
 /// Calls the model for `request`, continuing past output limits, and returns how the call ended
@@ -99,7 +111,7 @@ pub(in crate::executor) async fn execute_model(
       } else {
         continuation.append_cut_output(partial.get_continuation_messages());
         if is_summary {
-          cap_output(model_caller, &mut continuation.request, remaining_output);
+          tighten_output_cap(model_caller, &mut continuation.request, remaining_output);
         }
         continuation.usage = Some(usage);
         continue;

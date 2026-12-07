@@ -172,6 +172,7 @@ async fn plan_standby_summaries(
     }
     let mut summary_request = build_summary_request(&context, eligible, start, end);
     constrain_text_call(caller, &mut summary_request);
+    budget.cap_summary_request(caller, &mut summary_request);
     plans.push(StandbySummaryPlan {
       summary_request,
       budget,
