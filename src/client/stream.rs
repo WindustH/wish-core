@@ -84,7 +84,18 @@ impl<T: Transport + Send + Sync> EventStream<T> {
       }
       let read = match &mut self.socket {
         Some(wire) => wire.next().await,
-        None => self.records.as_mut().expect("open stream").next().await,
+        None => match self.records.as_mut() {
+          Some(records) => records.next().await,
+          None => {
+            // A dropped next() abandoned the in-flight resume POST. Do not send it again.
+            self.done = true;
+            self.observer.take();
+            return Err(Error::Transport(crate::protocol::error::TransportFailure {
+              retryable: false,
+              message: "stream recovery was abandoned after submission".into(),
+            }));
+          }
+        },
       };
       let next = match read {
         Ok(next) => next,
@@ -200,7 +211,7 @@ impl<T: Transport + Send + Sync> EventStream<T> {
     self.records.take();
     r.hops += 1;
     r.continuation = false;
-    r.waiting = Some(delay);
+    r.waiting = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(delay));
     self.pending.push_back(StreamEvent::Rewind { revision: r.revision });
     self.pending.push_back(StreamEvent::Recovering { attempt: r.hops, delay_ms: delay });
     // Publish the checkpoint's usage after the rewind, including to call statistics.
@@ -213,8 +224,9 @@ impl<T: Transport + Send + Sync> EventStream<T> {
 
   async fn reopen(&mut self) -> Result<(), Error> {
     let r = self.recovery.as_mut().expect("scheduled recovery");
-    let delay = r.waiting.take().expect("scheduled wait");
-    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    let deadline = r.waiting.expect("scheduled wait");
+    tokio::time::sleep_until(deadline).await;
+    r.waiting = None;
     let call = r.protocol.resume(&r.original, r.token.as_deref().expect("checkpoint"))?;
     self.observer = r.observer.as_ref().map(|factory| factory(&r.model));
     let result = async {

@@ -67,8 +67,14 @@ where
       let _ = std::fs::remove_file(&self.0);
     }
   }
-  let temporary = Remove(directory.join(format!(".{}.tmp", uuid::Uuid::new_v4())));
-  let mut file = tokio::fs::File::create(&temporary.0).await.map_err(RepositoryError::internal)?;
+  let name = directory.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+  let mut options = tokio::fs::OpenOptions::new();
+  options.write(true).create_new(true);
+  #[cfg(unix)]
+  options.mode(0o600);
+  let temporary; // Drop the open file before removing its path on cancellation.
+  let mut file = options.open(&name).await.map_err(RepositoryError::internal)?;
+  temporary = Remove(name);
   let mut hash = Sha256::new();
   let mut count = 0usize;
   let mut prefix = Vec::new();
@@ -195,14 +201,9 @@ fn write_image(directory: &Path, id: &str, bytes: &[u8]) -> Result<PathBuf, Repo
     return Ok(path);
   }
   let _catalog = catalog::Mutation(directory);
-  let temporary = directory.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
   std::fs::create_dir_all(directory)
-    .and_then(|_| std::fs::write(&temporary, bytes))
-    .and_then(|_| std::fs::rename(&temporary, &path))
-    .map_err(|error| {
-      let _ = std::fs::remove_file(&temporary);
-      RepositoryError::Invalid(format!("save session image: {error}"))
-    })?;
+    .and_then(|_| atomic_write_sync(&path, bytes))
+    .map_err(|error| RepositoryError::Invalid(format!("save session image: {error}")))?;
   Ok(path)
 }
 

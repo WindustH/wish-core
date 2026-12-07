@@ -19,7 +19,8 @@ pub(super) struct Recovery {
   pub failures: u32,
   pub continuation: bool,
   pub terminal: bool,
-  pub waiting: Option<u64>,
+  /// Absolute deadline so dropping a pending read does not restart its backoff.
+  pub waiting: Option<tokio::time::Instant>,
   pub usage: Usage,
   pub committed_usage: Usage,
   pub previous_usage: Usage,

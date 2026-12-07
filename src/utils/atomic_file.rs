@@ -55,6 +55,30 @@ impl Drop for Staging {
   }
 }
 
+/// Publish a complete private initial configuration without replacing a concurrently created one.
+pub(crate) fn create_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
+  let staging = Staging::new(path)?;
+  let mut file = create_private_file(&staging.file)?;
+  file.write_all(bytes)?;
+  file.sync_all()?;
+  drop(file);
+  fs::hard_link(&staging.file, path)
+}
+
+/// Configuration rewrites must not inherit group/other access from older config files.
+/// Preserve a more restrictive owner mode and the platform's existing permission semantics.
+pub(crate) fn config_permissions(permissions: Permissions) -> Permissions {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    Permissions::from_mode(permissions.mode() & 0o600)
+  }
+  #[cfg(not(unix))]
+  {
+    permissions
+  }
+}
+
 pub fn write_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
   write_sync_with_permissions(path, bytes, None)
 }

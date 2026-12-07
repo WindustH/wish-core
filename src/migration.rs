@@ -182,7 +182,7 @@ fn apply_steps(
 fn commit(config_path: &Path, config: Option<&Value>, data_dir: &Path) -> Result<(), String> {
   if let Some(config) = config {
     let text = serde_json::to_vec_pretty(config).map_err(|error| error.to_string())?;
-    replace_file(config_path, &text).map_err(|error| {
+    replace_file(config_path, &text, true).map_err(|error| {
       format!("write {}: {error}; the databases are migrated already", config_path.display())
     })?;
   }
@@ -216,7 +216,7 @@ fn write_version(data_dir: &Path, version: u32) -> Result<(), String> {
   std::fs::create_dir_all(data_dir)
     .map_err(|error| format!("create {}: {error}", data_dir.display()))?;
   let path = data_dir.join(FORMAT_FILE);
-  replace_file(&path, format!("{}\n", json!({"version": version})).as_bytes())
+  replace_file(&path, format!("{}\n", json!({"version": version})).as_bytes(), false)
     .map_err(|error| format!("write {}: {error}", path.display()))
 }
 
@@ -282,8 +282,9 @@ fn backup_root(path: &Path) -> io::Result<()> {
 }
 
 /// Writes a file whole or not at all, keeping its permissions when it already exists.
-fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn replace_file(path: &Path, bytes: &[u8], config: bool) -> io::Result<()> {
   let permissions = match fs::metadata(path) {
+    Ok(metadata) if config => Some(atomic_file::config_permissions(metadata.permissions())),
     Ok(metadata) => Some(metadata.permissions()),
     Err(error) if error.kind() == io::ErrorKind::NotFound => None,
     Err(error) => return Err(error),

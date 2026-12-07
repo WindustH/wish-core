@@ -9,7 +9,7 @@ pub async fn send(
   mime: &str,
   base: &str,
   credentials: &crate::protocol::endpoint::Credentials,
-  upload_transport: &(impl Transport + Sync),
+  upload_transport: &crate::transport::ReqwestTransport,
   status_transport: &(impl Transport + Sync),
 ) -> Result<String, crate::extensions::shared::operation::Preparation> {
   use crate::protocol::endpoint::Draft;
@@ -26,13 +26,8 @@ pub async fn send(
   let reply = status_transport.execute(&call).await?;
   let value = crate::protocol::http_error::read_provider_json(reply, "runway_upload")?;
   let url = value["uploadUrl"].as_str().ok_or("upload reply has no URL")?;
-  let target = crate::extensions::shared::urls::validate_url(url).map_err(|e| e.to_string())?;
-  let origin = crate::extensions::shared::urls::validate_url(base).map_err(|e| e.to_string())?;
-  if target.scheme() != "https"
-    && !(origin.scheme() == "http" && target.origin() == origin.origin())
-  {
-    return Err("upload destination must use HTTPS".into());
-  }
+  let (target, upload_transport) =
+    crate::extensions::shared::artifacts::destination(upload_transport, url, base)?;
   let uri = value["runwayUri"]
     .as_str()
     .filter(|v| v.starts_with("runway://"))

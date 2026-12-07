@@ -3,20 +3,33 @@ use crate::{
   protocol::attempt::{Call, Method, Transport},
   transport::ReqwestTransport,
 };
+/// Select the transport at the same boundary that validates the URL. A DNS preflight on its
+/// own would not constrain the DNS lookup actually used for the connection.
+pub(crate) fn destination(
+  transport: &ReqwestTransport,
+  url: &str,
+  trusted_base: &str,
+) -> Result<(reqwest::Url, ReqwestTransport), String> {
+  let target = super::artifact_destinations::validate(url, trusted_base)?;
+  let selected = if super::artifact_destinations::trusted(&target, trusted_base) {
+    transport.clone()
+  } else {
+    transport
+      .with_default_resolver::<super::artifact_destinations::PublicDns>()
+      .map_err(|e| e.to_string())?
+  };
+  Ok((target, selected))
+}
+
 pub(crate) async fn download(
   transport: &ReqwestTransport,
   url: &str,
   user_agent: &str,
   trusted_base: &str,
 ) -> Result<Vec<u8>, String> {
-  let mut url = super::artifact_destinations::validate(url, trusted_base)?;
-  let public = transport
-    .with_default_resolver::<super::artifact_destinations::PublicDns>()
-    .map_err(|e| e.to_string())?;
+  let (mut url, mut selected) = destination(transport, url, trusted_base)?;
   // CDN requests and redirects never receive account credentials.
   for _ in 0..5 {
-    let selected =
-      if super::artifact_destinations::trusted(&url, trusted_base) { transport } else { &public };
     let reply = selected
       .execute(&Call {
         method: Method::Get,
@@ -33,7 +46,7 @@ pub(crate) async fn download(
       let next = url
         .join(reply.get_header("location").ok_or("image redirect has no location")?)
         .map_err(|_| "invalid image redirect")?;
-      url = super::artifact_destinations::validate(next.as_str(), trusted_base)?;
+      (url, selected) = destination(transport, next.as_str(), trusted_base)?;
     } else {
       return Err(format!("generated image download failed (HTTP {})", reply.status));
     }
@@ -49,16 +62,8 @@ pub(crate) async fn open_stream(
   trusted_base: &str,
 ) -> Result<<ReqwestTransport as Transport>::Stream, String> {
   use crate::protocol::attempt::ReplyStream;
-  let mut target = super::artifact_destinations::validate(url, trusted_base)?;
-  let public = transport
-    .with_default_resolver::<super::artifact_destinations::PublicDns>()
-    .map_err(|e| e.to_string())?;
+  let (mut target, mut selected) = destination(transport, url, trusted_base)?;
   for _ in 0..5 {
-    let selected = if super::artifact_destinations::trusted(&target, trusted_base) {
-      transport
-    } else {
-      &public
-    };
     let stream = selected
       .execute_stream(&Call {
         method: Method::Get,
@@ -74,7 +79,7 @@ pub(crate) async fn open_stream(
     let location = crate::protocol::attempt::find_header(stream.get_headers(), "location")
       .ok_or("artifact redirect has no location")?;
     let next = target.join(location).map_err(|_| "invalid artifact redirect")?;
-    target = super::artifact_destinations::validate(next.as_str(), trusted_base)?;
+    (target, selected) = destination(transport, next.as_str(), trusted_base)?;
   }
   Err("too many artifact redirects".into())
 }

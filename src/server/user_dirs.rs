@@ -19,9 +19,11 @@ pub fn ensure_config() -> Result<PathBuf, String> {
     .map_err(|error| format!("create {}: {error}", config_dir.display()))?;
   let text = serde_json::to_string_pretty(&json!({"listen": LISTEN, "data_dir": data_dir}))
     .map_err(|error| error.to_string())?;
-  std::fs::write(&path, format!("{text}\n"))
-    .map_err(|error| format!("write {}: {error}", path.display()))?;
-  eprintln!("created {}", path.display());
+  match crate::utils::atomic_file::create_sync(&path, format!("{text}\n").as_bytes()) {
+    Ok(()) => eprintln!("created {}", path.display()),
+    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+    Err(error) => return Err(format!("write {}: {error}", path.display())),
+  }
   Ok(path)
 }
 

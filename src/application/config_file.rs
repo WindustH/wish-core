@@ -88,13 +88,17 @@ fn hash(bytes: &[u8]) -> String {
   hex::encode(Sha256::digest(bytes))
 }
 
-/// Replaces a file whole or not at all, keeping its permissions.
+/// Replaces the configuration whole or not at all without exposing it to other users.
 async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ApplicationError> {
   let permissions =
     tokio::fs::metadata(path).await.map_err(ApplicationError::internal)?.permissions();
-  crate::utils::atomic_file::write_with_permissions(path, bytes, Some(permissions))
-    .await
-    .map_err(ApplicationError::internal)
+  crate::utils::atomic_file::write_with_permissions(
+    path,
+    bytes,
+    Some(crate::utils::atomic_file::config_permissions(permissions)),
+  )
+  .await
+  .map_err(ApplicationError::internal)
 }
 
 /// Where the configuration keeps secrets: items under a path, every entry of the map there or the

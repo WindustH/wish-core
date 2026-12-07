@@ -36,7 +36,10 @@ pub struct HttpClient {
 
 impl HttpClient {
   pub fn new(proxy: Proxy) -> Result<Self, crate::protocol::error::Error> {
-    let builder = pooled_client_builder().connect_timeout(Duration::from_secs(10));
+    // Authentication and custom headers belong to exactly the configured endpoint.
+    let builder = pooled_client_builder()
+      .connect_timeout(Duration::from_secs(10))
+      .redirect(reqwest::redirect::Policy::none());
     let client = apply_proxy(builder, proxy)?.build().map_err(|error| {
       crate::protocol::error::Error::Build(format!("client build failed: {error}"))
     })?;
@@ -64,6 +67,15 @@ impl HttpClient {
     }
     request
   }
+}
+
+fn reject_redirect(response: &reqwest::Response) -> Result<(), Failure> {
+  if response.status().is_redirection() {
+    return Err(StreamableHttpError::UnexpectedServerResponse(
+      "MCP endpoint returned a redirect".into(),
+    ));
+  }
+  Ok(())
 }
 
 fn read_header(
@@ -132,6 +144,7 @@ impl StreamableHttpClient for HttpClient {
       .send()
       .await
       .map_err(StreamableHttpError::Client)?;
+    reject_redirect(&response)?;
     let status = response.status();
     if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
       return Ok(StreamableHttpPostResponse::Accepted);
@@ -214,6 +227,7 @@ impl StreamableHttpClient for HttpClient {
       .send()
       .await
       .map_err(StreamableHttpError::Client)?;
+    reject_redirect(&response)?;
     if response.status() == StatusCode::METHOD_NOT_ALLOWED {
       return Ok(());
     }
@@ -239,6 +253,7 @@ impl StreamableHttpClient for HttpClient {
       request = request.header(LAST_EVENT_ID, id);
     }
     let response = request.send().await.map_err(StreamableHttpError::Client)?;
+    reject_redirect(&response)?;
     if response.status() == StatusCode::METHOD_NOT_ALLOWED {
       return Err(StreamableHttpError::ServerDoesNotSupportSse);
     }

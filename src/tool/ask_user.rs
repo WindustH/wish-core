@@ -56,6 +56,18 @@ enum Reply {
   Skipped,
 }
 
+fn reply_outcome(reply: Option<Reply>) -> ToolOutcome {
+  match reply {
+    Some(Reply::Answered(answers)) => {
+      ToolOutcome::Success(json!({"status":"answered", "answers":answers}))
+    }
+    Some(Reply::Skipped) => ToolOutcome::Success(
+      json!({"status":"skipped", "note":"The user chose not to answer. Continue with your best judgement."}),
+    ),
+    None => ToolOutcome::Cancelled,
+  }
+}
+
 /// What became of an answer.
 pub enum Delivery {
   /// The waiting tool call returned it.
@@ -223,12 +235,7 @@ impl AskUserTool {
     };
     let outcome = tokio::select! {
       biased;
-      reply = &mut receiver => match reply {
-        Ok(Reply::Answered(answers)) => ToolOutcome::Success(json!({"status": "answered", "answers": answers})),
-        Ok(Reply::Skipped) => ToolOutcome::Success(json!({"status": "skipped",
-          "note": "The user chose not to answer. Continue with your best judgement."})),
-        Err(_) => ToolOutcome::Cancelled,
-      },
+      reply = &mut receiver => reply_outcome(reply.ok()),
       _ = expire => {
         let expired = {
           let mut forms = self.forms.lock().unwrap();
@@ -238,18 +245,21 @@ impl AskUserTool {
         };
         if !expired {
           // answer() took the sender and sent while holding the same lock: its answer wins.
-          match receiver.await {
-            Ok(Reply::Answered(answers)) => ToolOutcome::Success(json!({"status":"answered","answers":answers})),
-            Ok(Reply::Skipped) => ToolOutcome::Success(json!({"status":"skipped"})),
-            Err(_) => ToolOutcome::Cancelled,
-          }
+          reply_outcome(receiver.await.ok())
         } else {
         open.keep = true;
         ToolOutcome::Success(json!({"status": "timed_out", "waited_seconds": timeout,
           "note": "No answer came in time. The questions stay open to the user; if they answer later, the answers arrive as a separate message. Continue with your best judgement and say what you assumed."}))
         }
       }
-      _ = control.wait_for_cancellation() => ToolOutcome::Cancelled,
+      _ = control.wait_for_cancellation() => {
+        // answer() takes the sender and sends under this lock. Close admission before checking
+        // which side won, so no successful Delivery::Now can be lost when the receiver drops.
+        let mut forms = self.forms.lock().unwrap();
+        forms.remove(&call.call_id);
+        open.keep = true; // Already removed; do not remove a later form reusing this id.
+        reply_outcome(receiver.try_recv().ok())
+      },
     };
     drop(open);
     (self.changed)();
@@ -486,12 +496,20 @@ fn read_answers(form: &[Question], answers: &[Value]) -> Result<Vec<Value>, Answ
       read.push(entry);
       continue;
     }
+    for field in ["text", "other"] {
+      if answer.get(field).and_then(Value::as_str).is_some_and(|s| s.len() > 16 * 1024) {
+        return Err(invalid(format!("`{field}` exceeds 16 KiB")));
+      }
+    }
     let other = text(answer, "other").map_err(invalid)?;
     let written = text(answer, "text").map_err(invalid)?;
     match question.kind {
       Kind::Choice => {
         let selected = match answer.get("selected") {
           None | Some(Value::Null) => Vec::new(),
+          Some(Value::Array(items)) if items.len() > question.options.len() => {
+            return Err(invalid("too many selections".into()));
+          }
           Some(Value::Array(items)) => items
             .iter()
             .map(|item| item.as_str().map(str::to_owned))

@@ -34,12 +34,22 @@ impl Method {
 /// One HTTP call, already rendered and merged by the layer above.
 ///
 /// Method, absolute URL, merged headers (endpoint plus auth) and the serialized body.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Call {
   pub method: Method,
   pub url: String,
   pub headers: Vec<(String, String)>,
   pub body: bytes::Bytes,
+}
+
+impl std::fmt::Debug for Call {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    // Signed URLs, custom headers, and request bodies can all contain credentials.
+    f.debug_struct("Call")
+      .field("method", &self.method)
+      .field("body_bytes", &self.body.len())
+      .finish_non_exhaustive()
+  }
 }
 
 /// One raw attempt reply: status, headers and the untouched body bytes.

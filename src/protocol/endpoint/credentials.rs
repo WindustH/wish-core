@@ -21,7 +21,7 @@
 ///
 /// Everything past the key is optional because most services address an account by its key alone; a
 /// source that does need more says so when its call is built, rather than defaulting to a guess.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Credentials {
   /// The API key or OAuth token that authenticates the account.
   pub api_key: String,
@@ -117,7 +117,7 @@ impl Credentials {
 ///
 /// The access token authenticates the calls, the refresh token is what the next exchange takes, and
 /// the id token is where a subscription claims who it belongs to.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Tokens {
   /// The token a call is authenticated with.
   pub access_token: String,
@@ -208,5 +208,17 @@ impl CredentialField {
           | CredentialField::SessionToken
       )
     })
+  }
+}
+
+impl std::fmt::Debug for Credentials {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Credentials").finish_non_exhaustive()
+  }
+}
+
+impl std::fmt::Debug for Tokens {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Tokens").finish_non_exhaustive()
   }
 }
