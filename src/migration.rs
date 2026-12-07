@@ -39,6 +39,7 @@ mod m0017_session_parent;
 mod m0018_chat_run_settlement;
 mod m0019_custom_instructions;
 mod m0020_queued_delivery;
+mod m0021_run_budgets;
 
 use crate::utils::atomic_file;
 use rusqlite::Connection;
@@ -58,33 +59,45 @@ pub struct Data<'a> {
   pub wish: Option<&'a Connection>,
 }
 
+type Apply = fn(&mut Data) -> Result<(), String>;
 struct Step {
   summary: &'static str,
-  apply: fn(&mut Data) -> Result<(), String>,
+  apply: Apply,
+  changes_data: bool,
+}
+
+impl Step {
+  const fn data(summary: &'static str, apply: Apply) -> Self {
+    Self { summary, apply, changes_data: true }
+  }
+  const fn fence(summary: &'static str, apply: Apply) -> Self {
+    Self { summary, apply, changes_data: false }
+  }
 }
 
 /// In order: the step at index `i` takes version `i` to `i + 1`.
 const STEPS: &[Step] = &[
-  Step { summary: m0001_mcp_switch::SUMMARY, apply: m0001_mcp_switch::apply },
-  Step { summary: m0002_web_search::SUMMARY, apply: m0002_web_search::apply },
-  Step { summary: m0003_tool_batches::SUMMARY, apply: m0003_tool_batches::apply },
-  Step { summary: m0004_compact_storage::SUMMARY, apply: m0004_compact_storage::apply },
-  Step { summary: m0005_short_outcomes::SUMMARY, apply: m0005_short_outcomes::apply },
-  Step { summary: m0006_standby_lists::SUMMARY, apply: m0006_standby_lists::apply },
-  Step { summary: m0007_skills_switch::SUMMARY, apply: m0007_skills_switch::apply },
-  Step { summary: m0008_compact_management::SUMMARY, apply: m0008_compact_management::apply },
-  Step { summary: m0009_sessions_switch::SUMMARY, apply: m0009_sessions_switch::apply },
-  Step { summary: m0010_group_tables::SUMMARY, apply: m0010_group_tables::apply },
-  Step { summary: m0011_free_groups::SUMMARY, apply: m0011_free_groups::apply },
-  Step { summary: m0012_folders::SUMMARY, apply: m0012_folders::apply },
-  Step { summary: m0013_anthropic_user_agent::SUMMARY, apply: m0013_anthropic_user_agent::apply },
-  Step { summary: m0014_history_delivery::SUMMARY, apply: m0014_history_delivery::apply },
-  Step { summary: m0015_remove_groups::SUMMARY, apply: m0015_remove_groups::apply },
-  Step { summary: m0016_remove_history_search::SUMMARY, apply: m0016_remove_history_search::apply },
-  Step { summary: m0017_session_parent::SUMMARY, apply: m0017_session_parent::apply },
-  Step { summary: m0018_chat_run_settlement::SUMMARY, apply: m0018_chat_run_settlement::apply },
-  Step { summary: m0019_custom_instructions::SUMMARY, apply: m0019_custom_instructions::apply },
-  Step { summary: m0020_queued_delivery::SUMMARY, apply: m0020_queued_delivery::apply },
+  Step::data(m0001_mcp_switch::SUMMARY, m0001_mcp_switch::apply),
+  Step::data(m0002_web_search::SUMMARY, m0002_web_search::apply),
+  Step::data(m0003_tool_batches::SUMMARY, m0003_tool_batches::apply),
+  Step::data(m0004_compact_storage::SUMMARY, m0004_compact_storage::apply),
+  Step::data(m0005_short_outcomes::SUMMARY, m0005_short_outcomes::apply),
+  Step::data(m0006_standby_lists::SUMMARY, m0006_standby_lists::apply),
+  Step::data(m0007_skills_switch::SUMMARY, m0007_skills_switch::apply),
+  Step::data(m0008_compact_management::SUMMARY, m0008_compact_management::apply),
+  Step::data(m0009_sessions_switch::SUMMARY, m0009_sessions_switch::apply),
+  Step::data(m0010_group_tables::SUMMARY, m0010_group_tables::apply),
+  Step::data(m0011_free_groups::SUMMARY, m0011_free_groups::apply),
+  Step::data(m0012_folders::SUMMARY, m0012_folders::apply),
+  Step::data(m0013_anthropic_user_agent::SUMMARY, m0013_anthropic_user_agent::apply),
+  Step::data(m0014_history_delivery::SUMMARY, m0014_history_delivery::apply),
+  Step::data(m0015_remove_groups::SUMMARY, m0015_remove_groups::apply),
+  Step::data(m0016_remove_history_search::SUMMARY, m0016_remove_history_search::apply),
+  Step::data(m0017_session_parent::SUMMARY, m0017_session_parent::apply),
+  Step::fence(m0018_chat_run_settlement::SUMMARY, m0018_chat_run_settlement::apply),
+  Step::fence(m0019_custom_instructions::SUMMARY, m0019_custom_instructions::apply),
+  Step::fence(m0020_queued_delivery::SUMMARY, m0020_queued_delivery::apply),
+  Step::fence(m0021_run_budgets::SUMMARY, m0021_run_budgets::apply),
 ];
 
 /// The format this build reads.
@@ -108,6 +121,14 @@ pub fn run(config_path: &Path) -> Result<(), String> {
     eprintln!("  {}: {}", index + 1, step.summary);
   }
   let backup = back_up(&source, &data_dir, from)?;
+  // Keep the rollback copy even for a fence: the new executable can soon write data the old
+  // executable cannot read. A marker-only step needs no database transactions or second VACUUM.
+  if !STEPS[from as usize..].iter().any(|step| step.changes_data) {
+    write_version(&data_dir, LATEST)?;
+    m0015_remove_groups::cleanup(&data_dir)?;
+    eprintln!("marked current; pre-upgrade copy: {}", backup.display());
+    return Ok(());
+  }
   let open = |name: &str| -> Result<Option<Connection>, String> {
     let path = data_dir.join(name);
     if !path.exists() {
@@ -244,6 +265,9 @@ fn back_up(config: &[u8], data_dir: &Path, from: u32) -> Result<PathBuf, String>
     Connection::open(&source)
       .and_then(|connection| connection.execute("VACUUM INTO ?1", [target.to_string_lossy()]))
       .map_err(|error| format!("back up {name}: {error}"))?;
+  }
+  if data_dir.join(FORMAT_FILE).exists() {
+    write_version(&directory, from)?;
   }
   atomic_file::write_sync(&directory.join("config.json"), config)
     .map_err(|error| format!("back up configuration: {error}"))?;

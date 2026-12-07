@@ -387,11 +387,14 @@ impl Package {
     // session groups at 17. Later formats add settlements, editable instructions and input modes.
     // All use physical schema 4.
     // No global data-dir migration runs here.
+    let first = match kind.as_str() {
+      "session" => 15,
+      "folder" => 16,
+      "session_group" => 17,
+      _ => return Err(version()),
+    };
     if manifest["archive_version"] != 1
-      || !matches!(
-        (format, kind.as_str()),
-        (15..=20, "session") | (16..=20, "folder") | (17..=20, "session_group")
-      )
+      || !(first..=u64::from(crate::migration::LATEST)).contains(&format)
     {
       return Err(version());
     }
