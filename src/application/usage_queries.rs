@@ -2,7 +2,7 @@
 //! and the stream samples beside them. Conversation payloads are never read.
 use crate::application::error::{ApplicationError, blocking};
 use crate::application::{app::App, sampling};
-use crate::storage::calendar::Calendar;
+use crate::storage::calendar;
 use crate::storage::management::{StreamAggregate, StreamSample, Usage, UsageBucket};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -279,12 +279,12 @@ async fn daily(app: Arc<App>, id: Option<String>, query: Daily) -> Result<Value,
   if !(1..=366).contains(&query.days) || !(-840..=840).contains(&query.tz_offset_minutes) {
     return Err(ApplicationError::invalid("invalid days or timezone"));
   }
+  let end = calendar::parse_day_start(&query.end_date)
+    .ok_or_else(|| ApplicationError::invalid("invalid end_date"))?;
   let management = app.management.clone();
   blocking(move || {
     let offset = query.tz_offset_minutes * 60_000;
-    let calendar = Calendar::open()?;
-    let end = calendar.parse_day_start(&query.end_date)?;
-    let last = end.ok_or_else(|| ApplicationError::invalid("invalid end_date"))? - offset;
+    let last = end - offset;
     let first = last - (query.days - 1) * DAY_MS;
     let to = last + DAY_MS;
     let step = query.bucket_ms.unwrap_or(DAY_MS);
@@ -302,7 +302,7 @@ async fn daily(app: Arc<App>, id: Option<String>, query: Daily) -> Result<Value,
     for at in bucket_starts(first, to, DAY_MS) {
       let usage = starting_at(&by_day, at);
       days.push(json!({
-        "date": calendar.format_date(at + offset)?,
+        "date": calendar::format_date(at + offset)?,
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
         "total_tokens": usage.total_tokens,

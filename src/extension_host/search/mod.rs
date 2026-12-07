@@ -2,9 +2,7 @@
 mod client;
 mod source;
 use crate::extensions::shared::read_codecs::SearchCodec;
-pub use crate::extensions::shared::web_search::{
-  Recency, SearchQuery, SearchResult, SearchResults,
-};
+pub use crate::extensions::shared::web_search::{SearchQuery, SearchResult, SearchResults};
 use crate::protocol::{
   endpoint::{Credentials, Draft},
   error::Error,

@@ -48,13 +48,6 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
   let path = match (args.next().as_deref(), args.next(), args.next()) {
     (Some("--config"), Some(path), None) => std::path::PathBuf::from(path),
     (None, None, None) => user_dirs::ensure_config()?,
-    (Some("--help"), None, None) => {
-      println!(
-        "{name} [--config <config.json>]\nRuns Wish: its HTTP API and, when installed beside it, \
-         its web app.\nWithout --config it reads the user's configuration, written on first start."
-      );
-      return Ok(());
-    }
     (Some("--version"), None, None) => {
       println!("{name} {}", env!("CARGO_PKG_VERSION"));
       return Ok(());

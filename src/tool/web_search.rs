@@ -1,9 +1,8 @@
 //! Web search with ordered defaults, explicit provider selection and live discovery.
-use crate::extension_host::search::{Recency, SearchQuery, SearchResults};
-use serde_json::{Value, json};
+use crate::extension_host::search::{SearchQuery, SearchResults};
+use serde_json::json;
 use std::{future::Future, pin::Pin, sync::Arc};
 
-const DEFAULT_RESULTS: usize = 10;
 const MAX_RESULTS: usize = 20;
 const MAX_QUERY_CHARS: usize = 400;
 const MAX_SNIPPET_CHARS: usize = 600;
@@ -42,15 +41,11 @@ impl SearchService {
 
   pub async fn run(
     &self,
-    query: SearchQuery,
+    mut query: SearchQuery,
     provider: Option<String>,
   ) -> Result<crate::extensions::shared::operation::Report, String> {
-    let model = query.model;
-    let mut query = read_query(
-      &json!({"query":query.query,"allowed_domains":query.allowed_domains,"blocked_domains":query.blocked_domains,"recency":query.recency,"max_results":query.limit}),
-    )?;
+    normalize_query(&mut query)?;
     query.conversation = Some(self.conversation.clone());
-    query.model = model;
     let text = query.query.clone();
     let answer = (self.backend)(query, provider).await.map_err(|errors| errors.join("; "))?;
     let rendered = format!("Provider: {}\n{}", answer.provider, render(&text, &answer.results));
@@ -62,58 +57,39 @@ impl SearchService {
   }
 }
 
-fn read_query(arguments: &Value) -> Result<SearchQuery, String> {
-  let query = arguments["query"].as_str().map(str::trim).unwrap_or_default();
-  if query.is_empty() {
+fn normalize_query(query: &mut SearchQuery) -> Result<(), String> {
+  let text = query.query.trim();
+  if text.is_empty() {
     return Err("`query` must be a non-empty string".to_owned());
   }
-  if query.chars().count() > MAX_QUERY_CHARS {
+  if text.chars().count() > MAX_QUERY_CHARS {
     return Err(format!("`query` is longer than {MAX_QUERY_CHARS} characters"));
   }
-  let domains = |name: &str| -> Result<Vec<String>, String> {
-    match &arguments[name] {
-      Value::Null => Ok(Vec::new()),
-      Value::Array(items) if items.len() <= MAX_DOMAINS => items
-        .iter()
-        .map(|item| {
-          item
-            .as_str()
-            .map(|domain| domain.trim().to_ascii_lowercase())
-            .filter(|domain| !domain.is_empty() && !domain.contains(char::is_whitespace))
-            .ok_or_else(|| format!("`{name}` must be a list of domain names"))
-        })
-        .collect(),
-      _ => Err(format!("`{name}` must be a list of at most {MAX_DOMAINS} domain names")),
+  if !(1..=MAX_RESULTS).contains(&query.limit) {
+    return Err(format!("`max_results` must be between 1 and {MAX_RESULTS}"));
+  }
+  if text.len() != query.query.len() {
+    query.query = text.to_owned();
+  }
+  normalize_domains("allowed_domains", &mut query.allowed_domains)?;
+  normalize_domains("blocked_domains", &mut query.blocked_domains)
+}
+
+fn normalize_domains(name: &str, domains: &mut [String]) -> Result<(), String> {
+  if domains.len() > MAX_DOMAINS {
+    return Err(format!("`{name}` must be a list of at most {MAX_DOMAINS} domain names"));
+  }
+  for domain in domains {
+    let trimmed = domain.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+      return Err(format!("`{name}` must be a list of domain names"));
     }
-  };
-  let recency = match arguments["recency"].as_str() {
-    None if arguments["recency"].is_null() => None,
-    None => {
-      return Err("`recency` must be day, week, month or year; omit it for no time filter".into());
+    if trimmed.len() != domain.len() {
+      *domain = trimmed.to_owned();
     }
-    Some("day") => Some(Recency::Day),
-    Some("week") => Some(Recency::Week),
-    Some("month") => Some(Recency::Month),
-    Some("year") => Some(Recency::Year),
-    Some(_) => return Err("`recency` must be day, week, month or year".to_owned()),
-  };
-  let limit = match &arguments["max_results"] {
-    Value::Null => DEFAULT_RESULTS,
-    value => value
-      .as_u64()
-      .filter(|count| (1..=MAX_RESULTS as u64).contains(count))
-      .ok_or_else(|| format!("`max_results` must be between 1 and {MAX_RESULTS}"))?
-      as usize,
-  };
-  Ok(SearchQuery {
-    query: query.to_owned(),
-    allowed_domains: domains("allowed_domains")?,
-    blocked_domains: domains("blocked_domains")?,
-    recency,
-    limit,
-    conversation: None,
-    model: None,
-  })
+    domain.make_ascii_lowercase();
+  }
+  Ok(())
 }
 
 /// The results as the model reads them.

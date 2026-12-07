@@ -1,17 +1,24 @@
-//! SQLite-compatible calendar queries used by usage reports.
+//! UTC calendar conversions for daily usage reports.
 use super::repository_error::RepositoryError;
-/// Dates read and written the way SQLite reads and writes them.
-pub struct Calendar(rusqlite::Connection);
-impl Calendar {
-  pub fn open() -> Result<Self, RepositoryError> {
-    Ok(Self(rusqlite::Connection::open_in_memory()?))
+use chrono::{DateTime, NaiveDate};
+
+/// Unix milliseconds at midnight UTC for a calendar date written as `YYYY-MM-DD`.
+pub fn parse_day_start(date: &str) -> Option<i64> {
+  if date.len() != 10
+    || !date.bytes().enumerate().all(|(i, b)| match i {
+      4 | 7 => b == b'-',
+      _ => b.is_ascii_digit(),
+    })
+  {
+    return None;
   }
-  /// Unix milliseconds at the start of a UTC date, or none when it is not one.
-  pub fn parse_day_start(&self, date: &str) -> Result<Option<i64>, RepositoryError> {
-    Ok(self.0.query_row("SELECT unixepoch(?1)*1000", [date], |r| r.get(0))?)
-  }
-  /// The UTC date at unix milliseconds.
-  pub fn format_date(&self, ms: i64) -> Result<String, RepositoryError> {
-    Ok(self.0.query_row("SELECT date(?1/1000,'unixepoch')", [ms], |r| r.get(0))?)
-  }
+  let date = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+  Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis())
+}
+
+/// The UTC date at Unix milliseconds.
+pub fn format_date(ms: i64) -> Result<String, RepositoryError> {
+  DateTime::from_timestamp_millis(ms)
+    .map(|date| date.date_naive().to_string())
+    .ok_or_else(|| RepositoryError::internal("UTC date out of range"))
 }
