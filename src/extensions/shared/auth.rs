@@ -28,7 +28,8 @@ pub(crate) fn volcengine_visual_call(
   draft: Draft,
 ) -> Result<Call, Error> {
   let endpoint = Endpoint::new(base, path, AuthScheme::None)?;
-  let mut call = endpoint.build_call(draft, credentials, unix_seconds())?;
-  volcengine::sign(&mut call, credentials, "cn-north-1", "cv", unix_seconds())?;
+  let now = unix_seconds();
+  let mut call = endpoint.build_call(draft, credentials, now)?;
+  volcengine::sign(&mut call, credentials, "cn-north-1", "cv", now)?;
   Ok(call)
 }
