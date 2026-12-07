@@ -1,5 +1,6 @@
 //! Supplier-owned media execution contract.
 use crate::extensions::media_runtime::*;
+use crate::extensions::shared::auth;
 use crate::protocol::{
   attempt::Call,
   endpoint::{Credentials, Draft},
@@ -15,10 +16,10 @@ impl MediaDriver for XaiTranscription {
     MediaKind::Transcription
   }
   fn credentials_ready(&self, c: &Credentials) -> bool {
-    super::endpoint::ready(c)
+    auth::bearer_ready(c)
   }
   fn call(&self, base: &str, path: &str, c: &Credentials, d: Draft) -> Result<Call, Error> {
-    super::endpoint::call(base, path, c, d)
+    auth::bearer_call(base, path, c, d)
   }
   fn submission(
     &self,

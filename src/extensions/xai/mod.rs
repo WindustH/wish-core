@@ -59,7 +59,6 @@ pub mod speech;
 
 pub mod video;
 
-pub mod endpoint;
 pub(crate) mod image;
 pub(crate) mod image_tool;
 pub(crate) mod speech_output;

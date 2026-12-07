@@ -1,6 +1,7 @@
 //! Infrastructure reused by extensions; no application or tool orchestration.
 mod artifact_destinations;
 pub(crate) mod artifacts;
+pub(crate) mod auth;
 pub mod image_pixels;
 pub mod images;
 pub(crate) mod jobs;

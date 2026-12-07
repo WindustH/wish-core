@@ -1,4 +1,5 @@
 //! This extension's typed transcription execution.
+use crate::extensions::shared::auth;
 use crate::extensions::transcription_runtime::Transcription;
 use crate::protocol::{
   attempt::Call,
@@ -10,10 +11,10 @@ impl Transcription for super::Transcribe {
     &super::TRANSCRIBE
   }
   fn credentials_ready(&self, c: &Credentials) -> bool {
-    super::endpoint::ready(c)
+    auth::bearer_ready(c)
   }
   fn call(&self, base: &str, path: &str, c: &Credentials, d: Draft) -> Result<Call, Error> {
-    super::endpoint::call(base, path, c, d)
+    auth::bearer_call(base, path, c, d)
   }
   fn result(&self, bytes: &[u8]) -> Result<serde_json::Value, String> {
     super::transcription::result(bytes)

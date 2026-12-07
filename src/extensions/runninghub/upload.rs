@@ -1,4 +1,5 @@
 //! Shared RunningHub resource-upload wire format for image and video tools.
+use crate::extensions::shared::auth;
 use crate::protocol::{attempt::Transport, endpoint::Draft, error::Error};
 use serde_json::Value;
 pub fn upload(bytes: &[u8], mime: &str) -> Result<Draft, Error> {
@@ -54,7 +55,7 @@ pub async fn send(
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
-  let call = super::endpoint::call(base, "/openapi/v2/media/upload/binary", credentials, draft)?;
+  let call = auth::bearer_call(base, "/openapi/v2/media/upload/binary", credentials, draft)?;
   let response = upload_transport.execute(&call).await?;
   let value = crate::protocol::http_error::read_provider_json(response, "runninghub_upload")?;
   let url = uploaded_url(&value)?;

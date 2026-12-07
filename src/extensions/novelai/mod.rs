@@ -113,7 +113,6 @@ pub(crate) fn request_options(model: &str) -> &'static [&'static str] {
     &REQUEST_OPTIONS[..REQUEST_OPTIONS.len() - 1]
   }
 }
-pub mod endpoint;
 
 pub(crate) mod image_driver;
 

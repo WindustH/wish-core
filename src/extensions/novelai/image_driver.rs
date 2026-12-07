@@ -1,5 +1,6 @@
 //! Supplier-owned image execution, preparation and capability policy.
 use crate::extensions::image_runtime::*;
+use crate::extensions::shared::auth;
 use crate::protocol::{
   attempt::Call,
   endpoint::{Credentials, Draft},
@@ -17,7 +18,7 @@ impl ImageDriver for NovelaiImages {
     "novelai"
   }
   fn credentials_ready(&self, c: &Credentials) -> bool {
-    super::endpoint::ready(c)
+    auth::bearer_ready(c)
   }
   fn call(
     &self,
@@ -26,7 +27,7 @@ impl ImageDriver for NovelaiImages {
     credentials: &Credentials,
     draft: Draft,
   ) -> Result<Call, Error> {
-    super::endpoint::call(base, path, credentials, draft)
+    auth::bearer_call(base, path, credentials, draft)
   }
   fn submission(&self, model: &str, prompt: &str, parameters: &Parameters) -> Result<Draft, Error> {
     super::wire::submission(model, prompt, parameters)

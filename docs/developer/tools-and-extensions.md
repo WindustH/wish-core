@@ -24,6 +24,8 @@ Wish separates built-in runtime capabilities (`src/tool/` + `src/task/`) from bu
 
 Search, webpage fetch, image, video, audio, and transcription suppliers live as self-contained packages under `src/extensions/<supplier>/` registered once in `src/extensions/package.rs`. Each package owns its `presets.json`, typed request validation, and `Executable` implementation, returning an erased `Invocation` so `application/` and `session/` contain zero vendor-specific branches.
 
+Suppliers own their paths, query parameters, payloads, and response decoding. Drivers with identical authentication use `extensions/shared/auth.rs` to turn a `Draft` into a `Call`: plain Bearer for API keys, or Volcengine Visual signing (`cn-north-1` / `cv`) for Jimeng and Xiaoyunque. Provider-specific authentication and required headers stay with the supplier; the shared helper does not send requests.
+
 Shared host runtimes enforce two key safety invariants:
 - **Paid media safety**: Image, video, audio, and transcription runners snapshot `.media-jobs/<job>.json` before submitting a paid request and never automatically retry or fail over after an uncertain outcome (`outcome_unknown`). Recovery downloads serialize under per-job locks, status calls reject model overrides, and Runway ZIP outputs validate headers, CRCs, and expansion limits without extracting or decoding pixels.
 - **Immutable fetch snapshots (`storage/snapshots.rs`)**: Continuation paging cursors bind to immutable snapshots paired with the originating extension and service ID.

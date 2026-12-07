@@ -1,8 +1,9 @@
 //! Supplier-owned image execution, preparation and capability policy.
 use crate::extensions::image_runtime::*;
+use crate::extensions::shared::auth;
 use crate::protocol::{
   attempt::Call,
-  endpoint::{Credentials, Draft},
+  endpoint::{Credentials, Draft, volcengine},
   error::Error,
 };
 use serde_json::Value;
@@ -17,7 +18,7 @@ impl ImageDriver for JimengImages {
     "jimeng"
   }
   fn credentials_ready(&self, c: &Credentials) -> bool {
-    super::endpoint::ready(c)
+    volcengine::ready(c)
   }
   fn call(
     &self,
@@ -26,7 +27,7 @@ impl ImageDriver for JimengImages {
     credentials: &Credentials,
     draft: Draft,
   ) -> Result<Call, Error> {
-    super::endpoint::call(base, path, credentials, draft)
+    auth::volcengine_visual_call(base, path, credentials, draft)
   }
   fn submission(&self, model: &str, prompt: &str, parameters: &Parameters) -> Result<Draft, Error> {
     super::image::submission(model, prompt, parameters, &[])

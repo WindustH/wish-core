@@ -82,7 +82,6 @@ pub const SPEECH: Registration = Registration {
     serde_json::from_value::<Speech>(value).map(Invocation::new).map_err(|e| e.to_string())
   },
 };
-pub mod endpoint;
 pub(crate) mod search;
 pub(crate) mod search_tool;
 pub mod sources;
