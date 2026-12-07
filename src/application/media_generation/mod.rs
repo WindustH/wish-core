@@ -27,6 +27,7 @@ mod jobs;
 mod preflight;
 use config::preset;
 pub use config::{MediaConfig, MediaProvider, presets};
+pub(in crate::application) use jobs::{Caller, Submission};
 pub use jobs::{Request, Scope};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,7 +50,7 @@ pub struct PreparedMedia(State);
 pub struct MediaHub {
   pub(super) pools: crate::application::account_pool::ExtensionPools,
   pub(super) state: RwLock<Arc<State>>,
-  pub(super) permits: tokio::sync::Semaphore,
+  pub(super) permits: Arc<tokio::sync::Semaphore>,
   pub(super) status_permits: tokio::sync::Semaphore,
   pub(super) download_permits: tokio::sync::Semaphore,
   // Job paths serialize recovery. A session directory lock serializes new job reservations.
@@ -68,7 +69,7 @@ impl MediaHub {
         proxy: proxy.clone(),
         transports: Default::default(),
       })),
-      permits: tokio::sync::Semaphore::new(2),
+      permits: Arc::new(tokio::sync::Semaphore::new(2)),
       status_permits: tokio::sync::Semaphore::new(4),
       download_permits: tokio::sync::Semaphore::new(2),
       locks: Default::default(),

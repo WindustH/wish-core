@@ -197,12 +197,15 @@ impl SessionTools {
       Ok(value) => value,
       Err(error) => return ToolOutcome::Failed(error),
     };
+    let submission = crate::application::media_generation::Submission::default();
     let host = host::Adapter {
       tools: self,
       registration,
       services: services_for(registration),
       call_id: &call.call_id,
       model: model.as_deref(),
+      control,
+      submission: &submission,
     };
     match control.run_until_cancelled(invocation.execute(&host)).await {
       Some(Ok(report)) => ToolOutcome::Report {
@@ -217,7 +220,13 @@ impl SessionTools {
       Some(Err(crate::extensions::invocation::Failure::Unknown(error))) => {
         ToolOutcome::Unknown(error)
       }
-      None if matches!(registration.permission, Permission::WebSearch | Permission::WebFetch) => {
+      None
+        if matches!(registration.permission, Permission::WebSearch | Permission::WebFetch)
+          || (matches!(
+            registration.permission,
+            Permission::VideoGeneration | Permission::AudioGeneration
+          ) && !submission.cancel()) =>
+      {
         ToolOutcome::Cancelled
       }
       None => ToolOutcome::Unknown(format!(

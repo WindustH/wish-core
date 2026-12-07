@@ -13,6 +13,8 @@ pub(super) struct Adapter<'a> {
   pub services: Vec<Value>,
   pub call_id: &'a str,
   pub model: Option<&'a str>,
+  pub control: &'a ExecutionControl,
+  pub submission: &'a crate::application::media_generation::Submission,
 }
 impl Adapter<'_> {
   fn require(&self, permission: Permission) -> Result<(), Failure> {
@@ -149,6 +151,8 @@ impl Host for Adapter<'_> {
       }
       let accounts = app.get_service_accounts();
       let hub = if video { &app.videos } else { &app.audio };
+      let admission = owner.admit().map_err(|e| e.to_string())?;
+      let publication = owner.publication().await.map_err(|e| e.to_string())?;
       hub
         .execute_scoped(
           request,
@@ -159,10 +163,19 @@ impl Host for Adapter<'_> {
             video,
             presets: self.registration.service_presets,
           },
+          Some(crate::application::media_generation::Caller {
+            app: &app,
+            control: self.control,
+            submission: self.submission,
+            owner: owner.clone(),
+            leases: (admission, publication),
+          }),
         )
         .await
         .map(Report::json)
-        .map_err(Failure::Rejected)
+        .map_err(|error| {
+          if self.submission.cancel() { Failure::Unknown(error) } else { Failure::Rejected(error) }
+        })
     })
   }
   fn transcribe(&self, request: Box<dyn Transcription>) -> Future<'_> {

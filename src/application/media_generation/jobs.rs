@@ -1,5 +1,85 @@
 use super::*;
-use crate::extension_host::media::video::VideoMode;
+use crate::{
+  application::{app::App, session::SessionSlot},
+  executor::ExecutionControl,
+  extension_host::media::video::VideoMode,
+};
+use std::{future::Future, sync::Mutex};
+use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+pub(in crate::application) struct Caller<'a> {
+  pub app: &'a Arc<App>,
+  pub control: &'a ExecutionControl,
+  pub submission: &'a Submission,
+  pub owner: Arc<SessionSlot>,
+  pub leases: (OwnedRwLockReadGuard<()>, OwnedRwLockReadGuard<()>),
+}
+
+/// The decision to begin is shared with the foreground. Cancellation wins until the writer
+/// claims the send, and cannot drop that writer once it has done so.
+#[derive(Default)]
+pub(in crate::application) struct Submission(Arc<Mutex<Start>>);
+#[derive(Default)]
+enum Start {
+  #[default]
+  Pending,
+  Cancelled,
+  Started,
+}
+impl Start {
+  fn claim(&mut self, control: &ExecutionControl) -> bool {
+    if control.is_cancelled() || !matches!(self, Self::Pending) {
+      return false;
+    }
+    *self = Self::Started;
+    true
+  }
+}
+impl Submission {
+  /// Returns whether the one paid send has been claimed.
+  pub(in crate::application) fn cancel(&self) -> bool {
+    let mut start = self.0.lock().unwrap();
+    if matches!(*start, Start::Started) {
+      return true;
+    }
+    *start = Start::Cancelled;
+    false
+  }
+}
+impl Drop for Submission {
+  fn drop(&mut self) {
+    self.cancel();
+  }
+}
+
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+struct SubmissionDeadline {
+  stop: CancellationToken,
+  deadline: Instant,
+  draining: bool,
+}
+impl SubmissionDeadline {
+  async fn network<F: Future>(&mut self, future: F) -> Result<F::Output, String> {
+    tokio::pin!(future);
+    if !self.draining {
+      tokio::select! {
+        biased;
+        _ = self.stop.cancelled() => {
+          self.deadline = self.deadline.min(Instant::now() + SHUTDOWN_GRACE);
+          self.draining = true;
+        }
+        result = tokio::time::timeout_at(self.deadline, &mut future) => {
+          return result.map_err(|_| "media submission deadline exceeded; outcome unknown".into());
+        }
+      }
+    }
+    tokio::time::timeout_at(self.deadline, future)
+      .await
+      .map_err(|_| "media submission response not received before shutdown; outcome unknown".into())
+  }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,15 +157,16 @@ impl MediaHub {
   ) -> Result<Value, String> {
     let request =
       Request { action: Some("status".into()), job_id: Some(job_id), ..Default::default() };
-    self.execute_scoped(request, "", directory, accounts, Scope { video, presets: &[] }).await
+    self.execute_scoped(request, "", directory, accounts, Scope { video, presets: &[] }, None).await
   }
-  pub async fn execute_scoped(
+  pub(in crate::application) async fn execute_scoped(
     &self,
     request: Request,
     call_id: &str,
     directory: &Path,
     accounts: &AccountRegistry,
     scope: Scope,
+    caller: Option<Caller<'_>>,
   ) -> Result<Value, String> {
     if let Some(model) = &request.model {
       crate::extensions::catalog::validate_model(model)?;
@@ -95,7 +176,7 @@ impl MediaHub {
     if action != "run" && request.model.is_some() {
       return Err("model is only accepted when submitting a new job; existing jobs retain their original model".into());
     }
-    if action == "run" && scope.presets.is_empty() {
+    if action == "run" && (scope.presets.is_empty() || caller.is_none()) {
       return Err("generation requires an extension service scope".into());
     }
     if !matches!(action, "run" | "status" | "list_jobs") {
@@ -140,7 +221,7 @@ impl MediaHub {
       return Err("invalid job_id".into());
     }
     let path = jobs.join(format!("{id}.json"));
-    let _lock = self.locks.lock(&path).await;
+    let lock = self.locks.lock(&path).await;
     let state = self.state.read().unwrap().clone();
     if action == "status" || tokio::fs::try_exists(&path).await.map_err(|e| e.to_string())? {
       let mut job: Job = read_job(&path).await?;
@@ -236,7 +317,7 @@ impl MediaHub {
     if spec.kind != kind {
       return Err("selected provider does not support this media kind".into());
     }
-    let _permit = self.permits.acquire().await.map_err(|e| e.to_string())?;
+    let permit = self.permits.clone().acquire_owned().await.map_err(|e| e.to_string())?;
     let category = if video { "video" } else { "audio" };
     let service = &service;
     let sources = &sources;
@@ -319,9 +400,18 @@ impl MediaHub {
       )
       .await
       .map_err(|e| e.to_string())?;
-    let transport = state.transport(service.proxy_enabled, TransferProfile::Artifact)?;
+    let profile = if video {
+      TransferProfile::VideoSubmission
+    } else if timed_audio {
+      TransferProfile::TimedSpeech
+    } else if buffered_audio {
+      TransferProfile::AudioSubmission
+    } else {
+      TransferProfile::Artifact
+    };
+    let transport = state.transport(service.proxy_enabled, profile)?;
     let now = crate::utils::time::unix_seconds();
-    let mut job = Job {
+    let job = Job {
       id,
       kind,
       mode,
@@ -339,38 +429,36 @@ impl MediaHub {
       error: None,
       next_poll_at: 0,
     };
-    self.reserve_job(&jobs, &path, &mut job).await?;
-    // Once recorded as submitting, cancellation/restart cannot cause automatic resubmission.
-    let result = async {
-      if video {
-        let reply = state
-          .transport(job.service.proxy_enabled, TransferProfile::VideoSubmission)?
-          .execute(&call)
-          .await
-          .map_err(|_| "submission connection failed; outcome unknown".to_owned())?;
+    let reservation = self.reserve_job(&jobs).await?;
+    let Caller { app, control, submission, owner, leases } = caller.expect("run requires caller");
+    let control = control.clone();
+    let start = submission.0.clone();
+    let worker = app.clone();
+    let directory = directory.to_owned();
+    let protocol = spec.protocol;
+    let plan = request.plan;
+    let stop = app.lifecycle.stop.clone();
+    let paid = async move |job: &mut Job| {
+      let mut deadline = SubmissionDeadline {
+        stop,
+        deadline: Instant::now() + Duration::from_secs(600),
+        draining: false,
+      };
+      if video || buffered_audio {
+        let reply = deadline
+          .network(transport.execute(&call))
+          .await?
+          .map_err(|_| "media submission connection failed; outcome unknown".to_owned())?;
         if !reply.is_success() {
-          return Err(format!(
-            "media submission HTTP {}; outcome unknown, do not automatically resubmit",
-            reply.status
-          ));
+          return Err(format!("media submission HTTP {}; outcome unknown", reply.status));
         }
-        let value: Value = serde_json::from_slice(&reply.body)
-          .map_err(|_| "invalid media submission reply".to_owned())?;
-        job.task_id = Some(spec.protocol.task_id(&value)?);
-        job.phase = Phase::Running;
-      } else if buffered_audio {
-        let profile =
-          if timed_audio { TransferProfile::TimedSpeech } else { TransferProfile::AudioSubmission };
-        let reply = state
-          .transport(job.service.proxy_enabled, profile)?
-          .execute(&call)
-          .await
-          .map_err(|_| "audio submission connection failed; outcome unknown".to_owned())?;
-        if !reply.is_success() {
-          return Err(format!("audio submission HTTP {}; outcome unknown", reply.status));
+        if video {
+          let value: Value = serde_json::from_slice(&reply.body)
+            .map_err(|_| "invalid media submission reply".to_owned())?;
+          job.task_id = Some(protocol.task_id(&value)?);
+          job.phase = Phase::Running;
+          return Ok(());
         }
-        let plan = request.plan.clone();
-        let protocol = spec.protocol;
         let completion = crate::utils::blocking::cpu(move || {
           if let Some(plan) = plan {
             plan.decode_audio(&reply.body)
@@ -383,9 +471,9 @@ impl MediaHub {
         match completion {
           crate::extensions::media_runtime::AudioCompletion::Inline { audio, metadata } => {
             job.artifacts =
-              vec![blobs::save_upload(directory, &audio).await.map_err(|e| e.to_string())?];
+              vec![blobs::save_upload(&directory, &audio).await.map_err(|e| e.to_string())?];
             job.timestamps =
-              Some(blobs::save_upload(directory, &metadata).await.map_err(|e| e.to_string())?);
+              Some(blobs::save_upload(&directory, &metadata).await.map_err(|e| e.to_string())?);
             job.phase = Phase::Succeeded;
           }
           crate::extensions::media_runtime::AudioCompletion::Download { audio, subtitles } => {
@@ -395,36 +483,51 @@ impl MediaHub {
           }
         }
       } else {
-        let stream = transport
-          .execute_stream(&call)
-          .await
+        let stream = deadline
+          .network(transport.execute_stream(&call))
+          .await?
           .map_err(|_| "audio submission connection failed; outcome unknown".to_owned())?;
         job.artifacts = vec![
-          save_stream(stream, directory, kind, None, spec.protocol.0.artifact_validator(None))
-            .await?,
+          save_stream(
+            stream,
+            &directory,
+            kind,
+            None,
+            protocol.0.artifact_validator(None),
+            Some(deadline),
+          )
+          .await?,
         ];
         job.phase = Phase::Succeeded;
       }
-      Ok::<_, String>(())
-    }
-    .await;
-    if let Err(error) = result {
-      job.phase = Phase::OutcomeUnknown;
-      job.error = Some(error);
-    }
-    if let Err(error) = save_job(&path, &mut job).await {
-      job.phase = Phase::OutcomeUnknown;
-      job.error = Some(format!(
-        "Submission may have completed, but recording its result failed: {error}. Do not resubmit; reconcile job {}.",
-        job.id
-      ));
-    }
-    Ok(job.view())
+      Ok(())
+    };
+    let handle = app
+      .lifecycle
+      .while_open(|| {
+        app.lifecycle.tasks.spawn(async move {
+          // Neither a dropped HTTP caller nor a cancelled run can release the job, session,
+          // publication or concurrency guards before the receipt writer is finished.
+          let _guards = (lock, permit, owner, leases);
+          submit(
+            &path,
+            job,
+            reservation,
+            || {
+              worker.lifecycle.while_open(|| start.lock().unwrap().claim(&control)).unwrap_or(false)
+            },
+            paid,
+          )
+          .await
+        })
+      })
+      .ok_or("server is shutting down")?;
+    handle.await.map_err(|_| "submission worker stopped; inspect existing jobs before retrying")?
   }
 
-  async fn reserve_job(&self, directory: &Path, path: &Path, job: &mut Job) -> Result<(), String> {
+  async fn reserve_job(&self, directory: &Path) -> Result<OwnedMutexGuard<()>, String> {
     // Count and register under one session lock. Network calls only start after it is released.
-    let _admission = self.locks.lock(directory).await;
+    let admission = self.locks.lock(directory).await;
     tokio::fs::create_dir_all(directory).await.map_err(|e| e.to_string())?;
     let mut entries = tokio::fs::read_dir(directory).await.map_err(|e| e.to_string())?;
     let mut active = 0;
@@ -441,7 +544,7 @@ impl MediaHub {
         }
       }
     }
-    save_job(path, job).await
+    Ok(admission)
   }
 
   async fn advance(
@@ -536,6 +639,7 @@ impl MediaHub {
               job.kind,
               job.artifact_mime.as_deref(),
               spec.protocol.0.artifact_validator(job.artifact_mime.as_deref()),
+              None,
             )
             .await?,
           ];
@@ -579,13 +683,22 @@ async fn save_stream<S: ReplyStream>(
   kind: MediaKind,
   expected_mime: Option<&str>,
   validator: Option<media::Validator>,
+  deadline: Option<SubmissionDeadline>,
 ) -> Result<blobs::Blob, String> {
   if !stream.is_success() {
     return Err(format!("media transfer HTTP {}", stream.get_status()));
   }
-  let chunks = Box::pin(futures_util::stream::try_unfold(stream, |mut stream| async move {
-    Ok::<_, crate::protocol::error::Error>(stream.next().await?.map(|chunk| (chunk, stream)))
-  }));
+  let chunks = Box::pin(futures_util::stream::try_unfold(
+    (stream, deadline),
+    |(mut stream, mut deadline)| async move {
+      let chunk = match deadline.as_mut() {
+        Some(deadline) => deadline.network(stream.next()).await?,
+        None => stream.next().await,
+      }
+      .map_err(|error| error.to_string())?;
+      Ok::<_, String>(chunk.map(|chunk| (chunk, (stream, deadline))))
+    },
+  ));
   media::save_validated(
     directory,
     chunks,
@@ -595,6 +708,33 @@ async fn save_stream<S: ReplyStream>(
   )
   .await
   .map_err(|e| e.to_string())
+}
+/// Keep the initial write and final receipt in the same writer. Never timeout or race the
+/// atomic rename; only the network reads have a deadline.
+async fn submit(
+  path: &Path,
+  mut job: Job,
+  reservation: OwnedMutexGuard<()>,
+  start: impl FnOnce() -> bool,
+  paid: impl AsyncFnOnce(&mut Job) -> Result<(), String>,
+) -> Result<Value, String> {
+  save_job(path, &mut job).await?;
+  drop(reservation);
+  if !start() {
+    job.phase = Phase::Failed;
+    job.error = Some("cancelled before submission".into());
+    save_job(path, &mut job).await?;
+    return Ok(job.view());
+  }
+  if let Err(error) = paid(&mut job).await {
+    job.phase = Phase::OutcomeUnknown;
+    job.error = Some(error);
+  }
+  if let Err(error) = save_job(path, &mut job).await {
+    eprintln!("media job {}: failed to record submission receipt: {error}", job.id);
+    job.phase = Phase::OutcomeUnknown;
+  }
+  Ok(job.view())
 }
 async fn save_job(path: &Path, job: &mut Job) -> Result<(), String> {
   job.updated_at = crate::utils::time::unix_seconds();
@@ -699,3 +839,6 @@ async fn source_urls(
   }
   Ok(sources)
 }
+
+#[cfg(test)]
+mod tests;
