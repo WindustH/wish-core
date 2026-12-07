@@ -6,12 +6,12 @@ use axum::{http::HeaderMap, middleware::Next, response::IntoResponse};
 use serde_json::json;
 use std::sync::Arc;
 
-pub(super) const VERSION: u32 = 2;
+pub(super) const VERSION: u32 = 3;
 const HEADER: &str = "x-wish-api-contract";
 
 pub(super) fn require(headers: &HeaderMap) -> Result<(), ApiError> {
   let mut values = headers.get_all(HEADER).iter();
-  if values.next().and_then(|v| v.to_str().ok()) == Some("2") && values.next().is_none() {
+  if values.next().and_then(|v| v.to_str().ok()) == Some("3") && values.next().is_none() {
     Ok(())
   } else {
     Err(

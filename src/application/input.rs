@@ -32,10 +32,6 @@ pub struct Input {
   // Omitted and explicit steer share the same request fingerprint as older clients.
   #[serde(default, skip_serializing_if = "InputMode::is_steer")]
   pub mode: InputMode,
-  #[serde(default)]
-  // Legacy clients may still send this hint; backend run policy is authoritative.
-  #[serde(rename = "background_shell", skip_serializing)]
-  pub _background_shell: bool,
   pub text: String,
   #[serde(default)]
   pub attachments: Vec<Attachment>,
@@ -238,7 +234,6 @@ impl InitialInput {
         text: self.text,
         attachments,
         metadata: Value::Null,
-        _background_shell: false,
       },
     )
     .await

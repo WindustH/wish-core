@@ -2,14 +2,14 @@
 
 [Wish Web](https://github.com/WindustH/wish-web) uses HTTP JSON and SSE operator routes under `/api`. The authenticated discovery endpoint is `GET /api/version`; scoped shell routes keep their `/api` paths. `/health`, `/version`, and static web assets sit outside `/api`.
 
-## Operator pairing (contract 2)
+## Operator pairing (contract 3)
 
-Discover the protocol with `GET /api/version` (authenticate normally; no contract header needed). Check the integer `api_contract: 2` and required capabilities such as `session_custom_instructions: true` before operating. Send exactly one `X-Wish-Api-Contract: 2` header on each operator request, including streams, uploads and ticket issuance. A missing, duplicate or incorrect contract returns `409` / `client.api_contract_mismatch` after authentication. URLs stay under `/api/` regardless of contract; do not retry failed writes at alternative paths.
+Discover the protocol with `GET /api/version` (authenticate normally; no contract header needed). Check the integer `api_contract: 3` before operating. Send exactly one `X-Wish-Api-Contract: 3` header on each operator request, including streams, uploads and ticket issuance. A missing, duplicate or incorrect contract returns `409` / `client.api_contract_mismatch` after authentication. URLs stay under `/api/` regardless of contract; do not retry failed writes at alternative paths.
 
 ```sh
 # Use your own trusted origin and configured operator token. Omit Authorization for tokenless loopback Core.
-curl -H 'X-Wish-Api-Contract: 2' -H 'Authorization: Bearer <operator-token>' https://wish.example/api/version
-curl -H 'X-Wish-Api-Contract: 2' -H 'Authorization: Bearer <operator-token>' https://wish.example/api/status
+curl -H 'X-Wish-Api-Contract: 3' -H 'Authorization: Bearer <operator-token>' https://wish.example/api/version
+curl -H 'X-Wish-Api-Contract: 3' -H 'Authorization: Bearer <operator-token>' https://wish.example/api/status
 ```
 
 `GET /health`, bare `GET /version`, and CORS preflights keep their existing probe behavior; they do not establish pairing. CLI calls using a verified **session** bearer continue to use `/api/sessions/{id}/commands/{name}`, `/task`, `/mcp/*`, `/skills*`, and `/peers*`. Session-scope authorization still applies; in particular `/parent` and `/archive` are exempt only when the caller is a verified bridge actor rather than an operator. A verified short-lived download grant can independently authorize exact `GET`/`HEAD` for its blob, archive download or export; unsigned reads require the operator path and header. Tokenless instances issue these grants too, and restart invalidates them. Browser/terminal WebSocket upgrades use their scoped single-use tickets instead of custom headers on the upgrade request. Preview origins retain their existing preview authorization. None of these exceptions grants operator access.
@@ -119,7 +119,7 @@ A folder archive uses `kind: "folder"`. Its `folders.json` contains the root ID,
 | `POST` | `/api/sessions/{id}/fork`, `/generate-name` | Fork active context; suggest title (`first_message` or `context`) |
 | `GET` | `/api/sessions/{id}/environment` | Public `$WISH_*` aliases (`WISH_BLOB_ROOT`, `WISH_TMPDIR`, `WISH_BLOB_ID_*`, `WISH_SESSION_ID_*`) |
 | `PUT` | `/api/sessions/{id}/config`, `/metadata`, `/cwd`, `/shell`, `/tools` | Update session config, metadata, cwd, shell, or capability delivery |
-| `POST` | `/api/sessions/{id}/input`, `/messages`, `/run`, `/interrupt`, `/compact` | Enqueue input (`background_shell: true` supported), run, stop, or compact |
+| `POST` | `/api/sessions/{id}/input`, `/messages`, `/run`, `/interrupt`, `/compact` | Enqueue input, run, stop, or compact |
 | `POST`, `GET` | `/api/sessions/{id}/context/clear`, `/context/inspect` | Reset context keeping fixed instructions; inspect projected request |
 | `PATCH`, `DELETE` | `/api/sessions/{id}/queue/{entry}` | Reorder or cancel pending queue item |
 | `POST` | `/api/sessions/{id}/answer`, `/ask` | Reply/skip `ask_user` card; ask stateless BTW side question |
@@ -167,23 +167,18 @@ To create a session and send an initial prompt atomically—especially with larg
 
 Retrying with the same `request_id` is idempotent (`409` if reused with different content).
 
-For subsequent turns, `POST /api/sessions/{id}/input` queues input and starts execution when idle (`202 {"entry", "first_user_message"}`). Include `"background_shell": true` to move any blocking foreground shell commands to the background so the model handles your new message right away.
+For subsequent turns, `POST /api/sessions/{id}/input` queues input and starts execution when idle (`202 {"entry", "first_user_message"}`). Use `mode: "queue"` for delivery after the current run; steering and foreground shell policy are handled by Core. Send the same `request_id` and body for a safe retry.
 
 While a session runs, `PATCH /api/sessions/{id}` (with `If-Match: <revision>`) still accepts renames or model/reasoning/output-cap changes, queuing model updates as `pending_selection` for the next model turn.
 
 ### Per-session custom instructions
-
-`GET /api/version` (also `GET /version`) advertises `"session_custom_instructions": true`
-when the server explicitly supports this API. Check this flag independently of queue support.
-Some older builds supported the API without advertising it, so a missing flag is not an explicit denial.
 
 Send `custom_instructions` as a top-level string in `POST /api/sessions` or
 `PATCH /api/sessions/{id}`. Include `If-Match: <revision>` when updating instructions;
 an empty string clears them. For an existing session, use `status.custom_instructions`
 from `GET /api/sessions/{id}`: a string (including `""`) is known; `null` means legacy
 instructions are ambiguous, and editing them returns `409` (`session.instructions_legacy_ambiguous`).
-The capability flag describes the API, not whether a particular session can be edited;
-for example, running sessions can reject the edit. The field is not included in session list rows.
+Running sessions can reject the edit. The field is not included in session list rows.
 
 ### Parent sessions and subagents
 

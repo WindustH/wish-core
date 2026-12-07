@@ -108,8 +108,7 @@ Each key under `providers.<id>` configures a model provider.
 Search, fetch, image generation, video generation, audio generation and transcription
 support the same ordered `credential_ids` binding. Omit `credential_id` entirely when
 using a pool. Use one account preset throughout the pool and keep the service's existing
-credential requirements. Each of `/api/{search,fetch,image,media}-presets` advertises
-`extension_account_pools: true`; clients should leave these bindings alone on older Cores.
+credential requirements. Pool support is part of the operator contract.
 
 Read-only calls can switch accounts. Once a backup succeeds it remains preferred for
 that service, even after the first account recovers. Global authentication cooldowns

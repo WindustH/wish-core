@@ -52,16 +52,19 @@ use std::sync::Arc;
 pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
   let preview_proxy = website::Proxy::new(app.clone());
   let operator = Router::new()
-    .route("/sessions/{id}/delete-preview",get(manage::delete_preview))
+    .route("/sessions/{id}/delete-preview", get(manage::delete_preview))
     .route("/sessions/{id}/export", post(archives::export))
     .route("/exports/{id}", get(archives::download_export))
     .route("/archives", get(archives::list))
     .route("/archives/{id}", get(archives::detail).delete(archives::remove))
     .route("/archives/{id}/download-grant", post(archives::download_grant))
     .route("/archives/{id}/download", get(archives::download))
-    .route("/archives/{id}/restore-preview",get(archives::restore_preview))
-    .route("/archives/{id}/restore",post(archives::restore).layer(axum::extract::DefaultBodyLimit::max(8192)))
-    .route("/archive-restores/{id}",get(archives::restore_status))
+    .route("/archives/{id}/restore-preview", get(archives::restore_preview))
+    .route(
+      "/archives/{id}/restore",
+      post(archives::restore).layer(axum::extract::DefaultBodyLimit::max(8192)),
+    )
+    .route("/archive-restores/{id}", get(archives::restore_status))
     .route("/status", get(status::status))
     .route("/events", get(status::events))
     .route("/storage", get(storage::storage))
@@ -86,7 +89,7 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route(
       "/image-presets",
       get(|| async {
-        Json(serde_json::json!({"extension_account_pools":true,"presets": crate::application::image_generation::presets()}))
+        Json(serde_json::json!({"presets": crate::application::image_generation::presets()}))
       }),
     )
     .route("/fetch-presets", get(|| async { Json(crate::application::fetch::presets()) }))
@@ -96,8 +99,6 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route("/video-generation", get(search::videos))
     .route("/audio-generation", get(search::audio))
     .route("/audio-transcription", get(search::asr))
-    .route("/search", get(search::list))
-    .route("/fetch", get(search::fetch_list))
     .route("/search/providers", get(search::list))
     .route("/search/providers/{id}/check", post(search::check))
     .route("/providers", get(providers::list))
@@ -170,7 +171,7 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route(
       "/media-presets",
       get(|| async {
-        Json(serde_json::json!({"extension_account_pools":true,"presets": crate::application::media_generation::presets()}))
+        Json(serde_json::json!({"presets": crate::application::media_generation::presets()}))
       }),
     )
     .route("/sessions/{id}/blobs/{blob}", get(content::download).delete(content::delete))
@@ -269,9 +270,6 @@ async fn version() -> impl IntoResponse {
     Json(json!({
       "name": "wish",
       "version": env!("CARGO_PKG_VERSION"),
-      "input_request_id": true,
-      "input_queue_mode": true,
-      "session_custom_instructions": true,
       "api_contract": api_contract::VERSION,
     })),
   )

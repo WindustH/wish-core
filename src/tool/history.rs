@@ -37,12 +37,10 @@ struct ReadArgs {
   after: usize,
 }
 
-/// `history_query`'s arguments. `page` is a legacy form outside the schema, still read.
+/// `history_query`'s arguments.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QueryArgs {
-  #[serde(default)]
-  page: Option<HistoryPageRequest>,
   #[serde(default)]
   limit: Option<usize>,
   #[serde(default)]
@@ -54,14 +52,10 @@ struct QueryArgs {
 }
 impl QueryArgs {
   fn into_operation(self) -> Operation {
-    let page = if let Some(page) = self.page {
-      page
-    } else {
-      HistoryPageRequest {
-        limit: self.limit.unwrap_or(50),
-        order: self.order.unwrap_or_default(),
-        cursor: self.cursor,
-      }
+    let page = HistoryPageRequest {
+      limit: self.limit.unwrap_or(50),
+      order: self.order.unwrap_or_default(),
+      cursor: self.cursor,
     };
     Operation::Query { page, filter: Box::new(self.filter) }
   }
@@ -256,11 +250,7 @@ fn render_result(output: &Value, arguments: &Value, command: bool) -> String {
     if !next.is_object() {
       next = json!({});
     }
-    if next["page"].is_object() {
-      next["page"]["cursor"] = cursor.clone();
-    } else {
-      next["cursor"] = cursor.clone();
-    }
+    next["cursor"] = cursor.clone();
     // JSON can contain apostrophes in user filters; quote the complete argument for POSIX shells.
     let quoted = next.to_string().replace('\'', "'\"'\"'");
     if command {
