@@ -332,11 +332,9 @@ impl ManagementStore {
   pub fn leftover_usage(&self) -> Result<LeftoverUsage, RepositoryError> {
     let db = self.lock()?;
     let count = |table: &str| {
-      db.query_row(
-        &format!("SELECT count(*) FROM {table} WHERE {ORPHANED_USAGE}"),
-        [],
-        |row| row.get::<_, i64>(0),
-      )
+      db.query_row(&format!("SELECT count(*) FROM {table} WHERE {ORPHANED_USAGE}"), [], |row| {
+        row.get::<_, i64>(0)
+      })
     };
     Ok(LeftoverUsage {
       calls: count("calls")? as u64,
@@ -348,9 +346,8 @@ impl ManagementStore {
   pub fn prune_usage(&self) -> Result<LeftoverUsage, RepositoryError> {
     let mut db = self.lock()?;
     let tx = db.transaction()?;
-    let delete = |table: &str| {
-      tx.execute(&format!("DELETE FROM {table} WHERE {ORPHANED_USAGE}"), [])
-    };
+    let delete =
+      |table: &str| tx.execute(&format!("DELETE FROM {table} WHERE {ORPHANED_USAGE}"), []);
     let pruned = LeftoverUsage {
       calls: delete("calls")? as u64,
       stream_samples: delete("stream_samples")? as u64,

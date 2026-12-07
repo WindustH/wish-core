@@ -94,7 +94,7 @@ async fn stage_selection(
 /// What a config change does to the descriptor's provider.
 enum Selection {
   /// Staged, for an encrypted item to be translated at the next run boundary.
-  Staged(PendingSelection),
+  Staged(Box<PendingSelection>),
   /// Made now.
   Made(String),
 }
@@ -155,7 +155,7 @@ async fn update_idle(
       // translated at the next run boundary, while the current provider can still read it.
       let conversation = session.build_request()?.conversation;
       if conversation.iter().any(|message| compaction_item::needs_handoff(message, &provider)) {
-        selection = Some(Selection::Staged(PendingSelection { provider, config }));
+        selection = Some(Selection::Staged(Box::new(PendingSelection { provider, config })));
       } else {
         immediate = Some(config);
         selection = Some(Selection::Made(provider));
@@ -166,7 +166,7 @@ async fn update_idle(
         next.name = name;
       }
       match selection {
-        Some(Selection::Staged(pending)) => next.pending_selection = Some(pending),
+        Some(Selection::Staged(pending)) => next.pending_selection = Some(*pending),
         Some(Selection::Made(provider)) => {
           next.provider = provider;
           next.pending_selection = None;
