@@ -1,5 +1,5 @@
 //! Extracts the session bridge credential from an HTTP request.
-use super::api_contract::Surface;
+use super::api_contract;
 use crate::{
   application::{app::App, session::Descriptor},
   server::error::ApiError,
@@ -17,7 +17,7 @@ pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Shared endpoints check the authenticated caller before extracting the body. Only a verified
-/// scoped session actor skips the operator's versioned path and contract requirement.
+/// scoped session actor skips the operator's contract header requirement.
 pub(super) struct ManagementActor(pub Option<Descriptor>);
 
 impl FromRequestParts<Arc<App>> for ManagementActor {
@@ -25,11 +25,7 @@ impl FromRequestParts<Arc<App>> for ManagementActor {
   async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Self::Rejection> {
     let actor = management_actor(app, &parts.headers).await?;
     if actor.is_none() {
-      parts
-        .extensions
-        .get::<Surface>()
-        .ok_or_else(|| ApiError::internal("missing API surface"))?
-        .require(&parts.headers)?;
+      api_contract::require(&parts.headers)?;
     }
     Ok(Self(actor))
   }

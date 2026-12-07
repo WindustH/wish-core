@@ -39,7 +39,7 @@ use crate::server::{
   web::{self, WebFront},
 };
 use axum::{
-  Extension, Json, Router,
+  Json, Router,
   extract::{Request, State},
   http::{HeaderValue, Method, StatusCode, header},
   middleware::{self, Next},
@@ -241,23 +241,13 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route("/sessions/{id}/peers/{target}/send", post(peers::send))
     .route("/sessions/{id}/peers/{target}/parent", post(peers::set_parent))
     .route("/sessions/{id}/peers/{target}/archive", post(peers::archive));
-  use api_contract::Surface;
-  let refuse_old =
-    middleware::from_fn_with_state((app.clone(), Surface::Legacy), api_contract::gate);
-  let require_v1 = middleware::from_fn_with_state((app.clone(), Surface::V1), api_contract::gate);
-  let discovery = Router::new().route("/version", get(version)).route_layer(require_v1.clone());
-  let legacy = operator
-    .clone()
-    .route_layer(refuse_old)
-    .merge(discovery)
-    .merge(mixed.clone().layer(Extension(Surface::Legacy)))
-    .merge(sockets.clone())
-    .merge(scoped);
-  let paired =
-    operator.route_layer(require_v1).merge(mixed.layer(Extension(Surface::V1))).merge(sockets);
+  let operator =
+    operator.route_layer(middleware::from_fn_with_state(app.clone(), api_contract::gate));
+  let discovery = Router::new()
+    .route("/version", get(version))
+    .route_layer(middleware::from_fn_with_state(app.clone(), api_contract::discovery));
   let apis = Router::new()
-    .nest("/api/v1", paired)
-    .nest("/api", legacy)
+    .nest("/api", operator.merge(discovery).merge(mixed).merge(sockets).merge(scoped))
     .layer(middleware::from_fn(compress_json))
     .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024));
   Router::new()

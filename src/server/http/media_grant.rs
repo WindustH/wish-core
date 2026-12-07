@@ -32,7 +32,7 @@ pub async fn grant(
 }
 pub(super) fn package_url(app: &App, path: &str, expires: u64) -> String {
   format!(
-    "/api/v1{path}?expires={expires}&signature={}",
+    "/api{path}?expires={expires}&signature={}",
     hex::encode(signature(app.download_grant_key(), path, expires, None).finalize().into_bytes())
   )
 }
@@ -43,11 +43,7 @@ pub fn authorized(request: &Request, key: &str) -> bool {
   let uri = request.uri().path();
   // Normally the route layer receives a nested URI. Keep the signed path relative
   // to the API so a gateway or existing signed download may retain its prefix.
-  let path = uri
-    .strip_prefix("/api/v1")
-    .filter(|p| p.starts_with('/'))
-    .or_else(|| uri.strip_prefix("/api").filter(|p| p.starts_with('/')))
-    .unwrap_or(uri);
+  let path = uri.strip_prefix("/api").filter(|p| p.starts_with('/')).unwrap_or(uri);
   let parts: Vec<_> = path.split('/').collect();
   let blob = matches!(parts.as_slice(),["","sessions",owner,"blobs",id] if uuid::Uuid::parse_str(owner).is_ok() && crate::storage::blobs::is_blob_id(id));
   let export = matches!(parts.as_slice(),["","exports",id] if uuid::Uuid::parse_str(id).is_ok());
