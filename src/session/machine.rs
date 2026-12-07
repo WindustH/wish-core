@@ -27,12 +27,9 @@ impl Session {
   pub(crate) fn active_generation_id(&self) -> usize {
     self.record.active.0
   }
-  pub(crate) fn advance(
-    &mut self,
-    reached_model_limit: Option<usize>,
-  ) -> Result<SessionAction, SessionError> {
+  pub(crate) fn advance(&mut self) -> Result<SessionAction, SessionError> {
     let claimed = self.deferred_input;
-    self.update(move |transaction| transaction.advance(claimed, reached_model_limit))
+    self.update(move |transaction| transaction.advance(claimed))
   }
   pub(crate) fn accept_response(
     &mut self,
@@ -130,11 +127,7 @@ impl Session {
   }
 }
 impl SessionTransaction<'_, '_> {
-  fn advance(
-    &mut self,
-    claimed: Option<EntryId>,
-    reached_model_limit: Option<usize>,
-  ) -> Result<SessionAction, SessionError> {
+  fn advance(&mut self, claimed: Option<EntryId>) -> Result<SessionAction, SessionError> {
     match self.record.state.clone() {
       SessionState::Idle => Ok(SessionAction::Finished(RunOutcome::Completed)),
       SessionState::Suspended { outcome } => match self.load_event(outcome)?.as_ref() {
@@ -142,17 +135,6 @@ impl SessionTransaction<'_, '_> {
         _ => Err(StorageError::Corrupt("invalid run outcome reference".into()).into()),
       },
       SessionState::Ready { completed_turns, needs_model } => {
-        if let Some(limit) = reached_model_limit {
-          // Check and finish in this transaction, before consuming input. In particular a
-          // concurrently queued message must not slip through as another model turn.
-          let outcome = if needs_model || self.has_permitted_input(claimed)? {
-            RunOutcome::ModelTurnLimit { limit }
-          } else {
-            RunOutcome::Completed
-          };
-          self.finish_run(outcome.clone())?;
-          return Ok(SessionAction::Finished(outcome));
-        }
         self.start_turn(completed_turns, needs_model, claimed)
       }
       SessionState::CallingModel { .. } | SessionState::Compacting { .. } => {

@@ -6,7 +6,7 @@ use crate::{
 pub enum RunOutcome {
   Completed,
   Interrupted,
-  /// Another model turn was due, but this run reached its limit. Resume explicitly or send input.
+  /// Historical format-21 outcome. New runs never stop because of a turn count.
   ModelTurnLimit {
     limit: usize,
   },

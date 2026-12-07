@@ -23,11 +23,13 @@ pub struct RunOptions {
   pub budget: RunBudget,
 }
 
-/// Bounds one run's conversation turns and the continuation of each local summary.
+/// Continuation limits for local summaries only. Conversation runs have no turn ceiling.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunBudget {
-  pub max_model_turns: usize,
+  // Format 21 stored this option. Read and discard it; never apply or re-emit it.
+  #[serde(rename = "max_model_turns", skip_serializing)]
+  _retired_turn_limit: Option<serde::de::IgnoredAny>,
   pub speculative_summary_segments: u32,
   pub speculative_summary_output_tokens: u64,
   pub mandatory_summary_segments: u32,
@@ -36,7 +38,7 @@ pub struct RunBudget {
 impl Default for RunBudget {
   fn default() -> Self {
     Self {
-      max_model_turns: 64,
+      _retired_turn_limit: None,
       speculative_summary_segments: 2,
       speculative_summary_output_tokens: 32_768,
       mandatory_summary_segments: 4,
@@ -47,7 +49,6 @@ impl Default for RunBudget {
 impl RunBudget {
   pub(crate) fn validate(&self) -> Result<(), SessionError> {
     for (field, value, max) in [
-      ("max_model_turns", self.max_model_turns as u64, 256),
       ("speculative_summary_segments", self.speculative_summary_segments.into(), 4),
       ("speculative_summary_output_tokens", self.speculative_summary_output_tokens, 65_536),
       ("mandatory_summary_segments", self.mandatory_summary_segments.into(), 8),

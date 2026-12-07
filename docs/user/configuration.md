@@ -221,17 +221,16 @@ New sessions copy their starting settings from `defaults`:
 - **Execution policy (`defaults.run`)**: `tools` (`"Parallel"` by default, or `"Serial"`) and `background_tools_on_input` (`true`). When you send new input, foreground shell commands get up to one second to finish and return their results inline; commands still running then continue in the background. Explicit background requests, interruption, and hard timeouts remain immediate.
 - **Compaction (`defaults.compaction`)**: Set `trigger_tokens`, `target_tokens` (`< trigger_tokens`), `segment_tokens`, and optional fallback `estimator` (`bytes_per_token: 4.0`, `image_tokens: 2048`). Leave unset (`null`) to disable automatic compaction.
 
-`defaults.run.budget` sets the following positive limits. Missing fields (including in previously saved sessions) use the built-in values below. Values above the hard maximum are rejected.
+There is no model-turn limit on conversation runs. `defaults.run.budget` controls local summaries only. Missing fields (including in previously saved sessions) use the built-in values below. Values above the hard maximum are rejected.
 
 | Field | Default | Hard maximum |
 | --- | ---: | ---: |
-| `max_model_turns` | 64 | 256 |
 | `speculative_summary_segments` | 2 | 4 |
 | `speculative_summary_output_tokens` | 32,768 | 65,536 |
 | `mandatory_summary_segments` | 4 | 8 |
 | `mandatory_summary_output_tokens` | 65,536 | 131,072 |
 
-A run that still needs a model turn at the limit suspends without consuming waiting input; you can resume it or send more input. Output-limit continuations within a conversation turn do not count as additional turns. Summary budgets apply separately to each local summary, not to provider-native compaction. The segment limit includes the initial request. Where supported, an explicit session output cap is lowered to the remaining summary token budget on each request, including the first. An unspecified cap remains unspecified, so Wish does not raise a provider's implicit default. An unknown cap plus missing output usage prevents continuation. Provider-specific cap adjustments and implicit defaults mean these are continuation limits, not guaranteed billing limits.
+Summary budgets apply separately to each local summary, not to provider-native compaction. The segment limit includes the initial request. Where supported, an explicit session output cap is lowered to the remaining summary token budget on each request, including the first. An unspecified cap remains unspecified, so Wish does not raise a provider's implicit default. An unknown cap plus missing output usage prevents continuation. Provider-specific cap adjustments and implicit defaults mean these are continuation limits, not guaranteed billing limits.
 
 If a session's working directory disappears, Wish checks it when reopening the session, before model turns, and before starting shell commands. It switches the session to the current `defaults.cwd`, saves that change, and tells the model which directory disappeared and where subsequent commands will run. It does not recreate the missing directory. If the default is also unavailable, execution reports an error; history remains accessible and you can choose an existing directory in session settings.
 

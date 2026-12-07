@@ -20,14 +20,12 @@ Idle ──(queued input / resume)──▶ Ready
                                       ▼                         ▼
                                  CallingModel                 Idle
 
-interrupt / failure / model turn limit / ToolOutcomeUnknown ──▶ Suspended
+interrupt / failure / ToolOutcomeUnknown ──▶ Suspended
 ```
 
 ## Run loop, boundaries, and cancellation
 
-`executor::run_with_boundary` runs until completion, suspension or the session's configured model-turn limit:
-
-- **Budget**: Each logical conversation call spends one turn, even if it is rejected and automatic context recovery resets the state machine's turn number. A final tool batch settles normally. If another model turn is needed but not permitted, the run suspends with `run.model_turn_limit`, without consuming waiting input. An explicit resume or a new permitted run gets a fresh budget.
+`executor::run_with_boundary` has no model-turn ceiling. It runs until completion, interruption, or a genuine failure/unknown outcome. A stored turn-limit outcome from an older version can be resumed normally.
 
 - **Boundaries**: At the start of each stable iteration, `RunBoundary::apply` runs pending updates. The server's `SelectionBoundary` applies mid-run provider/model switches here, discarding stale standby summaries and executing encrypted-compaction handoffs before the next model turn.
 - **Cancellation**: `run_scoped` creates a child `ExecutionControl` with `CancelOnDrop`. Outer cancellation wakes active model streams and propagates into running tools, so tool implementations must honor `&ExecutionControl` for clean shutdown.
