@@ -11,6 +11,7 @@ pub(crate) fn submission(
   options: &VideoOptions,
   inputs: &[ResolvedInput],
 ) -> Result<(String, Draft), Error> {
+  super::validate_model_path(model)?;
   let invalid = |message: &str| Error::Build(message.into());
   if prompt.trim().is_empty() || prompt.chars().count() > 4100 {
     return Err(invalid("prompt must contain 1..4100 characters"));

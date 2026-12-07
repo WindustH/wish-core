@@ -66,15 +66,22 @@ pub enum VideoStatus {
   Failed,
 }
 
-/// Validate an opaque task identifier before inserting it in a polling URL.
+/// The same opaque identifier contract applies to a submission receipt and a restored job.
+pub fn task_path_segment(task: &str) -> Result<&str, crate::protocol::error::Error> {
+  if !task.is_empty()
+    && task.len() <= 200
+    && task.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+  {
+    Ok(task)
+  } else {
+    Err(crate::protocol::error::Error::Build("invalid video task ID".into()))
+  }
+}
+
 pub fn task_identifier(value: &serde_json::Value) -> Result<String, String> {
   value
     .as_str()
-    .filter(|s| {
-      !s.is_empty()
-        && s.len() <= 200
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    })
+    .and_then(|task| task_path_segment(task).ok())
     .map(str::to_owned)
     .ok_or_else(|| "submission returned no valid task ID; outcome unknown, do not resubmit".into())
 }

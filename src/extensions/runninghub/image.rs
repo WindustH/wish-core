@@ -2,7 +2,8 @@
 use crate::extensions::shared::images::{ImageReply, ImageSource, ReferenceInput};
 use crate::protocol::{endpoint::Draft, error::Error};
 use serde_json::{Map, Value, json};
-pub(crate) fn validate(_model: &str, parameters: &Map<String, Value>) -> Result<(), Error> {
+pub(crate) fn validate(model: &str, parameters: &Map<String, Value>) -> Result<(), Error> {
+  super::validate_model_path(model)?;
   for (key, value) in parameters {
     let valid = match key.as_str() {
       "width" | "height" => value.as_u64().is_some_and(|v| (240..=8192).contains(&v)),

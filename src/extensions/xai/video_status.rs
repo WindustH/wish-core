@@ -1,11 +1,12 @@
 //! Supplier-owned task identity, polling request and completion semantics.
-use crate::extensions::shared::video::{VideoStatus, task_identifier};
+use crate::extensions::shared::video::{VideoStatus, task_identifier, task_path_segment};
 use crate::protocol::{endpoint::Draft, error::Error};
 use serde_json::Value;
 pub fn task_id(value: &Value) -> Result<String, String> {
   task_identifier(&value["request_id"])
 }
 pub fn request(task: &str) -> Result<(String, Draft), Error> {
+  let task = task_path_segment(task)?;
   Ok((format!("/v1/videos/{task}"), Draft::get(Vec::new())))
 }
 pub fn decode(value: &Value) -> Result<VideoStatus, Error> {

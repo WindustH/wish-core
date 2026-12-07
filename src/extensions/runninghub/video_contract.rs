@@ -1,6 +1,7 @@
 //! Supplier-owned video model capabilities and input policy.
 use crate::extensions::shared::video::{InputRole::*, VideoCapabilities, VideoMode::*};
-pub fn capabilities(_model: &str) -> Option<VideoCapabilities> {
+pub fn capabilities(model: &str) -> Option<VideoCapabilities> {
+  super::validate_model_path(model).ok()?;
   let (modes, roles, blobs, notes) = {
     (
       vec![Text, Frames, Reference, Edit, Extend],

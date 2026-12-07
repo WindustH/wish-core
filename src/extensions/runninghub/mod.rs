@@ -16,3 +16,18 @@ pub(crate) mod runninghub_video_driver;
 pub(crate) mod execution;
 
 pub(crate) mod package;
+
+/// Model IDs occupy complete URL path components; namespaced supplier IDs are legitimate.
+fn validate_model_path(model: &str) -> Result<(), crate::protocol::error::Error> {
+  if model.len() <= 256
+    && model.split('/').all(|part| {
+      !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    })
+  {
+    return Ok(());
+  }
+  Err(crate::protocol::error::Error::Build("invalid RunningHub model path".into()))
+}
