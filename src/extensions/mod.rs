@@ -53,3 +53,5 @@ pub(crate) mod transcription_runtime;
 pub(crate) mod invocation;
 
 pub(crate) mod package;
+
+mod web_tool;

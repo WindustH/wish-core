@@ -1,4 +1,4 @@
-//! Erased execution dispatch; each tool retains its own concrete request and implementation.
+//! Erased execution dispatch for concrete tool requests.
 pub use super::shared::operation::{Failure, Report};
 use super::{
   image_runtime::ImageRequest, media_runtime::MediaRequest, shared::web_search::SearchQuery,
