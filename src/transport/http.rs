@@ -124,7 +124,7 @@ pub(crate) fn apply_proxy(
     Proxy::Disabled => builder.no_proxy(),
     Proxy::Manual { url, basic_auth } => {
       let mut rule =
-        reqwest::Proxy::all(&url).map_err(|error| Error::Build(format!("proxy {url}: {error}")))?;
+        reqwest::Proxy::all(&url).map_err(|_| Error::Build("invalid proxy URL".into()))?;
       if let Some((username, password)) = &basic_auth {
         rule = rule.basic_auth(username, password);
       }
@@ -135,22 +135,20 @@ pub(crate) fn apply_proxy(
 
 impl ReqwestTransport {
   /// Sends one request and waits for its response head, within `min(first_byte, total)` of now.
-  ///
-  /// The two lanes differ only in how a head that never came is named, so the caller says:
-  /// `head_timeout` builds that failure. What comes back is the response with the deadline the
-  /// whole attempt must end by, counted from before the request left.
   async fn send_until_head(
     &self,
     call: &Call,
     limits: &Limits,
-    head_timeout: fn(String) -> TransportError,
   ) -> Result<(reqwest::Response, tokio::time::Instant), Error> {
     let total_deadline = tokio::time::Instant::now() + limits.total;
     let headers_deadline = (tokio::time::Instant::now() + limits.first_byte).min(total_deadline);
     match tokio::time::timeout_at(headers_deadline, self.build_request(call)?.send()).await {
       Ok(Ok(response)) => Ok((response, total_deadline)),
-      Ok(Err(error)) => Err(decode_request_error(&error, head_timeout)),
-      Err(_) => Err(head_timeout("no response head within the first-byte limit".to_owned()).into()),
+      Ok(Err(error)) => Err(decode_request_error(&error)),
+      Err(_) => Err(
+        TransportError::AwaitHeaders("no response head within the first-byte limit".to_owned())
+          .into(),
+      ),
     }
   }
 }
@@ -159,8 +157,7 @@ impl Transport for ReqwestTransport {
   type Stream = ReqwestReplyStream;
 
   async fn execute(&self, call: &Call) -> Result<Reply, Error> {
-    let (response, total_deadline) =
-      self.send_until_head(call, &self.limits, TransportError::AwaitHeaders).await?;
+    let (response, total_deadline) = self.send_until_head(call, &self.limits).await?;
     let status = response.status().as_u16();
     let headers = collect_headers(&response);
     let success = is_success_status(status);
@@ -178,13 +175,8 @@ impl Transport for ReqwestTransport {
   async fn execute_stream(&self, call: &Call) -> Result<ReqwestReplyStream, Error> {
     let mut limits = self.limits;
     limits.total = self.stream_total.unwrap_or(limits.total);
-    let head_timeout = if let Some(timeout) = self.deferred_stream_headers {
-      limits.first_byte = timeout;
-      TransportError::AwaitHeaders
-    } else {
-      TransportError::AwaitStreamHeaders
-    };
-    let (response, _) = self.send_until_head(call, &limits, head_timeout).await?;
+    limits.first_byte = self.deferred_stream_headers.unwrap_or(limits.first_byte);
+    let (response, _) = self.send_until_head(call, &limits).await?;
     Ok(ReqwestReplyStream::from_http_response(response, limits))
   }
 }
@@ -285,7 +277,7 @@ impl ReplyStream for ReqwestReplyStream {
 
 /// Maps a `reqwest` failure onto one attempt phase. The message is capped: an upstream must never
 /// be able to flood a log line with text of its own choosing.
-fn decode_request_error(error: &reqwest::Error, head_error: fn(String) -> TransportError) -> Error {
+fn decode_request_error(error: &reqwest::Error) -> Error {
   let message = cap_message(&error.to_string());
   if error.is_builder() {
     Error::Build(message)
@@ -293,7 +285,7 @@ fn decode_request_error(error: &reqwest::Error, head_error: fn(String) -> Transp
     TransportError::Connect(message).into()
   } else {
     // send() has not returned a head yet: preserve that phase for resets/timeouts too.
-    head_error(message).into()
+    TransportError::AwaitHeaders(message).into()
   }
 }
 

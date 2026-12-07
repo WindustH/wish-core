@@ -2,11 +2,8 @@
 //!
 //! The protocol layer defines the attempt contract and the failure vocabulary everything above
 //! matches on; this module holds the network half of it, divided by how far the attempt got. That
-//! division is also the retry judgment, and the judgment is not "was it the network": a failure
-//! before the request left deserves another attempt, and so does a stream whose head never came,
-//! when its caller expects an immediate admission acknowledgement. An upstream that defers its
-//! stream headers may already be generating - and billing - the answer a replay would ask for
-//! again, so its missing head is handed up instead of being retried behind the caller's back.
+//! division is also the retry judgment: a connect failure precedes submission, but a missing
+//! response head does not establish that the upstream rejected a paid request.
 //!
 //! A body that arrived but does not read (framing, ceilings) is not a network failure at all: it is
 //! deterministic, and it lands in [`Error::Malformed`](crate::protocol::error::Error::Malformed).
@@ -24,9 +21,6 @@ pub enum TransportError {
   /// Waiting for the response head: the request did reach the service, and it has not answered yet.
   /// Buffered replies and upstreams with deferred stream headers may already be generating.
   AwaitHeaders(String),
-  /// Waiting for a stream head when the caller expects immediate admission acknowledgement.
-  /// Upstreams that may defer their stream headers use `AwaitHeaders` instead.
-  AwaitStreamHeaders(String),
   /// Reading the body: the service started answering and the answer stopped arriving, or the attempt
   /// outlived the total limit.
   ReadBody(String),
@@ -37,16 +31,9 @@ impl TransportError {
   ///
   /// When nothing of the request left, a fresh attempt costs nothing extra and is the one thing
   /// worth trying. A connect failure still has to be a *transient* one for the retry to be worth
-  /// anything (a name that does not resolve will not start resolving unless time passes), but this
-  /// layer cannot tell those apart from outside, so it considers the whole phase retryable and
-  /// leaves how many attempts that is worth to the caller's policy. A stream whose head never came
-  /// is replaced too: the service had not started answering, and waiting longer on a stuck call
-  /// helps less than a new one, at the rare price of work a silent admission already did.
+  /// anything. Once sent, the call may be billable even before the first response byte.
   pub fn is_retryable(&self) -> bool {
-    match self {
-      TransportError::Connect(_) | TransportError::AwaitStreamHeaders(_) => true,
-      TransportError::AwaitHeaders(_) | TransportError::ReadBody(_) => false,
-    }
+    matches!(self, Self::Connect(_))
   }
 }
 
@@ -55,13 +42,12 @@ impl fmt::Display for TransportError {
     // The phase of the attempt, in words, then the report itself.
     let phase = match self {
       TransportError::Connect(_) => "connect",
-      TransportError::AwaitHeaders(_) | TransportError::AwaitStreamHeaders(_) => "await headers",
+      TransportError::AwaitHeaders(_) => "await headers",
       TransportError::ReadBody(_) => "read body",
     };
     let message = match self {
       TransportError::Connect(message)
       | TransportError::AwaitHeaders(message)
-      | TransportError::AwaitStreamHeaders(message)
       | TransportError::ReadBody(message) => message,
     };
     write!(f, "{phase}: {message}")

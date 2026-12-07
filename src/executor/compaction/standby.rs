@@ -406,11 +406,13 @@ pub(in crate::executor) enum StandbyWait {
 pub(in crate::executor) struct StandbySummarizer<'a, C> {
   caller: &'a C,
   control: &'a ExecutionControl,
+  // Stop opportunistic submissions after a transient failure; mandatory cutover is independent.
+  paused: bool,
   in_flight: Option<BoxFuture<'a, FinishedSummary>>,
 }
 impl<'a, C: ModelCaller> StandbySummarizer<'a, C> {
   pub fn new(caller: &'a C, control: &'a ExecutionControl) -> Self {
-    Self { caller, control, in_flight: None }
+    Self { caller, control, paused: false, in_flight: None }
   }
 
   /// Drops the summary in flight, prepared for settings the session no longer has.
@@ -427,7 +429,8 @@ impl<'a, C: ModelCaller> StandbySummarizer<'a, C> {
     delivered: &mut u64,
     observe: &mut (impl FnMut(&SessionEvent) + Send),
   ) -> Result<(), SessionError> {
-    if self.in_flight.is_some()
+    if self.paused
+      || self.in_flight.is_some()
       || session.get_config().compaction.is_none()
       || self.caller.supports_upstream_compaction()
       || self.control.is_cancelled()
@@ -461,7 +464,10 @@ impl<'a, C: ModelCaller> StandbySummarizer<'a, C> {
     };
     pin_mut!(work);
     match select(task.as_mut(), work.as_mut()).await {
-      Either::Left((summary, _)) => (work.await, Some(summary)),
+      Either::Left((summary, _)) => {
+        self.paused |= summary.transient_failure();
+        (work.await, Some(summary))
+      }
       Either::Right((output, _)) => {
         self.in_flight = Some(task);
         (output, None)
@@ -481,6 +487,7 @@ impl<'a, C: ModelCaller> StandbySummarizer<'a, C> {
     };
     match self.control.run_until_cancelled(task).await {
       Some(summary) => {
+        self.paused |= summary.transient_failure();
         summary.settle(session, delivered, observe)?;
         Ok(StandbyWait::Settled)
       }
@@ -515,6 +522,7 @@ impl<'a, C: ModelCaller> StandbySummarizer<'a, C> {
       };
       if let Some(summary) = summary {
         self.in_flight = None;
+        self.paused |= summary.transient_failure();
         summary.settle(session, delivered, observe)?;
         return Ok(StandbyWait::Settled);
       }
@@ -530,6 +538,9 @@ pub(in crate::executor) struct FinishedSummary {
   outcome: SummaryOutcome,
 }
 impl FinishedSummary {
+  fn transient_failure(&self) -> bool {
+    matches!(&self.outcome, Err(Failure::Outcome(outcome)) if !deterministic_summary_failure(outcome))
+  }
   pub fn settle(
     self,
     session: &mut Session,

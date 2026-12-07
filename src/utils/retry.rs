@@ -44,7 +44,7 @@ impl RetryPolicy {
     let step = if self.linear { u64::from(attempt_no.max(1)) } else { 1 };
     let base = self.delay_ms.saturating_mul(step);
     let jitter = (self.jitter_ms.saturating_mul(step) as f64 * generate_random_unit()) as u64;
-    base.saturating_add(jitter).max(retry_after_ms.unwrap_or(0))
+    base.max(retry_after_ms.unwrap_or(0)).saturating_add(jitter)
   }
 }
 
@@ -140,7 +140,11 @@ fn generate_random_unit() -> f64 {
   let nanos = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .map_or(0, |duration| u64::from(duration.subsec_nanos()) ^ duration.as_secs());
-  let mixed = nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(u64::from(std::process::id()));
+  use std::sync::atomic::{AtomicU64, Ordering};
+  static NONCE: AtomicU64 = AtomicU64::new(0);
+  let mixed = (nanos ^ NONCE.fetch_add(1, Ordering::Relaxed))
+    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    .wrapping_add(u64::from(std::process::id()));
   let shifted = mixed ^ (mixed >> 30);
   ((shifted % (1u64 << 53)) as f64) / ((1u64 << 53) as f64)
 }

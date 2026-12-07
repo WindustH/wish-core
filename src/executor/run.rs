@@ -123,7 +123,9 @@ async fn run_session(
     }
     session.collect_inputs()?;
     deliver_new_events(session, &mut delivered, &mut observe)?;
-    if matches!(session.get_state(), SessionState::Ready { .. })
+    if let SessionState::Ready { needs_model, .. } = session.get_state()
+      && (*needs_model || session.has_queued_input()?)
+      && !control.is_cancelled()
       && let Some(plan) = compaction::find_cutover(session, None)?
     {
       if let StandbyWait::Cancelled = standby.settle(session, &mut delivered, &mut observe).await? {
@@ -149,8 +151,8 @@ async fn run_session(
         // collected at once, and the summary goes on beside the next model call or tool batch.
         return match standby.wait_after_finish(session, &mut delivered, &mut observe).await? {
           StandbyWait::Input => continue,
-          StandbyWait::Settled => Ok(outcome),
-          StandbyWait::Cancelled => finish_interrupted(session, &mut delivered, &mut observe),
+          // advance already committed the terminal outcome. Only the speculative work was cancelled.
+          StandbyWait::Settled | StandbyWait::Cancelled => Ok(outcome),
         };
       }
       SessionAction::CallModel(request) => {

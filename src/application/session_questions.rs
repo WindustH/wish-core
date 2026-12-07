@@ -35,6 +35,9 @@ fn append_ask_messages(
   if input.text.trim().is_empty() {
     return Err(ApplicationError::invalid("question is empty"));
   }
+  if input.text.len() > 128_000 {
+    return Err(ApplicationError::invalid("BTW question is too long"));
+  }
   if input.history.len() > 32
     || input
       .history
@@ -76,7 +79,10 @@ pub async fn ask(
   let mut request = blocking(move || Ok(sender.build_context_snapshot()?)).await?;
   request.stream = input.stream;
   append_ask_messages(&mut request.conversation, input)?;
-  let model = slot.make_model(provider);
+  let model =
+    super::session_model::SessionModel::new(provider, app.data_dir.blobs(&id), |client| {
+      client.clone().with_session_id(id.clone())
+    });
   crate::executor::model::stateless::omit_unsupported_side_call_tools(&model, &mut request);
   let response = app.lifecycle.until_shutdown(model.call(&request)).await??;
   Ok(response)

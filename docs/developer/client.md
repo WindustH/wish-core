@@ -33,7 +33,7 @@ Upstream `Retry-After` headers (capped at 1 hour) raise the wait floor. Observer
 
 `ReqwestTransport` bounds each attempt with `connect` (10 s), `first_byte` (60 s), `idle` (60 s, extended to 1200 s for Gemini), and `total` (300 s buffered, 30 minutes streamed after headers arrive).
 
-Because Google GenerateContent, Vertex, and Antigravity streams may reason and bill before flushing HTTP response headers, the server sets `with_deferred_stream_headers` (a 5-minute head deadline). If that deadline expires, it fails as non-retryable `AwaitHeaders` rather than risking duplicate billing.
+Because Google GenerateContent, Vertex, and Antigravity streams may reason and bill before flushing HTTP response headers, the server sets `with_deferred_stream_headers` (a 5-minute head deadline). For every provider, a timeout or reset while awaiting response headers is non-retryable for a model submission: lack of a reply is not proof of non-admission. TCP/TLS connection failures remain retryable.
 
 ## Gemini native stream recovery
 
