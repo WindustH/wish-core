@@ -242,17 +242,19 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route("/sessions/{id}/peers/{target}/parent", post(peers::set_parent))
     .route("/sessions/{id}/peers/{target}/archive", post(peers::archive));
   use api_contract::Surface;
-  let refuse_old = middleware::from_fn_with_state((app.clone(), Surface::Legacy), api_contract::gate);
+  let refuse_old =
+    middleware::from_fn_with_state((app.clone(), Surface::Legacy), api_contract::gate);
   let require_v1 = middleware::from_fn_with_state((app.clone(), Surface::V1), api_contract::gate);
   let discovery = Router::new().route("/version", get(version)).route_layer(require_v1.clone());
-  let legacy = operator.clone().route_layer(refuse_old)
+  let legacy = operator
+    .clone()
+    .route_layer(refuse_old)
     .merge(discovery)
     .merge(mixed.clone().layer(Extension(Surface::Legacy)))
     .merge(sockets.clone())
     .merge(scoped);
-  let paired = operator.route_layer(require_v1)
-    .merge(mixed.layer(Extension(Surface::V1)))
-    .merge(sockets);
+  let paired =
+    operator.route_layer(require_v1).merge(mixed.layer(Extension(Surface::V1))).merge(sockets);
   let apis = Router::new()
     .nest("/api/v1", paired)
     .nest("/api", legacy)
@@ -272,14 +274,17 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .with_state(app)
 }
 async fn version() -> impl IntoResponse {
-  ([(header::CACHE_CONTROL, "no-store")], Json(json!({
-    "name": "wish",
-    "version": env!("CARGO_PKG_VERSION"),
-    "input_request_id": true,
-    "input_queue_mode": true,
-    "session_custom_instructions": true,
-    "api_contract": api_contract::VERSION,
-  })))
+  (
+    [(header::CACHE_CONTROL, "no-store")],
+    Json(json!({
+      "name": "wish",
+      "version": env!("CARGO_PKG_VERSION"),
+      "input_request_id": true,
+      "input_queue_mode": true,
+      "session_custom_instructions": true,
+      "api_contract": api_contract::VERSION,
+    })),
+  )
 }
 /// Pages from other origins may call a server that requires a token: they cannot
 /// act without knowing it. A server without one answers its own origin only, so
@@ -302,7 +307,9 @@ async fn cross_origin(State(app): State<Arc<App>>, request: Request, next: Next)
     );
     headers.insert(
       header::ACCESS_CONTROL_ALLOW_HEADERS,
-      HeaderValue::from_static("authorization, content-type, if-match, last-event-id, x-wish-api-contract"),
+      HeaderValue::from_static(
+        "authorization, content-type, if-match, last-event-id, x-wish-api-contract",
+      ),
     );
     headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
     // Chrome asks before a public page reaches a server on a private address.
@@ -340,11 +347,7 @@ async fn compress_json(request: Request, next: Next) -> Response {
   {
     return Response::from_parts(parts, body);
   }
-  if !body
-    .size_hint()
-    .exact()
-    .is_some_and(|length| length <= GZIP_MAX_BODY_BYTES as u64)
-  {
+  if !body.size_hint().exact().is_some_and(|length| length <= GZIP_MAX_BODY_BYTES as u64) {
     return Response::from_parts(parts, body);
   }
   let Ok(bytes) = axum::body::to_bytes(body, GZIP_MAX_BODY_BYTES).await else {

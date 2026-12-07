@@ -198,7 +198,11 @@ impl App {
       retired_sessions: Mutex::new(BTreeMap::new()),
       data_dir,
       bearer_token,
-      local_download_key: format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()),
+      local_download_key: format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+      ),
       previews: Default::default(),
       lifecycle,
       bridge,

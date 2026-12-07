@@ -222,6 +222,12 @@ impl SessionSlot {
   }
 
   fn schedule_for(self: &Arc<Self>, app: &Arc<App>, scheduled: Scheduled) {
+    if matches!(scheduled, Scheduled::Steer(_))
+      && let Err(error) = self.check_admission()
+    {
+      eprintln!("skipping scheduled run: {error}");
+      return;
+    }
     let epoch = self.get_schedule_epoch();
     let (slot, app) = (self.clone(), app.clone());
     let tasks = app.lifecycle.tasks.clone();
@@ -534,10 +540,9 @@ impl SessionSlot {
       Ok(()) => {
         if let Some(run) = settlement
           && let Some(app) = self.app.upgrade()
+          && let Err(error) = app.storage.ack_chat_run(Session::build_key(&descriptor.id), run)
         {
-          if let Err(error) = app.storage.ack_chat_run(Session::build_key(&descriptor.id), run) {
-            eprintln!("acknowledging chat run projection: {error}");
-          }
+          eprintln!("acknowledging chat run projection: {error}");
         }
       }
       Err(error) => eprintln!("session index: {error}"),

@@ -39,7 +39,7 @@ pub(super) async fn management_actor(
   app: &App,
   headers: &HeaderMap,
 ) -> Result<Option<Descriptor>, ApiError> {
-  Ok(crate::application::bridge_access::management_actor(app, management_bearer(headers)?).await?)
+  crate::application::bridge_access::management_actor(app, management_bearer(headers)?).await
 }
 
 /// Unlike a tokenless operator request, a malformed or duplicate Authorization header is never

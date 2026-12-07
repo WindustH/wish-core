@@ -300,7 +300,7 @@ impl SessionTools {
     }
     let (mut output, image) = match ViewImageTool.prepare(&call, control).await {
       Ok(prepared) => prepared,
-      Err(outcome) => return outcome,
+      Err(error) => return error.into(),
     };
     let Some(slot) = self.slot.upgrade() else {
       return ToolOutcome::Failed("the session is closed".into());

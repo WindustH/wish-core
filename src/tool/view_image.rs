@@ -19,6 +19,21 @@ pub struct ViewImageTool;
 struct Arguments {
   path: PathBuf,
 }
+
+pub(crate) enum PrepareError {
+  Cancelled,
+  Failed(String),
+}
+
+impl From<PrepareError> for ToolOutcome {
+  fn from(error: PrepareError) -> Self {
+    match error {
+      PrepareError::Cancelled => Self::Cancelled,
+      PrepareError::Failed(message) => Self::Failed(message),
+    }
+  }
+}
+
 impl ViewImageTool {
   pub fn get_specification(&self) -> Tool {
     Tool {
@@ -54,9 +69,9 @@ impl ViewImageTool {
     &self,
     call: &ToolCall,
     control: &ExecutionControl,
-  ) -> Result<(serde_json::Value, Arc<Prepared>), ToolOutcome> {
+  ) -> Result<(serde_json::Value, Arc<Prepared>), PrepareError> {
     if control.is_cancelled() {
-      return Err(ToolOutcome::Cancelled);
+      return Err(PrepareError::Cancelled);
     }
     let parsed =
       super::arguments::normalize(&call.arguments, &self.get_specification().input_schema)
@@ -64,7 +79,7 @@ impl ViewImageTool {
     let args: Arguments = match parsed {
       Ok(args) => args,
       Err(error) => {
-        return Err(ToolOutcome::Failed(super::arguments::error(
+        return Err(PrepareError::Failed(super::arguments::error(
           "view_image",
           error,
           r#"{"path":"/absolute/path/image.png"}"#,
@@ -74,9 +89,9 @@ impl ViewImageTool {
     let path = args.path.clone();
     match control.run_until_cancelled(self.read_image(args)).await {
       Some(result) => result.map_err(|error| {
-        ToolOutcome::Failed(format!("Unable to read image {}: {error}", json!(path)))
+        PrepareError::Failed(format!("Unable to read image {}: {error}", json!(path)))
       }),
-      None => Err(ToolOutcome::Cancelled),
+      None => Err(PrepareError::Cancelled),
     }
   }
 }
@@ -92,7 +107,7 @@ impl ToolExecutor for ViewImageTool {
         }],
         model_text: Some(String::new()),
       },
-      Err(outcome) => outcome,
+      Err(error) => error.into(),
     }
   }
 }
