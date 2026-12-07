@@ -7,6 +7,10 @@ use rusqlite::{Row, params};
 use serde::Serialize;
 use std::{cmp::Reverse, collections::BinaryHeap, sync::atomic::Ordering};
 
+// A provider-level sample has no session. It survives pruning even when the sessions table is empty.
+pub(super) const ORPHANED_USAGE: &str =
+  "session IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = session)";
+
 /// What the calls of one provider and model started within one time bucket add up to.
 pub struct UsageBucket {
   pub provider: String,
@@ -329,7 +333,7 @@ impl ManagementStore {
     let db = self.lock()?;
     let count = |table: &str| {
       db.query_row(
-        &format!("SELECT count(*) FROM {table} WHERE session NOT IN (SELECT id FROM sessions)"),
+        &format!("SELECT count(*) FROM {table} WHERE {ORPHANED_USAGE}"),
         [],
         |row| row.get::<_, i64>(0),
       )
@@ -345,7 +349,7 @@ impl ManagementStore {
     let mut db = self.lock()?;
     let tx = db.transaction()?;
     let delete = |table: &str| {
-      tx.execute(&format!("DELETE FROM {table} WHERE session NOT IN (SELECT id FROM sessions)"), [])
+      tx.execute(&format!("DELETE FROM {table} WHERE {ORPHANED_USAGE}"), [])
     };
     let pruned = LeftoverUsage {
       calls: delete("calls")? as u64,

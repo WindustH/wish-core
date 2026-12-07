@@ -1,5 +1,5 @@
 //! Durable package catalog. A pending session release can be finished after restart.
-use super::{ManagementStore, RepositoryError};
+use super::{ManagementStore, RepositoryError, usage::ORPHANED_USAGE};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -446,7 +446,7 @@ impl UsageSnapshot {
     let tx = db.transaction()?;
     let mut counts = [0; 2];
     for (i, table) in USAGE_TABLES.iter().enumerate() {
-      tx.execute_batch(&format!("CREATE TEMP TABLE old_{table} AS SELECT rowid AS source_row,* FROM main.{table} WHERE session NOT IN(SELECT id FROM sessions)"))?;
+      tx.execute_batch(&format!("CREATE TEMP TABLE old_{table} AS SELECT rowid AS source_row,* FROM main.{table} WHERE {ORPHANED_USAGE}"))?;
       counts[i] = tx.query_row(&format!("SELECT count(*) FROM old_{table}"), [], |r| r.get(0))?;
     }
     tx.commit()?;
@@ -486,7 +486,7 @@ impl UsageSnapshot {
     let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for (i, table) in USAGE_TABLES.iter().enumerate() {
       // EXCEPT compares all original columns as well as rowid, including NULL values.
-      let mismatch:bool=tx.query_row(&format!("SELECT EXISTS(SELECT * FROM old_{table} EXCEPT SELECT rowid,* FROM {table} WHERE rowid IN(SELECT source_row FROM old_{table}) AND session NOT IN(SELECT id FROM sessions))"),[],|r|r.get(0))?;
+      let mismatch:bool=tx.query_row(&format!("SELECT EXISTS(SELECT * FROM old_{table} EXCEPT SELECT rowid,* FROM {table} WHERE rowid IN(SELECT source_row FROM old_{table}) AND {ORPHANED_USAGE})"),[],|r|r.get(0))?;
       if mismatch {
         return Err(RepositoryError::Conflict(
           "usage changed while archiving; retry cleanup".into(),
