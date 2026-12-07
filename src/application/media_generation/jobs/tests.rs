@@ -4,21 +4,106 @@ use crate::{
   executor::tool::ToolExecutor,
   session::{SessionConfig, ToolCall, ToolOutcome},
 };
-use axum::{
-  Json, Router,
-  routing::{get, post},
-};
 use std::{
+  io,
   path::PathBuf,
   sync::atomic::{AtomicUsize, Ordering},
 };
-use tokio::{sync::Notify, task::JoinHandle, time::timeout};
+use tokio::{
+  io::{AsyncReadExt, AsyncWriteExt, BufReader},
+  net::{TcpListener, TcpStream},
+  sync::Notify,
+  task::{JoinHandle, JoinSet},
+  time::timeout,
+};
 
 struct Mock {
   posts: AtomicUsize,
   received: Notify,
   reply: Notify,
 }
+impl Mock {
+  async fn paid_reply(&self) {
+    self.posts.fetch_add(1, Ordering::SeqCst);
+    let reply = self.reply.notified();
+    tokio::pin!(reply);
+    reply.as_mut().enable();
+    self.received.notify_one();
+    reply.await;
+  }
+}
+
+// A fixture-only HTTP/1.1 server. One fixed-size request per connection, no keep-alive,
+// no chunked requests, and a bounded set of workers owned by the listener task.
+async fn serve_mock(listener: TcpListener, mock: Arc<Mock>) {
+  let mut sockets = JoinSet::new();
+  loop {
+    tokio::select! {
+      result = listener.accept(), if sockets.len() < 4 => {
+        let (socket, _) = result.unwrap();
+        let mock = mock.clone();
+        sockets.spawn(async move {
+          let _ = timeout(Duration::from_secs(20), serve_one(socket, &mock)).await;
+        });
+      }
+      _ = sockets.join_next(), if !sockets.is_empty() => {}
+    }
+  }
+}
+
+async fn serve_one(socket: TcpStream, mock: &Mock) -> io::Result<()> {
+  let invalid = || io::Error::other("unexpected media fixture request");
+  let mut socket = BufReader::new(socket);
+  let mut headers = Vec::new();
+  while !headers.ends_with(b"\r\n\r\n") {
+    if headers.len() == 8 * 1024 {
+      return Err(invalid());
+    }
+    headers.push(socket.read_u8().await?);
+  }
+  let mut lines = std::str::from_utf8(&headers).map_err(|_| invalid())?.split("\r\n");
+  let request = lines.next().ok_or_else(invalid)?;
+  let mut size = 0;
+  for line in lines.take_while(|line| !line.is_empty()) {
+    let (name, value) = line.split_once(':').ok_or_else(invalid)?;
+    if name.eq_ignore_ascii_case("transfer-encoding") {
+      return Err(invalid());
+    }
+    if name.eq_ignore_ascii_case("content-length") {
+      size = value.trim().parse::<usize>().map_err(|_| invalid())?;
+    }
+  }
+  if size > 64 * 1024 {
+    return Err(invalid());
+  }
+  let mut body = vec![0; size];
+  socket.read_exact(&mut body).await?;
+  if request.starts_with("POST ") {
+    serde_json::from_slice::<Value>(&body).map_err(|_| invalid())?;
+  }
+  let (content_type, body): (&str, &[u8]) = match request {
+    "POST /v1/videos/generations HTTP/1.1" => {
+      mock.paid_reply().await;
+      ("application/json", br#"{"request_id":"receipt-1"}"#)
+    }
+    "GET /v1/videos/receipt-1 HTTP/1.1" => ("application/json", br#"{"status":"running"}"#),
+    "POST /v1/tts HTTP/1.1" => ("audio/mpeg", b"ID3 mock audio"),
+    _ => return Err(invalid()),
+  };
+  let head = format!(
+    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    body.len()
+  );
+  let socket = socket.get_mut();
+  socket.write_all(head.as_bytes()).await?;
+  // Video delays the whole receipt, whereas audio sends the head and stalls the body.
+  if request == "POST /v1/tts HTTP/1.1" {
+    mock.paid_reply().await;
+  }
+  socket.write_all(body).await?;
+  socket.shutdown().await
+}
+
 struct Fixture {
   root: PathBuf,
   app: Arc<App>,
@@ -32,42 +117,9 @@ impl Fixture {
     std::fs::create_dir(&root).unwrap();
     let mock =
       Arc::new(Mock { posts: AtomicUsize::new(0), received: Notify::new(), reply: Notify::new() });
-    let post_mock = mock.clone();
-    let speech_mock = mock.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-      let router = Router::new()
-        .route(
-          "/v1/videos/generations",
-          post(move |Json(_): Json<Value>| async move {
-            post_mock.posts.fetch_add(1, Ordering::SeqCst);
-            let reply = post_mock.reply.notified();
-            tokio::pin!(reply);
-            reply.as_mut().enable();
-            post_mock.received.notify_one();
-            reply.await;
-            Json(json!({"request_id":"receipt-1"}))
-          }),
-        )
-        .route("/v1/videos/receipt-1", get(|| async { Json(json!({"status":"running"})) }))
-        .route(
-          "/v1/tts",
-          post(move |Json(_): Json<Value>| async move {
-            speech_mock.posts.fetch_add(1, Ordering::SeqCst);
-            let chunks = futures_util::stream::once(async move {
-              let reply = speech_mock.reply.notified();
-              tokio::pin!(reply);
-              reply.as_mut().enable();
-              speech_mock.received.notify_one();
-              reply.await;
-              Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"ID3 mock audio"))
-            });
-            axum::body::Body::from_stream(chunks)
-          }),
-        );
-      axum::serve(listener, router).await.unwrap();
-    });
+    let server = tokio::spawn(serve_mock(listener, mock.clone()));
     let config: Config = serde_json::from_value(json!({
       "data_dir": root.join("data"), "proxy": {"mode":"direct"},
       "accounts":{"mock":{"api_key":"fixture-only"}},
