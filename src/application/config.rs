@@ -7,7 +7,7 @@ use crate::application::{
   provider::ProviderConfig,
   search::SearchConfig,
 };
-use crate::session::{CompactionConfig, RunOptions, SessionConfig};
+use crate::session::{CompactionConfig, RunBudget, RunOptions, SessionConfig};
 use crate::task::{self, ShellCommand};
 use crate::transport::Proxy;
 use serde::{Deserialize, Serialize};
@@ -176,6 +176,7 @@ impl Config {
     self.video_generation.validate(&self.accounts, "video")?;
     self.audio_generation.validate(&self.accounts, "audio")?;
     self.audio_transcription.validate(&self.accounts, "transcription")?;
+    self.defaults.run.budget.validate()?;
     self.usage.validate()
   }
 }
@@ -465,11 +466,14 @@ fn deserialize_default_run<'de, D: serde::Deserializer<'de>>(
   struct Changes {
     tools: Option<crate::session::ToolMode>,
     background_tools_on_input: Option<bool>,
+    #[serde(default)]
+    budget: RunBudget,
   }
   let changes = Changes::deserialize(deserializer)?;
   Ok(RunOptions {
     tools: changes.tools.unwrap_or_default(),
     background_tools_on_input: changes.background_tools_on_input.unwrap_or(true),
+    budget: changes.budget,
   })
 }
 

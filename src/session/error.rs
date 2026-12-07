@@ -28,6 +28,8 @@ pub enum SessionError {
   StaleGeneration,
   #[error("session must be explicitly resumed before running")]
   Suspended,
+  #[error("invalid run budget: {0}")]
+  InvalidRunBudget(String),
   #[error("invalid compaction configuration: {0}")]
   InvalidCompaction(String),
 }

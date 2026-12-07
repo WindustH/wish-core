@@ -4,7 +4,7 @@
 use super::{
   ExecutionControl,
   compaction::{self, StandbySummarizer, StandbyWait},
-  model::{self, ModelCaller, ModelResult},
+  model::{self, ContinuationBudget, ModelCaller, ModelResult},
   observe::deliver_new_events,
   tool::{self, ToolExecutor},
 };
@@ -79,6 +79,7 @@ pub async fn run_with_boundary(
   if matches!(session.get_state(), SessionState::Suspended { .. }) {
     return Err(SessionError::Suspended);
   }
+  session.get_config().run.budget.validate()?;
   run_scoped(session, control, async |session, control| {
     run_session(model_caller, session, tool_executor, control, &mut observe, boundary).await
   })
@@ -111,6 +112,10 @@ async fn run_session(
   // A compacted request can still exceed the provider's real window. Only one automatic
   // recovery is allowed until a conversation call makes progress. A new run may try afresh.
   let mut recovered_context = false;
+  // Count this invocation, not the state machine's turn number (which resets on recovery
+  // and after an idle boundary while waiting for standby work).
+  let max_model_turns = session.get_config().run.budget.max_model_turns;
+  let mut model_turns = 0;
   loop {
     if session.get_state().is_stable() {
       match boundary.apply(session, control, &mut delivered, &mut observe).await? {
@@ -124,6 +129,7 @@ async fn run_session(
     session.collect_inputs()?;
     deliver_new_events(session, &mut delivered, &mut observe)?;
     if let SessionState::Ready { needs_model, .. } = session.get_state()
+      && model_turns < max_model_turns
       && (*needs_model || session.has_queued_input()?)
       && !control.is_cancelled()
       && let Some(plan) = compaction::find_cutover(session, None)?
@@ -141,11 +147,15 @@ async fn run_session(
       standby.discard();
       session.finish_run(RunOutcome::Interrupted)?;
     }
-    let action = session.advance()?;
+    let action = session.advance((model_turns >= max_model_turns).then_some(max_model_turns))?;
     deliver_new_events(session, &mut delivered, &mut observe)?;
 
     match action {
       SessionAction::Finished(outcome) => {
+        if matches!(outcome, RunOutcome::ModelTurnLimit { .. }) {
+          standby.discard();
+          return Ok(outcome);
+        }
         // Never start speculative work at a terminal boundary.
         // A standby summary still in flight never holds back new input: input queued meanwhile is
         // collected at once, and the summary goes on beside the next model call or tool batch.
@@ -156,6 +166,7 @@ async fn run_session(
         };
       }
       SessionAction::CallModel(request) => {
+        model_turns += 1;
         standby.start_next(session, &mut delivered, &mut observe).await?;
         let estimator = session.get_config().compaction.as_ref().map(|config| config.estimator);
         let calling = model::execute_model(
@@ -164,6 +175,7 @@ async fn run_session(
           control,
           Some(session.active_generation_id()),
           estimator,
+          ContinuationBudget::Conversation,
           &mut observe,
         );
         let ((result, observation), summary) = standby.beside(calling).await;
@@ -195,6 +207,7 @@ async fn run_session(
           recovered_context = false;
         }
         if context_rejected
+          && model_turns < max_model_turns
           && !recovered_context
           && session.get_config().compaction.is_some()
           && !control.is_cancelled()
@@ -210,7 +223,9 @@ async fn run_session(
         }
       }
       SessionAction::ExecuteTools(calls) => {
-        standby.start_next(session, &mut delivered, &mut observe).await?;
+        if model_turns < max_model_turns {
+          standby.start_next(session, &mut delivered, &mut observe).await?;
+        }
         let executing = tool::execute_tools(
           tool_executor,
           session,

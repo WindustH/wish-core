@@ -36,6 +36,7 @@ pub async fn compact(
   mut observe: impl FnMut(&SessionEvent) + Send,
 ) -> Result<RunOutcome, SessionError> {
   session.require_stable()?;
+  session.get_config().run.budget.validate()?;
   if session.get_config().compaction.is_none() {
     return Err(SessionError::InvalidCompaction("no compaction budgets configured".into()));
   }

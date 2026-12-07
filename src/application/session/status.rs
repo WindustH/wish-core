@@ -340,6 +340,11 @@ pub fn web_event(event: &SessionEvent) -> Option<Value> {
 pub(super) fn web_outcome(outcome: &RunOutcome) -> Value {
   match outcome {
     RunOutcome::Failed(error) => json!({"Failed": public_run_failure(error)}),
+    RunOutcome::ModelTurnLimit { limit } => json!({"Failed": {
+      "message": format!("This run reached its limit of {limit} model turns. Resume or send new input to continue."),
+      "code": "run.model_turn_limit",
+      "details": {"limit": limit},
+    }}),
     RunOutcome::StreamFailed(partial) => {
       use crate::protocol::model_use::stream::IncompleteReason;
       let reason = match &partial.reason {

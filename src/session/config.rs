@@ -19,7 +19,48 @@ pub struct RunOptions {
   /// Yield running tools to background owners when actionable input is queued.
   #[serde(default)]
   pub background_tools_on_input: bool,
+  #[serde(default)]
+  pub budget: RunBudget,
 }
+
+/// Bounds one run's conversation turns and the continuation of each local summary.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct RunBudget {
+  pub max_model_turns: usize,
+  pub speculative_summary_segments: u32,
+  pub speculative_summary_output_tokens: u64,
+  pub mandatory_summary_segments: u32,
+  pub mandatory_summary_output_tokens: u64,
+}
+impl Default for RunBudget {
+  fn default() -> Self {
+    Self {
+      max_model_turns: 64,
+      speculative_summary_segments: 2,
+      speculative_summary_output_tokens: 32_768,
+      mandatory_summary_segments: 4,
+      mandatory_summary_output_tokens: 65_536,
+    }
+  }
+}
+impl RunBudget {
+  pub(crate) fn validate(&self) -> Result<(), SessionError> {
+    for (field, value, max) in [
+      ("max_model_turns", self.max_model_turns as u64, 256),
+      ("speculative_summary_segments", self.speculative_summary_segments.into(), 4),
+      ("speculative_summary_output_tokens", self.speculative_summary_output_tokens, 65_536),
+      ("mandatory_summary_segments", self.mandatory_summary_segments.into(), 8),
+      ("mandatory_summary_output_tokens", self.mandatory_summary_output_tokens, 131_072),
+    ] {
+      if !(1..=max).contains(&value) {
+        return Err(SessionError::InvalidRunBudget(format!("{field} must be between 1 and {max}")));
+      }
+    }
+    Ok(())
+  }
+}
+
 /// Session settings. Conversation is resolved from the active generation for each call.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +91,7 @@ impl SessionConfig {
   }
   /// Refuses settings no session can run with.
   pub(crate) fn validate(&self) -> Result<(), SessionError> {
+    self.run.budget.validate()?;
     match &self.compaction {
       Some(compaction) => compaction.validate(),
       None => Ok(()),

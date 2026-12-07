@@ -290,7 +290,10 @@ impl SessionTransaction<'_, '_> {
         .collect(),
     )
   }
-  fn has_permitted_input(&mut self, claimed: Option<EntryId>) -> Result<bool, SessionError> {
+  pub(super) fn has_permitted_input(
+    &mut self,
+    claimed: Option<EntryId>,
+  ) -> Result<bool, SessionError> {
     let mut at = self.record.queue_head;
     loop {
       let page = self.store.read_page::<EntryId>(&self.record.queue, at, 64)?;

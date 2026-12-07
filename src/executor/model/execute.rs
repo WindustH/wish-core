@@ -21,6 +21,19 @@ pub(in crate::executor) enum ModelResult {
   Failed(RunOutcome),
 }
 
+/// The continuation policy for a logical call; neither policy changes reported usage.
+#[derive(Clone, Copy)]
+pub(in crate::executor) enum ContinuationBudget {
+  Conversation,
+  Summary { segments: u32, output_tokens: u64 },
+}
+fn cap_output(caller: &impl ModelCaller, request: &mut Request, remaining: u64) {
+  let limit = request.max_output_tokens.map_or(remaining, |limit| limit.min(remaining));
+  request.max_output_tokens = caller
+    .get_model_use_protocol()
+    .map_or(Some(limit), |protocol| protocol.output_token_limit(limit));
+}
+
 /// Calls the model for `request`, continuing past output limits, and returns how the call ended
 /// with its observation. `estimator` estimates each completed request, to calibrate later
 /// estimates by; without one nothing is estimated.
@@ -30,6 +43,7 @@ pub(in crate::executor) async fn execute_model(
   control: &ExecutionControl,
   generation: Option<usize>,
   estimator: Option<TokenEstimator>,
+  budget: ContinuationBudget,
   observe: &mut (impl FnMut(&SessionEvent) + Send),
 ) -> (ModelResult, CallObservation) {
   let started = std::time::Instant::now();
@@ -38,6 +52,10 @@ pub(in crate::executor) async fn execute_model(
   let mut last_request_input_tokens = None;
   let mut last_request_estimated_tokens = None;
   let mut segments = 0;
+  let (max_segments, mut remaining_output) = match budget {
+    ContinuationBudget::Conversation => (8, 262_144u64),
+    ContinuationBudget::Summary { segments, output_tokens } => (segments, output_tokens),
+  };
   let mut stream_recoveries = 0u32;
   loop {
     segments += 1;
@@ -60,12 +78,29 @@ pub(in crate::executor) async fn execute_model(
       last_request_estimated_tokens =
         estimator.map(|estimator| estimator.estimate_request(&continuation.request));
     }
-    if let SegmentResult::OutputLimited(mut partial) = result {
-      if segments >= 8 || usage.output_tokens.unwrap_or_default() >= 262_144 {
-        partial.prepend_replay_messages(std::mem::take(&mut continuation.messages));
+    if let SegmentResult::OutputLimited(partial) = result {
+      let is_summary = matches!(budget, ContinuationBudget::Summary { .. });
+      let spent = match observation.usage.output_tokens.filter(|tokens| *tokens > 0) {
+        Some(tokens) => tokens,
+        // Missing usage must not buy another summary segment for free. Charge its requested
+        // cap, or the entire remainder if no cap could be sent or thinking can lift it.
+        None if is_summary && continuation.request.reasoning.is_none() => continuation
+          .request
+          .max_output_tokens
+          .filter(|limit| *limit > 0)
+          .unwrap_or(remaining_output),
+        None if is_summary => remaining_output,
+        None => 0,
+      };
+      let spent = spent.max(observation.usage.reasoning_tokens.unwrap_or_default());
+      remaining_output = remaining_output.saturating_sub(spent);
+      if segments >= max_segments || remaining_output == 0 {
         result = SegmentResult::Failed(RunOutcome::StreamFailed(Box::new(partial)));
       } else {
         continuation.append_cut_output(partial.get_continuation_messages());
+        if is_summary {
+          cap_output(model_caller, &mut continuation.request, remaining_output);
+        }
         continuation.usage = Some(usage);
         continue;
       }

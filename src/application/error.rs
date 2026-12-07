@@ -211,6 +211,9 @@ impl From<SessionError> for ApplicationError {
   fn from(error: SessionError) -> Self {
     match error {
       SessionError::Storage(e) => e.into(),
+      SessionError::InvalidRunBudget(_) => {
+        Self::invalid(error.to_string()).with_code("config.run_budget_invalid")
+      }
       SessionError::InvalidCompaction(_) => {
         Self::invalid(error.to_string()).with_code("config.compaction_invalid")
       }

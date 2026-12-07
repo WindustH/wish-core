@@ -8,7 +8,7 @@ use super::{
 };
 use crate::executor::{
   ExecutionControl,
-  model::{ModelCaller, ModelResult, execute_model},
+  model::{ContinuationBudget, ModelCaller, ModelResult, execute_model},
   observe::{deliver_new_events, record_and_deliver},
 };
 use crate::{
@@ -33,6 +33,7 @@ use std::future::Future;
 /// A span to summarize, and the call that summarizes it.
 struct StandbySummaryPlan {
   summary_request: Request,
+  budget: ContinuationBudget,
   /// Active entries the summary request repeats before its instruction.
   input_entry_count: u64,
   generation: GenerationId,
@@ -79,7 +80,16 @@ async fn plan_standby_summaries(
   control: &ExecutionControl,
   planning: Planning,
 ) -> Result<Vec<StandbySummaryPlan>, Failure> {
-  let limit = if planning == Planning::Standby { 1 } else { 2 };
+  let budget = session.get_config().run.budget;
+  let (limit, segments, output_tokens) = match planning {
+    Planning::Standby => {
+      (1, budget.speculative_summary_segments, budget.speculative_summary_output_tokens)
+    }
+    Planning::Cutover => {
+      (2, budget.mandatory_summary_segments, budget.mandatory_summary_output_tokens)
+    }
+  };
+  let budget = ContinuationBudget::Summary { segments, output_tokens };
   let Some(config) = session.get_config().compaction.clone() else {
     return Ok(Vec::new());
   };
@@ -164,6 +174,7 @@ async fn plan_standby_summaries(
     constrain_text_call(caller, &mut summary_request);
     plans.push(StandbySummaryPlan {
       summary_request,
+      budget,
       input_entry_count: eligible as u64,
       generation: active.id,
       start: start as u64,
@@ -178,16 +189,15 @@ async fn plan_standby_summaries(
   Ok(plans)
 }
 
-/// Makes the summary call of `plan`. A summary that reaches its output limit continues like a
-/// conversation call does, so the output cap it inherits from the session bounds one segment
-/// rather than the whole summary.
+/// Makes the summary call of `plan`, with its own limit on output-limit continuations.
 async fn execute_standby_summary(
   caller: &impl ModelCaller,
   control: &ExecutionControl,
   plan: StandbySummaryPlan,
 ) -> SummaryOutcome {
   let (result, observation) =
-    execute_model(caller, &plan.summary_request, control, None, None, &mut |_| {}).await;
+    execute_model(caller, &plan.summary_request, control, None, None, plan.budget, &mut |_| {})
+      .await;
   let response = match result {
     ModelResult::Complete(response, _) => response,
     ModelResult::Interrupted(_) => return Err(Failure::Outcome(RunOutcome::Interrupted)),
@@ -239,9 +249,11 @@ fn commit_standby_summary(
   deliver_new_events(session, delivered, observe)
 }
 
-/// Summarizes remaining spans two at a time, for a cutover. Each request repeats the same prefix
-/// and names its own span. They commit in order, since each continues
-/// the standby where the one before it ended; a failure keeps the spans committed before it.
+const MAX_CATCH_UP_BATCHES: usize = 4;
+
+/// Summarizes up to eight remaining spans, two at a time, for a cutover. Each request repeats the
+/// same prefix and names its own span. They commit in order; a failure keeps the spans committed
+/// before it. The cutover then trims the candidate, including any raw tail we didn't summarize.
 pub(super) async fn catch_up(
   caller: &impl ModelCaller,
   session: &mut Session,
@@ -249,7 +261,7 @@ pub(super) async fn catch_up(
   delivered: &mut u64,
   observe: &mut (impl FnMut(&SessionEvent) + Send),
 ) -> Result<(), Failure> {
-  loop {
+  for _ in 0..MAX_CATCH_UP_BATCHES {
     let plans = plan_standby_summaries(caller, session, control, Planning::Cutover).await?;
     if plans.is_empty() {
       break;

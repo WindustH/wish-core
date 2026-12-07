@@ -6,4 +6,4 @@ mod execute;
 pub mod stateless;
 
 pub use caller::{CallResponse, ModelCaller, ModelStream};
-pub(super) use execute::{ModelResult, execute_model};
+pub(super) use execute::{ContinuationBudget, ModelResult, execute_model};

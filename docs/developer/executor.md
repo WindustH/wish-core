@@ -20,12 +20,14 @@ Idle ──(queued input / resume)──▶ Ready
                                       ▼                         ▼
                                  CallingModel                 Idle
 
-interrupt / failure / rejected response / ToolOutcomeUnknown ──▶ Suspended
+interrupt / failure / model turn limit / ToolOutcomeUnknown ──▶ Suspended
 ```
 
 ## Run loop, boundaries, and cancellation
 
-`executor::run_with_boundary` loops without a turn cap until the run completes, suspends, or runs out of work:
+`executor::run_with_boundary` runs until completion, suspension or the session's configured model-turn limit:
+
+- **Budget**: Each logical conversation call spends one turn, even if it is rejected and automatic context recovery resets the state machine's turn number. A final tool batch settles normally. If another model turn is needed but not permitted, the run suspends with `run.model_turn_limit`, without consuming waiting input. An explicit resume or a new permitted run gets a fresh budget.
 
 - **Boundaries**: At the start of each stable iteration, `RunBoundary::apply` runs pending updates. The server's `SelectionBoundary` applies mid-run provider/model switches here, discarding stale standby summaries and executing encrypted-compaction handoffs before the next model turn.
 - **Cancellation**: `run_scoped` creates a child `ExecutionControl` with `CancelOnDrop`. Outer cancellation wakes active model streams and propagates into running tools, so tool implementations must honor `&ExecutionControl` for clean shutdown.
@@ -39,7 +41,8 @@ When a model stops with `MaxOutputLengthExceeded`, `executor/model/execute.rs` c
 
 - Eligible completed text and reasoning are retained using the protocol's output-limit replay rules (discarding partial tool calls and bound signatures).
 - A private in-memory `User` continuation prompt asks the model to continue without entering session history.
-- Continuation stops after **8 segments** or **262,144 accumulated output tokens**, whichever comes first. Usage totals sum across hops while `last_request_input_tokens` tracks only the last completed physical request.
+- Conversation continuation stops after **8 segments** or **262,144 reported output tokens**, whichever comes first. Usage totals sum across hops, remaining unknown if any hop did not report them, while `last_request_input_tokens` tracks only the last completed physical request.
+- Local summaries use separate configurable speculative and mandatory budgets. On a truncated segment without a reported output count, they charge the requested cap (or the remaining budget when there is no supported cap or configured thinking can lift it). These charges never become reported usage. The segment limit also applies to wires that do not accept a token cap.
 
 ## Compaction (`executor/compaction/`)
 
@@ -54,7 +57,7 @@ When upstream compaction isn't available, `StandbySummarizer` stays ahead of the
 
 1. Between turns below `trigger_tokens`, whenever at least `segment_tokens` of closed turns/tool-batches accumulate after `compaction_cursor` (excluding the latest tail), the executor launches a background streamed summary (`Purpose::CompactionSummary`) concurrent with the next model or tool step.
 2. Each summary request repeats the active conversation prefix and tool schemas, preserving cache reuse where supported, but sets tool selection to `None` on wires that support disabling calls. Anthropic Messages supports `none`. Bedrock Converse does not, so summary-only copies omit tools and project historical tool calls/results into ordinary text; the stored conversation is unchanged. A tool response is never executed or committed as a summary and produces an explicit summary error. Only non-empty plain text summaries commit into `standby`; preparation yields cleanly if new user input arrives while it is running. Context handoff calls use the same tool constraint.
-3. At cutover (`Compacting`), remaining spans summarize in batches of two, merge with the raw tail, validate against the active request renderer, trim the oldest complete non-fixed units if still over `target_tokens`, and promote `standby` to `active`.
+3. At cutover (`Compacting`), up to eight remaining spans summarize in batches of two, merge with the raw tail, validate against the active request renderer, trim the oldest complete non-fixed units if still over `target_tokens`, and promote `standby` to `active`.
 
 ### Upstream compaction and handoffs
 

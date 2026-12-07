@@ -6,6 +6,10 @@ use crate::{
 pub enum RunOutcome {
   Completed,
   Interrupted,
+  /// Another model turn was due, but this run reached its limit. Resume explicitly or send input.
+  ModelTurnLimit {
+    limit: usize,
+  },
   /// The response was not accepted. The caller decides whether to continue or compact.
   ModelStopped(Box<Response>),
   Failed(Error),
