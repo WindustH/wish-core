@@ -292,7 +292,7 @@ impl Endpoint {
     let url = self.render_url(&draft, credentials)?;
     let mut headers = self.render_headers(&draft, credentials)?;
     if let AuthScheme::SigV4 = self.auth {
-      sign_sigv4(&mut headers, &url, &draft, credentials)?;
+      sign_sigv4(&mut headers, &url, &draft, credentials, now)?;
     }
     Ok(Call { method: draft.method, url, headers, body: draft.body.into() })
   }
@@ -366,12 +366,13 @@ impl Endpoint {
 /// travels in.
 ///
 /// Bedrock is the one service this crate signs for: its Converse calls and its control plane carry
-/// the same service in their scope, over the URL exactly as rendered.
+/// the same service in their scope. Signing uses the same timestamp as the expiry check.
 fn sign_sigv4(
   headers: &mut Vec<(String, String)>,
   url: &str,
   draft: &Draft,
   credentials: &Credentials,
+  now: u64,
 ) -> Result<(), Error> {
   let signed = sigv4::sign(
     url,
@@ -386,6 +387,7 @@ fn sign_sigv4(
       // and asking for one would refuse the accounts that never had it.
       session_token: credentials.get_field(CredentialField::SessionToken),
     },
+    now,
   )
   .map_err(|reason| Error::Build(format!("the call could not be signed: {reason}")))?;
   insert_header(headers, "x-amz-date", &signed.x_amz_date);

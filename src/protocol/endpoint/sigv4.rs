@@ -7,14 +7,14 @@
 //! `x-amz-date`, `authorization` and, for temporary credentials, `x-amz-security-token` - and the
 //! secret itself never travels: it only derives the HMAC chain the signature is made with.
 //!
-//! Everything the chain needs out of a URL - the host, the path and the query - is split exactly
-//! where AWS splits it, by the helpers below, so a caller of [`sign`] hands over the URL exactly as
-//! it will be sent and nothing needs to agree with anything else.
+//! Bedrock uses the standard SigV4 path normalization and double encoding, not the S3 rules.
+//! Canonicalization affects only the signature, never the URL sent to the service.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
+use url::Position;
 
-use crate::utils::time::{civil_date, unix_seconds};
+use crate::utils::time::civil_date;
 
 /// The credentials one AWS account signs with.
 pub(crate) struct SigV4Credentials<'a> {
@@ -46,22 +46,29 @@ pub(crate) struct SigV4Headers {
 /// request (method, path, query, the headers that are signed, the body's SHA-256), the string to
 /// sign (algorithm, date, credential scope, the canonical request's SHA-256), the HMAC key chain
 /// (secret, date, region, service), and the signature that chain makes of the string to sign. The
-/// date is read from the clock, so every call is signed as of the moment it is made - an attempt
-/// replaced later is signed again, never past its window.
+/// date comes from `now`, the same timestamp the endpoint uses to check credential expiry.
 ///
 /// # Errors
 ///
-/// [`Err`] when the URL names no host to sign over, or an HMAC rejects its key - which RFC 2104
-/// allows for no length, so the second never happens in practice.
+/// [`Err`] for an invalid signing URL or malformed percent escape in its query.
 pub(crate) fn sign(
   url: &str,
   method: &str,
   service: &str,
   body: &[u8],
   credentials: &SigV4Credentials<'_>,
+  now: u64,
 ) -> Result<SigV4Headers, String> {
-  let (host, path, query) = split_signing_url(url)?;
-  let amz_date = format_amz_date(unix_seconds());
+  // Use the same URL parser as the HTTP transport. It resolves dot segments, lowercases DNS
+  // names and strips default ports; the authority slice retains any non-default port.
+  let url = reqwest::Url::parse(url).map_err(|error| format!("invalid signing URL: {error}"))?;
+  if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+    return Err("signing URL must have an HTTP(S) host".into());
+  }
+  let host = &url[Position::BeforeHost..Position::AfterPort];
+  let path = canonical_path(url.path());
+  let query = canonical_query(url.query().unwrap_or_default())?;
+  let amz_date = format_amz_date(now);
   let date_stamp = &amz_date[..8];
   let payload_hash = hex::encode(Sha256::digest(body));
 
@@ -99,22 +106,63 @@ pub(crate) fn sign(
   })
 }
 
-/// The host, path and query of a URL, split exactly where AWS splits them: the host with its
-/// scheme stripped and its port kept, the path from the first `/` after the host to the `?` (`/`
-/// when there is none), and the query exactly as rendered after it, empty when there is none.
-fn split_signing_url(url: &str) -> Result<(&str, String, &str), String> {
-  let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
-  let host = rest
-    .and_then(|rest| rest.split(['/', '?']).next())
-    .filter(|host| !host.is_empty())
-    .ok_or_else(|| format!("cannot derive a signing host from `{url}`"))?;
-  let no_scheme = rest.unwrap_or(url);
-  let (before_query, query) = no_scheme.split_once('?').unwrap_or((no_scheme, ""));
-  let path = match before_query.split_once('/') {
-    Some((_, path)) => format!("/{path}"),
-    None => String::from("/"),
-  };
-  Ok((host, path, query))
+/// Normalize duplicate slashes, then escape the wire path again without escaping separators.
+/// A model ID's `%3A` or `%2F` becomes `%253A` or `%252F` only in the signature.
+fn canonical_path(path: &str) -> String {
+  let mut canonical = String::new();
+  for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+    canonical.push('/');
+    canonical.push_str(&uri_encode(segment.as_bytes()));
+  }
+  if canonical.is_empty() || path.ends_with('/') {
+    canonical.push('/');
+  }
+  canonical
+}
+
+/// Encode each query key and value separately, then sort by encoded key and value.
+fn canonical_query(query: &str) -> Result<String, String> {
+  let mut pairs = Vec::new();
+  for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+    let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+    pairs.push((encode_query_component(key)?, encode_query_component(value)?));
+  }
+  pairs.sort_unstable();
+  Ok(pairs.into_iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("&"))
+}
+
+/// SigV4 query components are byte strings, not form data: `+` is literal, and a percent
+/// escape need not represent UTF-8. Decode only `%HH` before re-encoding for sorting.
+fn encode_query_component(value: &str) -> Result<String, String> {
+  let mut bytes = Vec::with_capacity(value.len());
+  let mut rest = value.as_bytes();
+  while let Some((&byte, tail)) = rest.split_first() {
+    if byte == b'%' {
+      let mut decoded = [0];
+      let invalid = || "malformed percent escape in signing query".to_owned();
+      hex::decode_to_slice(tail.get(..2).ok_or_else(invalid)?, &mut decoded)
+        .map_err(|_| invalid())?;
+      bytes.push(decoded[0]);
+      rest = &tail[2..];
+    } else {
+      bytes.push(byte);
+      rest = tail;
+    }
+  }
+  Ok(uri_encode(&bytes))
+}
+
+fn uri_encode(bytes: &[u8]) -> String {
+  use std::fmt::Write;
+  let mut encoded = String::with_capacity(bytes.len());
+  for &byte in bytes {
+    if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+      encoded.push(char::from(byte));
+    } else {
+      let _ = write!(encoded, "%{byte:02X}");
+    }
+  }
+  encoded
 }
 
 /// A moment in UTC seconds, spelled the SigV4 way: `YYYYMMDDTHHMMSSZ`, whose first eight
