@@ -16,7 +16,7 @@ use std::sync::Arc;
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionRecord {
-  #[serde(default)]
+  #[serde(default, deserialize_with = "super::config::deserialize_optional_tools")]
   pub next_generation_tools: Option<Vec<crate::protocol::Tool>>,
   #[serde(default)]
   pub next_generation_instructions: std::collections::BTreeMap<String, String>,

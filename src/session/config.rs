@@ -114,6 +114,15 @@ fn deserialize_tools<'de, D: serde::Deserializer<'de>>(
   Ok(tools)
 }
 
+pub(super) fn deserialize_optional_tools<'de, D: serde::Deserializer<'de>>(
+  deserializer: D,
+) -> Result<Option<Vec<Tool>>, D::Error> {
+  #[derive(serde::Deserialize)]
+  #[serde(transparent)]
+  struct StoredTools(#[serde(deserialize_with = "deserialize_tools")] Vec<Tool>);
+  Ok(<Option<StoredTools> as serde::Deserialize>::deserialize(deserializer)?.map(|tools| tools.0))
+}
+
 impl SessionConfig {
   pub fn new(model: impl Into<String>) -> Self {
     Self {
@@ -362,6 +371,12 @@ mod tests {
       ["runway_video", "xai_speech", "openai_transcribe", "openai_image", "external_tool"]
         .map(|name| Tool { name: name.into(), description: String::new(), input_schema: json!({}) })
         .into();
+    let pending = serde_json::to_value(&config.tools).unwrap();
+    let deferred = deserialize_optional_tools(pending).unwrap().unwrap();
+    assert_eq!(
+      deferred.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
+      ["openai_image", "external_tool"]
+    );
     let decoded: SessionConfig =
       serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
     assert_eq!(
