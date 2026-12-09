@@ -88,7 +88,7 @@ Each key under `providers.<id>` configures a model provider.
 | Field | Purpose |
 | --- | --- |
 | `display_name` | Friendly label shown in model pickers. |
-| `preset` | Built-in preset ID (enables preset-specific token refresh and quota endpoints). |
+| `preset` | Optional built-in integration ID (e.g. for subscription token refresh). Omit for custom providers. |
 | `credential_id` | References one shared account under `accounts`. |
 | `credential_ids` | Ordered model account pool, e.g. `["work-a", "work-b"]`. Mutually exclusive with `credential_id`; all members must share a preset and match the service preset when set. |
 | `enabled` / `proxy_enabled` | Booleans (both default to `true`). |
@@ -123,7 +123,25 @@ the selected account for status and recovery, regardless of subsequent pool edit
 
 Wish supports 28 wire protocol IDs across OpenAI Chat (`openai_chat`, `compatible_chat`, `mistral_chat`, plus `deepseek_chat`, `zai_chat`, `kimi_k2_chat`, `kimi_k3_chat`, `qwen_chat`, `minimax_chat`, `mimo_chat`, `tokenhub_chat`), OpenAI Responses (`openai_responses`, `plaintext_responses`, `codex_responses`), Anthropic Messages (`anthropic_messages`, plus `deepseek_messages`, `zai_messages`, `kimi_messages`, `qwen_messages`, `minimax_messages`, `mimo_messages`, `tokenhub_messages`), Google (`google_generate_content`, `google_vertex_generate_content`, `google_antigravity_generate_content`, `google_interactions`), AWS Bedrock (`bedrock_converse`), and Mistral Conversations (`mistral_conversations`).
 
-77 built-in presets cover global providers, Chinese providers and coding plans, routers/aggregators (including OpenRouter, OpenCode, and the **Magpie** gateway whose `magpie_models` endpoint assigns protocols per model automatically), and local servers (Ollama, LM Studio, vLLM, oMLX, MLX-LM).
+Built-in model presets are for services with a specific wire protocol, authentication, client identity, or account integration. For other endpoints, including OpenAI-compatible routers and local servers such as Ollama, LM Studio, and vLLM, select **Custom provider** or configure the protocol and URL directly.
+
+For example, add this entry under `providers` for a local OpenAI-compatible server (adjust the host, port, and paths for your server):
+
+```json
+"local-models": {
+  "protocol": "compatible_chat",
+  "base_url": "http://127.0.0.1:11434/v1",
+  "path": "/chat/completions",
+  "auth": "none",
+  "proxy_enabled": false,
+  "model_list": "openai_models",
+  "model_list_path": "/models"
+}
+```
+
+`127.0.0.1` means the machine running Wish Core, not the browser. For an authenticated compatible endpoint, use `auth: "bearer"` and attach a shared account with `credential_id` (or set `api_key_env`). If the service has no model catalog, omit the model-list fields and add the model IDs under `models`.
+
+Existing providers created from an old endpoint-only preset require no migration. Wish still reads their saved preset IDs but no longer offers the templates for new providers. The provider ID, configured endpoint and model paths, headers, model metadata, account bindings, and default/session routes stay intact.
 
 ### Per-model metadata
 

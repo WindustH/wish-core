@@ -22,6 +22,22 @@ pub fn provider_presets() -> &'static Value {
 pub fn find_provider(id: &str) -> Option<&'static Value> {
   provider_presets()["presets"].as_array()?.iter().find(|p| p["id"] == id)
 }
+
+/// Accept already-saved endpoint-only preset IDs without making them discoverable templates.
+/// The configuration supplies the entire connection and retains its account and routing IDs.
+/// Only non-secret display metadata is kept here; nothing applies new endpoint defaults.
+pub(super) fn provider_metadata(id: &str) -> Option<&'static Value> {
+  static LEGACY: OnceLock<Value> = OnceLock::new();
+  find_provider(id).or_else(|| {
+    LEGACY
+      .get_or_init(|| {
+        serde_json::from_str(include_str!("../../resources/legacy-provider-metadata.json"))
+          .expect("valid legacy provider metadata")
+      })
+      .get(id)
+  })
+}
+
 pub fn search_presets() -> &'static Value {
   static PRESETS: OnceLock<Value> = OnceLock::new();
   PRESETS

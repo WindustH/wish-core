@@ -166,7 +166,7 @@ impl Provider {
     proxy: &ProxyConfig,
   ) -> Result<Self, ApplicationError> {
     if let Some(preset) = &config.preset
-      && presets::find_provider(preset).is_none()
+      && presets::provider_metadata(preset).is_none()
     {
       return Err(ApplicationError::config_field(
         "providers.preset",
@@ -405,7 +405,7 @@ impl Provider {
   /// Public model-service metadata without credentials or secret headers.
   pub fn describe(&self) -> serde_json::Value {
     // Static headers may contain credentials too. Never serialize provider config to HTTP.
-    let preset = self.config.preset.as_deref().and_then(presets::find_provider);
+    let preset = self.config.preset.as_deref().and_then(presets::provider_metadata);
     serde_json::json!({"id":self.id,"credential_ids":self.config.effective_credential_ids(),"display_name":self.config.display_name,"preset":self.config.preset,"enabled":self.config.enabled,
       "brand":preset.map(|p|&p["provider"]),"reasoning_efforts":preset.map(|p|&p["reasoning_efforts"]),
       "max_output_tokens":preset.map(|p|&p["max_output_tokens"]),"protocol":self.config.protocol,"base_url":self.config.base_url,
