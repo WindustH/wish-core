@@ -237,7 +237,15 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route("/version", get(version))
     .route_layer(middleware::from_fn_with_state(app.clone(), api_contract::discovery));
   let apis = Router::new()
-    .nest("/api", operator.merge(discovery).merge(mixed).merge(sockets).merge(scoped))
+    .nest(
+      "/api",
+      operator
+        .merge(discovery)
+        .merge(mixed)
+        .merge(sockets)
+        .merge(scoped)
+        .fallback(api_contract::unmatched),
+    )
     .layer(middleware::from_fn(compress_json))
     .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024));
   Router::new()

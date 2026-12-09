@@ -6,12 +6,12 @@ use axum::{http::HeaderMap, middleware::Next, response::IntoResponse};
 use serde_json::json;
 use std::sync::Arc;
 
-pub(super) const VERSION: u32 = 3;
+pub(super) const VERSION: u32 = 4;
 const HEADER: &str = "x-wish-api-contract";
 
 pub(super) fn require(headers: &HeaderMap) -> Result<(), ApiError> {
   let mut values = headers.get_all(HEADER).iter();
-  if values.next().and_then(|v| v.to_str().ok()) == Some("3") && values.next().is_none() {
+  if values.next().and_then(|v| v.to_str().ok()) == Some("4") && values.next().is_none() {
     Ok(())
   } else {
     Err(
@@ -51,4 +51,15 @@ pub(super) async fn gate(State(app): State<Arc<App>>, request: Request, next: Ne
     return error.into_response();
   }
   next.run(request).await
+}
+
+/// Pair explicit operator clients even if routing finds no such endpoint on this server.
+/// Non-operator callers still get the usual 404 for an unknown API path.
+pub(super) async fn unmatched(State(app): State<Arc<App>>, headers: HeaderMap) -> ApiError {
+  if headers.contains_key(HEADER)
+    && let Err(error) = authenticate(&app, &headers).and_then(|()| require(&headers))
+  {
+    return error;
+  }
+  ApiError::not_found()
 }
