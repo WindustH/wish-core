@@ -54,9 +54,6 @@ pub struct SessionTools {
   web_search_on: AtomicBool,
   web_fetch_on: AtomicBool,
   image_generate_on: AtomicBool,
-  video_generate_on: AtomicBool,
-  audio_generate_on: AtomicBool,
-  audio_transcribe_on: AtomicBool,
   image_generate: crate::tool::image_generate::ImageService,
   pub web_fetch: crate::application::fetch::reader::PageReader,
   pub web_search: SearchService,
@@ -77,12 +74,7 @@ impl SessionTools {
       Capability::Browser => vec![crate::application::browser::specification()],
       Capability::AskUser => vec![self.ask_user.get_specification()],
       Capability::ExtensionDiscovery => vec![extensions::specification()],
-      Capability::WebFetch
-      | Capability::WebSearch
-      | Capability::ImageGenerate
-      | Capability::VideoGenerate
-      | Capability::AudioGenerate
-      | Capability::AudioTranscribe => Vec::new(),
+      Capability::WebFetch | Capability::WebSearch | Capability::ImageGenerate => Vec::new(),
     }
   }
 
@@ -105,9 +97,6 @@ impl SessionTools {
       web_search_on: AtomicBool::new(false),
       web_fetch_on: AtomicBool::new(false),
       image_generate_on: AtomicBool::new(false),
-      video_generate_on: AtomicBool::new(false),
-      audio_generate_on: AtomicBool::new(false),
-      audio_transcribe_on: AtomicBool::new(false),
       image_generate: make_image_generate(slot.clone()),
       web_fetch,
       web_search: SearchService::new(search_backend(slot.clone()), session_id.to_owned()),
@@ -191,9 +180,6 @@ impl SessionTools {
     self.web_search_on.store(switches.web_search, Ordering::Release);
     self.web_fetch_on.store(switches.web_fetch, Ordering::Release);
     self.image_generate_on.store(switches.image_generate, Ordering::Release);
-    self.video_generate_on.store(switches.video_generate, Ordering::Release);
-    self.audio_generate_on.store(switches.audio_generate, Ordering::Release);
-    self.audio_transcribe_on.store(switches.audio_transcribe, Ordering::Release);
     Ok(())
   }
   async fn execute_shell(&self, call: &ToolCall, control: &ExecutionControl) -> ToolOutcome {
@@ -506,11 +492,6 @@ impl SessionTools {
         }
         self.ask_user.execute(call, control).await
       }
-      Some(Capability::VideoGenerate) => ToolOutcome::Failed("use an extension media tool".into()),
-      Some(Capability::AudioTranscribe) => {
-        ToolOutcome::Failed("use an extension transcription tool".into())
-      }
-      Some(Capability::AudioGenerate) => ToolOutcome::Failed("use an extension media tool".into()),
       Some(Capability::ImageGenerate | Capability::WebFetch | Capability::WebSearch) => {
         ToolOutcome::Failed("use an extension tool; discover tools with extension_tools".into())
       }
@@ -696,9 +677,6 @@ fn provider_listing(
       Capability::WebSearch => Ok(app.search.provider_catalog(&accounts)),
       Capability::WebFetch => Ok(app.fetch.provider_catalog(&accounts)),
       Capability::ImageGenerate => Ok(app.images.provider_catalog(&accounts)),
-      Capability::VideoGenerate => Ok(app.videos.provider_catalog(&accounts)),
-      Capability::AudioGenerate => Ok(app.audio.provider_catalog(&accounts)),
-      Capability::AudioTranscribe => Ok(app.asr.provider_catalog(&accounts)),
       _ => Err("tool does not support provider discovery".into()),
     }
   })

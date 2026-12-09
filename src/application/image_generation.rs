@@ -292,7 +292,6 @@ impl ImageHub {
           id: id.clone(),
           name: built.spec.name.clone(),
           preset: built.config.preset.clone(),
-          kind: None,
           model: Some(built.config.model.clone()),
           markup_editing: Some(built.spec.protocol.markup_editing(&built.config.model)),
           mask_editing: Some(built.spec.protocol.mask_editing(&built.config.model)),
@@ -300,7 +299,6 @@ impl ImageHub {
           reference_images: Some(built.spec.protocol.reference_images(&built.config.model)),
           image_options: Some(built.spec.protocol.request_options(&built.config.model)),
           precise_references: Some(built.spec.protocol.precise_references(&built.config.model)),
-          video: None,
           enabled: built.config.enabled,
           available: built.config.enabled
             && built.config.ready_account(accounts, |c| built.spec.protocol.credentials_ready(c)),

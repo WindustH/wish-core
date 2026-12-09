@@ -4,7 +4,6 @@ pub const PACKAGE: Package = Package {
   id: "jina",
   tools: &[&super::search_tool::REGISTRATION, &super::fetch_tool::REGISTRATION],
   images: &[],
-  media: &[],
   search: &[&super::search::CODEC],
   fetch: &[&super::fetch::CODEC],
   presets: include_str!("presets.json"),

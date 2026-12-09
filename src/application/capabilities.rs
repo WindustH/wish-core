@@ -18,16 +18,46 @@ fn command_delivery() -> ToolDelivery {
   ToolDelivery::Command
 }
 
+// Accept old session and default-tool settings without adding retired switches to runtime state.
+// Keep rejecting unrelated unknown keys, as for other settings.
+macro_rules! deserialize_tool_settings {
+  ($type:ident { $( $(#[$attr:meta])* $field:ident: $kind:ty, )* }) => {
+    impl<'de> Deserialize<'de> for $type {
+      fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+          $( $(#[$attr])* $field: $kind, )*
+          #[serde(rename = "video_generate")]
+          _video_generate: Option<serde::de::IgnoredAny>,
+          #[serde(rename = "video_generate_delivery")]
+          _video_generate_delivery: Option<serde::de::IgnoredAny>,
+          #[serde(rename = "audio_generate")]
+          _audio_generate: Option<serde::de::IgnoredAny>,
+          #[serde(rename = "audio_generate_delivery")]
+          _audio_generate_delivery: Option<serde::de::IgnoredAny>,
+          #[serde(rename = "audio_transcribe")]
+          _audio_transcribe: Option<serde::de::IgnoredAny>,
+          #[serde(rename = "audio_transcribe_delivery")]
+          _audio_transcribe_delivery: Option<serde::de::IgnoredAny>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self { $( $field: wire.$field, )* })
+      }
+    }
+  }
+}
+
 // One field declaration defines the durable settings, optional patch, and conversions.
 // Preserve existing serde names/defaults: older session records use this exact shape.
 macro_rules! tool_settings {
   ($( $(#[$attribute:meta])* pub $name:ident: $kind:ty, )*) => {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct ToolSwitches { $( $(#[$attribute])* pub $name: $kind, )* }
-    #[derive(Clone, Copy, Default, Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+    pub struct ToolSwitches { $( pub $name: $kind, )* }
+    #[derive(Clone, Copy, Default, Serialize)]
     pub struct ToolChanges { $( pub $name: Option<$kind>, )* }
+    deserialize_tool_settings!(ToolSwitches { $( $(#[$attribute])* $name: $kind, )* });
+    deserialize_tool_settings!(ToolChanges { $( $name: Option<$kind>, )* });
     impl ToolSwitches {
       pub fn apply_changes(self, changes: ToolChanges) -> Self {
         Self { $( $name: changes.$name.unwrap_or(self.$name), )* }
@@ -75,12 +105,6 @@ tool_settings! {
   pub image_generate: bool,
   #[serde(default)]
   pub image_generate_delivery: ToolDelivery,
-  #[serde(default)] pub video_generate: bool,
-  #[serde(default)] pub video_generate_delivery: ToolDelivery,
-  #[serde(default)] pub audio_generate: bool,
-  #[serde(default)] pub audio_transcribe: bool,
-  #[serde(default)] pub audio_transcribe_delivery: ToolDelivery,
-  #[serde(default)] pub audio_generate_delivery: ToolDelivery,
   /// Whether `wish skill` in the session's shell may read skills. Like `mcp`, it changes neither
   /// the tools nor the instructions, so switching it keeps the prompt cache.
   pub skills: bool,
@@ -112,9 +136,6 @@ impl ToolSwitches {
       Capability::AskUser => self.ask_user,
       Capability::WebFetch => self.web_fetch,
       Capability::ImageGenerate => self.image_generate,
-      Capability::VideoGenerate => self.video_generate,
-      Capability::AudioGenerate => self.audio_generate,
-      Capability::AudioTranscribe => self.audio_transcribe,
       Capability::WebSearch => self.web_search,
     }
   }
@@ -138,9 +159,6 @@ impl ToolSwitches {
       Capability::AskUser => self.ask_user_delivery,
       Capability::WebFetch => self.web_fetch_delivery,
       Capability::ImageGenerate => self.image_generate_delivery,
-      Capability::VideoGenerate => self.video_generate_delivery,
-      Capability::AudioGenerate => self.audio_generate_delivery,
-      Capability::AudioTranscribe => self.audio_transcribe_delivery,
       Capability::WebSearch => self.web_search_delivery,
       Capability::Image | Capability::Shell => ToolDelivery::Tool,
     }

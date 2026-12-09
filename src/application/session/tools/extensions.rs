@@ -16,7 +16,7 @@ struct Discovery {
 pub(super) fn specification() -> crate::protocol::Tool {
   crate::protocol::Tool {
     name: "extension_tools".into(),
-    description: r#"Discover enabled extension tools by tag before inspecting their usage. Pass tags to search (for example ["search"], ["fetch"], ["image"], ["video"], ["audio"], ["transcription"]) to avoid listing unrelated tools. search returns compact tool names and summaries only; inspect returns the selected tool's full schema, examples and service capabilities. Then call that named tool with its own parameters."#.into(),
+    description: r#"Discover enabled extension tools by tag before inspecting their usage. Pass tags to search (for example ["search"], ["fetch"], ["image"]) to avoid listing unrelated tools. search returns compact tool names and summaries only; inspect returns the selected tool's full schema, examples and service capabilities. Then call that named tool with its own parameters."#.into(),
     input_schema: json!({
       "type": "object",
       "additionalProperties": false,
@@ -27,7 +27,7 @@ pub(super) fn specification() -> crate::protocol::Tool {
           "type": "array",
           "maxItems": 16,
           "items": {"type": "string", "maxLength": 64},
-          "description": "Filter tags (all supplied tags must match), e.g. image, video, audio, speech, transcription, search, fetch, editing, mask."
+          "description": "Filter tags (all supplied tags must match), e.g. image, search, fetch, editing, mask."
         },
         "tool": {"type": "string"}
       }
@@ -42,9 +42,6 @@ impl SessionTools {
   ) -> ToolOutcome {
     let allowed = |permission| match permission {
       Permission::ImageGeneration => self.image_generate_on.load(Ordering::Acquire),
-      Permission::VideoGeneration => self.video_generate_on.load(Ordering::Acquire),
-      Permission::AudioGeneration => self.audio_generate_on.load(Ordering::Acquire),
-      Permission::Transcription => self.audio_transcribe_on.load(Ordering::Acquire),
       Permission::WebSearch => self.web_search_on.load(Ordering::Acquire),
       Permission::WebFetch => self.web_fetch_on.load(Ordering::Acquire),
     };
@@ -59,15 +56,6 @@ impl SessionTools {
       }
       let listing = match registration.permission {
         Permission::ImageGeneration => (self.image_generate.1)(),
-        Permission::VideoGeneration => {
-          provider_listing(self.slot.clone(), Capability::VideoGenerate)()
-        }
-        Permission::AudioGeneration => {
-          provider_listing(self.slot.clone(), Capability::AudioGenerate)()
-        }
-        Permission::Transcription => {
-          provider_listing(self.slot.clone(), Capability::AudioTranscribe)()
-        }
         Permission::WebSearch => provider_listing(self.slot.clone(), Capability::WebSearch)(),
         Permission::WebFetch => provider_listing(self.slot.clone(), Capability::WebFetch)(),
       };
@@ -94,9 +82,6 @@ impl SessionTools {
         })
         .map(|p| {
           let mut capabilities = serde_json::Map::new();
-          if let Some(video) = &p.video {
-            capabilities.insert("video".into(), json!(video));
-          }
           if let Some(image_options) = p.image_options {
             capabilities.insert("image_options".into(), json!(image_options));
           }
@@ -197,15 +182,11 @@ impl SessionTools {
       Ok(value) => value,
       Err(error) => return ToolOutcome::Failed(error),
     };
-    let submission = crate::application::media_generation::Submission::default();
     let host = host::Adapter {
       tools: self,
       registration,
       services: services_for(registration),
-      call_id: &call.call_id,
       model: model.as_deref(),
-      control,
-      submission: &submission,
     };
     match control.run_until_cancelled(invocation.execute(&host)).await {
       Some(Ok(report)) => ToolOutcome::Report {
@@ -220,17 +201,11 @@ impl SessionTools {
       Some(Err(crate::extensions::invocation::Failure::Unknown(error))) => {
         ToolOutcome::Unknown(error)
       }
-      None
-        if matches!(registration.permission, Permission::WebSearch | Permission::WebFetch)
-          || (matches!(
-            registration.permission,
-            Permission::VideoGeneration | Permission::AudioGeneration
-          ) && !submission.cancel()) =>
-      {
+      None if matches!(registration.permission, Permission::WebSearch | Permission::WebFetch) => {
         ToolOutcome::Cancelled
       }
       None => ToolOutcome::Unknown(format!(
-        "{} interrupted; inspect existing jobs before resubmitting",
+        "{} interrupted; upstream may have processed the request; do not automatically resubmit",
         registration.name
       )),
     }

@@ -13,14 +13,11 @@ pub enum Capability {
   WebFetch,
   WebSearch,
   ImageGenerate,
-  VideoGenerate,
-  AudioGenerate,
-  AudioTranscribe,
   ExtensionDiscovery,
 }
 impl Capability {
   /// Stable advertisement order for a newly built generation.
-  pub const ALL: [Self; 15] = [
+  pub const ALL: [Self; 12] = [
     Self::History,
     Self::Image,
     Self::Blob,
@@ -31,9 +28,6 @@ impl Capability {
     Self::WebFetch,
     Self::WebSearch,
     Self::ImageGenerate,
-    Self::VideoGenerate,
-    Self::AudioGenerate,
-    Self::AudioTranscribe,
     Self::ExtensionDiscovery,
     Self::Browser,
   ];
@@ -54,9 +48,6 @@ impl Capability {
         return crate::extensions::catalog::find(name).map(|registration| {
           match registration.permission {
             crate::extensions::catalog::Permission::ImageGeneration => Self::ImageGenerate,
-            crate::extensions::catalog::Permission::VideoGeneration => Self::VideoGenerate,
-            crate::extensions::catalog::Permission::AudioGeneration => Self::AudioGenerate,
-            crate::extensions::catalog::Permission::Transcription => Self::AudioTranscribe,
             crate::extensions::catalog::Permission::WebSearch => Self::WebSearch,
             crate::extensions::catalog::Permission::WebFetch => Self::WebFetch,
           }

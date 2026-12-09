@@ -53,33 +53,3 @@ pub(crate) async fn download(
   }
   Err("too many generated image redirects".into())
 }
-
-/// Open a generated artifact as a stream, following only bounded credential-free redirects.
-/// The caller retains ownership of format validation, byte limits and publishing the blob.
-pub(crate) async fn open_stream(
-  transport: &ReqwestTransport,
-  url: &str,
-  trusted_base: &str,
-) -> Result<<ReqwestTransport as Transport>::Stream, String> {
-  use crate::protocol::attempt::ReplyStream;
-  let (mut target, mut selected) = destination(transport, url, trusted_base)?;
-  for _ in 0..5 {
-    let stream = selected
-      .execute_stream(&Call {
-        method: Method::Get,
-        url: target.to_string(),
-        headers: Vec::new(),
-        body: bytes::Bytes::new(),
-      })
-      .await
-      .map_err(|_| "artifact download connection failed".to_owned())?;
-    if !matches!(stream.get_status(), 301 | 302 | 303 | 307 | 308) {
-      return Ok(stream);
-    }
-    let location = crate::protocol::attempt::find_header(stream.get_headers(), "location")
-      .ok_or("artifact redirect has no location")?;
-    let next = target.join(location).map_err(|_| "invalid artifact redirect")?;
-    (target, selected) = destination(transport, next.as_str(), trusted_base)?;
-  }
-  Err("too many artifact redirects".into())
-}

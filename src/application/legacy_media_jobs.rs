@@ -1,4 +1,5 @@
-//! Read only the media job fields required to protect blobs during reclamation.
+//! Read historical media job records only to protect blobs during reclamation.
+//! No jobs are created, resumed or polled by this reader.
 use serde::Deserialize;
 use std::{
   io,

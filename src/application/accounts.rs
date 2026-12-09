@@ -350,10 +350,7 @@ impl Config {
               .providers
               .values()
               .any(|service| service.enabled && service.uses_account(id))
-            || self.image_generation.providers.values().any(|s| s.enabled && s.uses_account(id))
-            || [&self.video_generation, &self.audio_generation, &self.audio_transcription]
-              .iter()
-              .any(|group| group.providers.values().any(|s| s.enabled && s.uses_account(id)));
+            || self.image_generation.providers.values().any(|s| s.enabled && s.uses_account(id));
         let environment_ready = config
           .api_key_env
           .iter()

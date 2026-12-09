@@ -249,7 +249,6 @@ impl FetchHub {
               .unwrap_or(id)
               .into(),
             preset: built.config.preset.clone(),
-            kind: None,
             model: None,
             reference_images: None,
             mask_editing: None,
@@ -257,7 +256,6 @@ impl FetchHub {
             image_required: None,
             image_options: None,
             precise_references: None,
-            video: None,
             enabled: built.config.enabled,
             available: built.config.enabled && (!built.requires_key || ready),
           }

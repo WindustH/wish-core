@@ -58,5 +58,5 @@ Run `wish docs` for the chapter index, `wish docs configuration` for configurati
 
 ## Next steps
 
-- Need to add more providers, proxies, MCP servers, or media generators? Head to [Configuration](configuration.md).
+- Need to add more providers, proxies, MCP servers, or image generators? Head to [Configuration](configuration.md).
 - Want to expose Wish safely over your LAN or a custom domain? See [Deployment](deployment.md).

@@ -1,4 +1,4 @@
-//! Shared RunningHub resource-upload wire format for image and video tools.
+//! RunningHub resource-upload wire format for image tools.
 use crate::extensions::shared::auth;
 use crate::protocol::{attempt::Transport, endpoint::Draft, error::Error};
 use serde_json::Value;
@@ -7,9 +7,6 @@ pub fn upload(bytes: &[u8], mime: &str) -> Result<Draft, Error> {
     "image/png" => "png",
     "image/jpeg" => "jpg",
     "image/webp" => "webp",
-    "video/mp4" => "mp4",
-    "audio/mpeg" => "mp3",
-    "audio/wav" => "wav",
     _ => return Err(Error::Build("unsupported RunningHub upload format".into())),
   };
   let boundary = format!("wish-{}", uuid::Uuid::new_v4());

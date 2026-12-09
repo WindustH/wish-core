@@ -6,9 +6,6 @@ pub const DISCOVERY_TOOL: &str = "extension_tools";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
   ImageGeneration,
-  VideoGeneration,
-  AudioGeneration,
-  Transcription,
   WebSearch,
   WebFetch,
 }

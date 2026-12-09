@@ -20,9 +20,6 @@ pub fn agent_instructions(switches: ToolSwitches) -> String {
       Capability::Blob,
       Capability::WebFetch,
       Capability::ImageGenerate,
-      Capability::VideoGenerate,
-      Capability::AudioGenerate,
-      Capability::AudioTranscribe,
       Capability::WebSearch,
       Capability::History,
       Capability::AskUser,
@@ -59,9 +56,6 @@ fn extension_instructions(switches: ToolSwitches) -> String {
   let mut tags = Vec::new();
   for (capability, name, tag) in [
     (Capability::ImageGenerate, "image generation", "image"),
-    (Capability::VideoGenerate, "video generation", "video"),
-    (Capability::AudioGenerate, "audio generation", "audio"),
-    (Capability::AudioTranscribe, "audio transcription", "transcription"),
     (Capability::WebFetch, "webpage reading", "fetch"),
     (Capability::WebSearch, "web search", "search"),
   ] {
@@ -191,27 +185,6 @@ pub fn delivery_notice(previous: ToolSwitches, next: ToolSwitches) -> String {
       next.sessions_delivery,
     ),
     ("task", previous.shell, next.shell, previous.task_delivery, next.task_delivery),
-    (
-      "video extensions / wish extension",
-      previous.video_generate,
-      next.video_generate,
-      previous.video_generate_delivery,
-      next.video_generate_delivery,
-    ),
-    (
-      "transcription extensions / wish extension",
-      previous.audio_transcribe,
-      next.audio_transcribe,
-      previous.audio_transcribe_delivery,
-      next.audio_transcribe_delivery,
-    ),
-    (
-      "audio extensions / wish extension",
-      previous.audio_generate,
-      next.audio_generate,
-      previous.audio_generate_delivery,
-      next.audio_generate_delivery,
-    ),
     (
       "image extensions / wish extension",
       previous.image_generate,

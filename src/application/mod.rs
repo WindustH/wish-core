@@ -73,12 +73,7 @@ mod capabilities;
 mod identity;
 
 pub mod image_generation;
-
-pub mod media_generation;
-
-pub mod media_status;
-
-pub mod audio_transcription;
+mod legacy_media_jobs;
 
 pub(crate) mod google_login;
 

@@ -119,7 +119,7 @@ pub async fn cleanup(
       return Err(ApplicationError::conflict("session is running").with_code("session.running"));
     }
     let mut retained = session.resource_dependencies(references(slot.aliases.snapshot()))?;
-    let unreadable_jobs = super::media_generation::cleanup::visit(&directory, |_, job| {
+    let unreadable_jobs = super::legacy_media_jobs::visit(&directory, |_, job| {
       if !job.terminal() {
         retained.extend(job.blob_ids());
       }

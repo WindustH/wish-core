@@ -1,19 +1,10 @@
 use super::*;
-use crate::extensions::{
-  catalog, image_runtime::ImageRequest, invocation::Report, media_runtime::MediaRequest,
-  transcription_runtime::Transcription,
-};
+use crate::extensions::{catalog, image_runtime::ImageRequest, invocation::Report};
 
 // Exercise the catalog's actual parse/execute callbacks without services or network access.
 struct RecordingHost;
 impl Host for RecordingHost {
   fn image(&self, _: ImageRequest) -> Future<'_> {
-    panic!("expected a web call")
-  }
-  fn media(&self, _: MediaRequest) -> Future<'_> {
-    panic!("expected a web call")
-  }
-  fn transcribe(&self, _: Box<dyn Transcription>) -> Future<'_> {
     panic!("expected a web call")
   }
   fn search(&self, query: SearchQuery, service: Option<String>) -> Future<'_> {

@@ -4,7 +4,6 @@ pub const PACKAGE: Package = Package {
   id: "replicate",
   tools: &[&super::image_tool::REGISTRATION],
   images: &[&super::image_driver::DRIVER],
-  media: &[],
   search: &[],
   fetch: &[],
   presets: include_str!("presets.json"),

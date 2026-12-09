@@ -38,9 +38,13 @@ pub struct Config {
   pub search: SearchConfig,
   pub fetch: super::fetch::FetchConfig,
   pub image_generation: super::image_generation::ImageConfig,
-  pub video_generation: super::media_generation::MediaConfig,
-  pub audio_generation: super::media_generation::MediaConfig,
-  pub audio_transcription: super::media_generation::MediaConfig,
+  // Accept retired service sections from disk without validating or re-emitting them.
+  #[serde(rename = "video_generation", skip_serializing)]
+  _video_generation: Option<serde::de::IgnoredAny>,
+  #[serde(rename = "audio_generation", skip_serializing)]
+  _audio_generation: Option<serde::de::IgnoredAny>,
+  #[serde(rename = "audio_transcription", skip_serializing)]
+  _audio_transcription: Option<serde::de::IgnoredAny>,
   /// Where `wish skill` finds skills besides Wish's own directory, and which are off.
   pub skills: SkillsConfig,
   /// How much of the usage records is kept.
@@ -173,9 +177,6 @@ impl Config {
     self.resolved_search()?.validate(&providers)?;
     self.fetch.validate(&self.accounts)?;
     self.image_generation.validate(&self.accounts)?;
-    self.video_generation.validate(&self.accounts, "video")?;
-    self.audio_generation.validate(&self.accounts, "audio")?;
-    self.audio_transcription.validate(&self.accounts, "transcription")?;
     self.defaults.run.budget.validate()?;
     self.usage.validate()
   }
@@ -499,12 +500,6 @@ impl Default for Defaults {
         mcp: true,
         web_search: true,
         web_fetch: true,
-        video_generate: false,
-        video_generate_delivery: ToolDelivery::Tool,
-        audio_transcribe: false,
-        audio_transcribe_delivery: ToolDelivery::Tool,
-        audio_generate: false,
-        audio_generate_delivery: ToolDelivery::Tool,
         image_generate: false,
         image_generate_delivery: ToolDelivery::Tool,
         skills: true,
@@ -550,12 +545,62 @@ impl Default for Config {
       search: Default::default(),
       fetch: Default::default(),
       image_generation: Default::default(),
-      video_generation: Default::default(),
-      audio_generation: Default::default(),
-      audio_transcription: Default::default(),
+      _video_generation: None,
+      _audio_generation: None,
+      _audio_transcription: None,
       skills: SkillsConfig::default(),
       usage: UsageConfig::default(),
       defaults: Defaults::default(),
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::json;
+
+  #[test]
+  fn retired_media_settings_are_ignored_but_shared_accounts_survive() {
+    let mut config: Config = serde_json::from_value(json!({
+      "video_generation": {"order":["old"],"providers":{"old":{"preset":"runway_video","credential_id":"missing"}}},
+      "audio_generation": {"providers":{"old":{"preset":"elevenlabs_speech"}}},
+      "audio_transcription": {"providers":{"old":{"preset":"xai_asr"}}},
+      "accounts": {"old":{"preset":"elevenlabs","api_key":"test-key"}},
+      "defaults":{"tools":{
+        "video_generate":true,"video_generate_delivery":"command",
+        "audio_generate":true,"audio_generate_delivery":"tool",
+        "audio_transcribe":true,"audio_transcribe_delivery":"command",
+        "image_generate":true
+      }}
+    }))
+    .unwrap();
+    config.migrate_accounts().unwrap();
+    config.validate().unwrap();
+    assert!(config.build_accounts().unwrap().contains_key("account:old"));
+    let saved = serde_json::to_value(&config).unwrap();
+    assert_eq!(saved["accounts"]["old"]["api_key"], "test-key");
+    for key in ["video_generation", "audio_generation", "audio_transcription"] {
+      assert!(saved.get(key).is_none());
+    }
+    let tools = saved["defaults"]["tools"].as_object().unwrap();
+    assert_eq!(tools["image_generate"], true);
+    assert_eq!(tools["web_search_delivery"], "command");
+    for key in ["video_generate", "audio_generate", "audio_transcribe"] {
+      assert!(!tools.contains_key(key));
+      assert!(!tools.contains_key(&format!("{key}_delivery")));
+    }
+    assert!(serde_json::from_value::<Config>(json!({"unknown_setting": null})).is_err());
+  }
+
+  #[test]
+  fn retired_media_switches_in_session_records_do_not_reappear() {
+    let switches = Defaults::default().tools;
+    let mut stored = serde_json::to_value(switches).unwrap();
+    stored["audio_generate"] = json!(true);
+    stored["audio_generate_delivery"] = json!("command");
+    assert_eq!(serde_json::from_value::<ToolSwitches>(stored.clone()).unwrap(), switches);
+    stored["unknown_setting"] = json!(true);
+    assert!(serde_json::from_value::<ToolSwitches>(stored).is_err());
   }
 }

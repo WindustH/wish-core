@@ -3,18 +3,13 @@ use super::*;
 use crate::extensions::{
   image_runtime::ImageRequest,
   invocation::{Failure, Future, Host, Read, Report},
-  media_runtime::MediaRequest,
   shared::web_search::SearchQuery,
-  transcription_runtime::Transcription,
 };
 pub(super) struct Adapter<'a> {
   pub tools: &'a SessionTools,
   pub registration: &'static Registration,
   pub services: Vec<Value>,
-  pub call_id: &'a str,
   pub model: Option<&'a str>,
-  pub control: &'a ExecutionControl,
-  pub submission: &'a crate::application::media_generation::Submission,
 }
 impl Adapter<'_> {
   fn require(&self, permission: Permission) -> Result<(), Failure> {
@@ -132,69 +127,6 @@ impl Host for Adapter<'_> {
           .to_owned(),
       );
       (self.tools.image_generate.0)(request).await.map(Report::json).map_err(paid)
-    })
-  }
-  fn media(&self, mut request: MediaRequest) -> Future<'_> {
-    Box::pin(async move {
-      request.model = self.model.map(str::to_owned);
-      let video = match self.registration.permission {
-        Permission::VideoGeneration => true,
-        Permission::AudioGeneration => false,
-        _ => return Err("extension facility not authorized".into()),
-      };
-      let owner = self.tools.slot.upgrade().ok_or("session is closed")?;
-      let app = owner.app.upgrade().ok_or("server is closed")?;
-      for input in &mut request.inputs {
-        if let Some(blob) = &mut input.blob_id {
-          *blob = owner.aliases.expand(blob).map_err(|e| e.to_string())?;
-        }
-      }
-      let accounts = app.get_service_accounts();
-      let hub = if video { &app.videos } else { &app.audio };
-      let admission = owner.admit().map_err(|e| e.to_string())?;
-      let publication = owner.publication().await.map_err(|e| e.to_string())?;
-      hub
-        .execute_scoped(
-          request,
-          self.call_id,
-          &owner.blob_dir,
-          &accounts,
-          crate::application::media_generation::Scope {
-            video,
-            presets: self.registration.service_presets,
-          },
-          Some(crate::application::media_generation::Caller {
-            app: &app,
-            control: self.control,
-            submission: self.submission,
-            owner: owner.clone(),
-            leases: (admission, publication),
-          }),
-        )
-        .await
-        .map(Report::json)
-        .map_err(|error| {
-          if self.submission.cancel() { Failure::Unknown(error) } else { Failure::Rejected(error) }
-        })
-    })
-  }
-  fn transcribe(&self, request: Box<dyn Transcription>) -> Future<'_> {
-    Box::pin(async move {
-      self.require(Permission::Transcription)?;
-      if request.registration().name != self.registration.name {
-        return Err("extension tool identity mismatch".into());
-      }
-      let owner = self.tools.slot.upgrade().ok_or("session is closed")?;
-      let app = owner.app.upgrade().ok_or("server is closed")?;
-      let accounts = app.get_service_accounts();
-      // Resolve the session-owned resource before entering the supplier-independent runner.
-      let blob_id = owner.aliases.expand(request.blob_id()).map_err(|e| e.to_string())?;
-      app
-        .asr
-        .transcribe_scoped(request, blob_id, &owner.blob_dir, &accounts, self.model)
-        .await
-        .map(Report::json)
-        .map_err(paid)
     })
   }
   fn read(&self, request: Read) -> Future<'_> {

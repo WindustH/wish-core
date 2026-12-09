@@ -12,7 +12,6 @@ pub const PACKAGE: Package = Package {
     &super::image_driver::DRIVER,
     &super::gemini_interactions_driver::DRIVER,
   ],
-  media: &[],
   search: &[&super::search::CODEC],
   fetch: &[],
   presets: include_str!("presets.json"),

@@ -7,7 +7,7 @@ Wish separates built-in runtime capabilities (`src/tool/` + `src/task/`) from bu
 `src/capability.rs` defines the built-in `Capability` variants, and `src/application/capabilities.rs` maps per-session `ToolSwitches` and `ToolDelivery` (`tool` vs `command`):
 
 - `view_image` (always enabled) and `shell` advertise directly as model function tools.
-- Command-backed capabilities default to `"command"` for core tools (`blob`, `history_search`, `task_delivery`, `web_fetch`, `web_search`, `ask_user`, `sessions`) and `"tool"` (disabled) for media/ASR (`image_generate`, `video_generate`, `audio_generate`, `audio_transcribe`).
+- Command-backed capabilities default to `"command"` for core tools (`blob`, `history_search`, `task_delivery`, `web_fetch`, `web_search`, `ask_user`, `sessions`) and `"tool"` for `image_generate` (which defaults to disabled).
 - Turning `shell` off automatically falls back to direct tool advertisement for any enabled capability.
 - `SessionTools` (`application/session/tools.rs`) enforces switches identically whether invoked directly by the model or via the shell bridge (`/api/sessions/{id}/commands/{name}`). Changing delivery uses `Session::defer_instruction_config` so active prompt prefixes stay intact until the next generation boundary.
 - Structured outcomes (`ToolOutcome::Report`, `SuccessWithProjection`) keep rich JSON in `content.output` for UI inspectors while projecting concise `model_text` / `model_value` (with `$WISH_*` aliases) onto the model wire.
@@ -22,12 +22,12 @@ Wish separates built-in runtime capabilities (`src/tool/` + `src/task/`) from bu
 
 ## Extension packages (`src/extensions/` & `src/extension_host/`)
 
-Search, webpage fetch, image, video, audio, and transcription suppliers live as self-contained packages under `src/extensions/<supplier>/` registered once in `src/extensions/package.rs`. Each package owns its `presets.json`, typed request validation, and `Executable` implementation, returning an erased `Invocation` so `application/` and `session/` contain zero vendor-specific branches.
+Search, webpage fetch, and image suppliers live as self-contained packages under `src/extensions/<supplier>/` registered once in `src/extensions/package.rs`. Each package owns its `presets.json`, typed request validation, and `Executable` implementation, returning an erased `Invocation` so the host can invoke them without branching on the vendor.
 
-Suppliers own their paths, query parameters, payloads, and response decoding. Drivers with identical authentication use `extensions/shared/auth.rs` to turn a `Draft` into a `Call`: plain Bearer for API keys, or Volcengine Visual signing (`cn-north-1` / `cv`) for Jimeng and Xiaoyunque. Provider-specific authentication and required headers stay with the supplier; the shared helper does not send requests.
+Suppliers own their paths, query parameters, payloads, and response decoding. Drivers with identical authentication use `extensions/shared/auth.rs` to turn a `Draft` into a `Call`: plain Bearer for API keys, or Volcengine Visual signing (`cn-north-1` / `cv`) for Jimeng. Provider-specific authentication and required headers stay with the supplier; the shared helper does not send requests.
 
 Shared host runtimes enforce two key safety invariants:
-- **Paid media safety**: Image, video, audio, and transcription runners snapshot `.media-jobs/<job>.json` before submitting a paid request and never automatically retry or fail over after an uncertain outcome (`outcome_unknown`). Recovery downloads serialize under per-job locks, status calls reject model overrides, and Runway ZIP outputs validate headers, CRCs, and expansion limits without extracting or decoding pixels.
+- **Paid image safety**: The image runner chooses an account before submitting a paid request and never automatically retries or fails over after an uncertain submission outcome. It bounds polling and artifact downloads independently of the submission.
 - **Immutable fetch snapshots (`storage/snapshots.rs`)**: Continuation paging cursors bind to immutable snapshots paired with the originating extension and service ID.
 
 `wish extension search`, `inspect`, and `call` expose the exact same metadata and execution paths used by direct tool calls.

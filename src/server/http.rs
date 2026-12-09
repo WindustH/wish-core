@@ -16,7 +16,6 @@ mod image_preview;
 mod library;
 mod manage;
 mod mcp;
-mod media;
 mod media_grant;
 mod naming;
 mod pdf_preview;
@@ -96,9 +95,6 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route("/fetch/providers", get(search::fetch_list))
     .route("/fetch/providers/{id}/check", post(search::fetch_check))
     .route("/image-generation", get(search::images))
-    .route("/video-generation", get(search::videos))
-    .route("/audio-generation", get(search::audio))
-    .route("/audio-transcription", get(search::asr))
     .route("/search/providers", get(search::list))
     .route("/search/providers/{id}/check", post(search::check))
     .route("/providers", get(providers::list))
@@ -168,19 +164,12 @@ pub fn build_router(app: Arc<App>, front: Arc<WebFront>) -> Router {
     .route("/sessions/{id}/library/move", post(content::move_library_items))
     .route("/sessions/{id}/library/batch", post(content::batch_library))
     .route("/sessions/{id}/library/cleanup", post(content::cleanup_library))
-    .route(
-      "/media-presets",
-      get(|| async {
-        Json(serde_json::json!({"presets": crate::application::media_generation::presets()}))
-      }),
-    )
     .route("/sessions/{id}/blobs/{blob}", get(content::download).delete(content::delete))
     .route("/sessions/{id}/blobs/{blob}/meta", get(content::metadata))
     .route("/sessions/{id}/blobs/{blob}/library", patch(content::update_library))
     .route("/sessions/{id}/blobs/{blob}/image", get(image_preview::preview))
     .route("/sessions/{id}/blobs/{blob}/pdf", get(pdf_preview::info))
     .route("/sessions/{id}/blobs/{blob}/pdf/page", get(pdf_preview::page))
-    .route("/sessions/{id}/media/{kind}/{job}/status", post(media::status))
     .route("/sessions/{id}/blobs/{blob}/playback", post(media_grant::grant))
     .route("/sessions/{id}/config", put(sessions::set_config))
     .route("/sessions/{id}/metadata", put(sessions::set_metadata))

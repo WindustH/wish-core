@@ -14,24 +14,5 @@
       "parameters": {},
       "docs_url": "https://docs.siliconflow.cn/docs/userguide/capabilities/images"
     }
-  ],
-  "media": [
-    {
-      "id": "siliconflow_asr",
-      "name": "SiliconFlow SenseVoice",
-      "brand": "SiliconFlow",
-      "protocol": "silicon_transcription",
-      "kind": "transcription",
-      "model": "FunAudioLLM/SenseVoiceSmall",
-      "base_url": "https://api.siliconflow.cn",
-      "account_presets": [
-        "siliconflow_cn",
-        "custom"
-      ],
-      "docs_url": "https://docs.siliconflow.cn/docs/api/audio-transcriptions-post",
-      "defaults": {},
-      "resolutions": [],
-      "aspect_ratios": []
-    }
   ]
 }

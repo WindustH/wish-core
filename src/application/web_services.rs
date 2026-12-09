@@ -24,15 +24,3 @@ pub async fn check_fetch(app: &App, id: &str) -> Result<Value, ApplicationError>
 pub fn images_status(app: &App) -> Value {
   app.images.describe(&app.get_service_accounts())
 }
-
-pub fn videos_status(app: &App) -> Value {
-  app.videos.describe("video", &app.get_service_accounts())
-}
-
-pub fn audio_status(app: &App) -> Value {
-  app.audio.describe("audio", &app.get_service_accounts())
-}
-
-pub fn asr_status(app: &App) -> Value {
-  app.asr.describe("transcription", &app.get_service_accounts())
-}

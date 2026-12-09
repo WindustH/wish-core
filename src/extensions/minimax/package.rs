@@ -2,9 +2,8 @@
 use crate::extensions::package::Package;
 pub const PACKAGE: Package = Package {
   id: "minimax",
-  tools: &[&super::search_tool::REGISTRATION, &super::video_tool::REGISTRATION, &super::SPEECH],
+  tools: &[&super::search_tool::REGISTRATION],
   images: &[],
-  media: &[&super::minimax_h3_driver::DRIVER, &super::minimax_speech_driver::DRIVER],
   search: &[&super::search::CODEC],
   fetch: &[],
   presets: include_str!("presets.json"),

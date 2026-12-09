@@ -65,7 +65,7 @@ Here is a working starting point (`config.example.json` in the repo):
 | `mcp` | `{"servers": {}}` | MCP servers (`stdio` or Streamable HTTP) | Next check / start |
 | `skills` | `{"dirs": [], "disabled": []}` | Extra `SKILL.md` roots and disabled skill names | Immediate |
 | `search`, `fetch` | `{"order": [], "providers": {}}` | Web search and webpage reader services | Immediate |
-| `image_generation`, `video_generation`, `audio_generation`, `audio_transcription` | `{"order": [], "providers": {}}` | Image, video, audio, and speech-to-text services | Immediate |
+| `image_generation` | `{"order": [], "providers": {}}` | Image generation services | Immediate |
 | `usage` | `{"stream_sample_limit": 20000}` | Max 1s stream speed samples kept (`null` for unlimited) | Immediate |
 
 ## Accounts
@@ -105,8 +105,7 @@ Each key under `providers.<id>` configures a model provider.
 
 ### Extension service account pools
 
-Search, fetch, image generation, video generation, audio generation and transcription
-support the same ordered `credential_ids` binding. Omit `credential_id` entirely when
+Search, fetch, and image generation support the same ordered `credential_ids` binding. Omit `credential_id` entirely when
 using a pool. Use one account preset throughout the pool and keep the service's existing
 credential requirements. Pool support is part of the operator contract.
 
@@ -115,9 +114,8 @@ that service, even after the first account recovers. Global authentication coold
 are shared with model services; quota cooldowns are scoped to the service preset (and
 model for generation). When a read pool is cooling, a default extension call can advance
 to the next service of the same extension. Explicit service selections never cross services.
-Images, media jobs and transcription choose an account **before** the paid request.
-A lost submission response is never permission to resubmit. Durable media jobs retain
-the selected account for status and recovery, regardless of subsequent pool edits.
+Image generation chooses an account **before** the paid request.
+A lost submission response is never permission to resubmit.
 
 ### Protocols and presets
 
@@ -266,7 +264,7 @@ Each capability has an enable toggle and, for CLI-capable tools, a delivery mode
 | `web_fetch` | `true` | `web_fetch_delivery` | `"command"` |
 | `sessions` | `true` | `sessions_delivery` | `"command"` |
 | `mcp`, `skills` | `true` | — | Shell commands (`wish mcp`, `wish skill`) |
-| `image_generate`, `video_generate`, `audio_generate`, `audio_transcribe` | `false` | `*_delivery` | `"tool"` |
+| `image_generate` | `false` | `image_generate_delivery` | `"tool"` |
 
 ### Session management commands
 
@@ -336,11 +334,13 @@ For **Skills**, `wish skill` scans `SKILL.md` directories in priority order: `<s
 
 ## Extension services
 
-`search`, `fetch`, `image_generation`, `video_generation`, `audio_generation`, and `audio_transcription` share a uniform layout: an `order` list controlling priority/fallback, and a `providers` map where each entry specifies `preset`, optional `credential_id` (from `accounts`), `enabled`, `proxy_enabled`, optional `base_url`, plus `model` and `parameters` for media/ASR presets.
+`search`, `fetch`, and `image_generation` share a uniform layout: an `order` list controlling priority and a `providers` map where each entry specifies `preset`, optional `credential_id` (from `accounts`), `enabled`, `proxy_enabled`, and optional `base_url`. Image generation services also specify a `model` and optional `parameters`.
 
 You can browse every supported preset and its fields in the web UI under **Settings → Extension tools**, or query `/api/*-presets`.
 
-Image and media catalog entries may include `service: {id, name}` to group model templates under one service in the UI. For example, xAI video models share one service, while regional endpoints and different account types remain separate. The underlying template `id` still selects its wire contract; existing `preset` values and durable media jobs remain valid. Selecting another model template changes both `preset` and `model`, retaining the configured account and endpoint override.
+Image catalog entries may include `service: {id, name}` to group model templates under one service in the UI. The template `id` selects the wire contract. Selecting another model template changes both `preset` and `model`, retaining the configured account and endpoint override.
+
+Built-in video generation, audio generation, and speech-to-text are no longer available. Older configuration files still load: `video_generation`, `audio_generation`, `audio_transcription`, and their tool switches are ignored and omitted on the next configuration save. Existing entries under `accounts` are retained, as are stored session files and history. To use these capabilities, configure an external MCP server or invoke an external tool from the session shell.
 
 ## Secrets and data directory
 

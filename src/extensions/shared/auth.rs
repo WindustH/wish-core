@@ -20,7 +20,7 @@ pub(crate) fn bearer_call(
   endpoint.build_call(draft, credentials, unix_seconds())
 }
 
-/// Jimeng and Xiaoyunque share Volcengine Visual's `cn-north-1` / `cv` signing scope.
+/// Jimeng uses Volcengine Visual's `cn-north-1` / `cv` signing scope.
 pub(crate) fn volcengine_visual_call(
   base: &str,
   path: &str,

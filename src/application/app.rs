@@ -74,9 +74,6 @@ pub struct App {
   pub(super) search: SearchHub,
   pub(super) fetch: super::fetch::FetchHub,
   pub(super) images: super::image_generation::ImageHub,
-  pub(super) videos: super::media_generation::MediaHub,
-  pub(super) audio: super::media_generation::MediaHub,
-  pub(super) asr: super::media_generation::MediaHub,
   pub(super) accounts: RwLock<AccountRegistry>,
 }
 
@@ -123,9 +120,6 @@ struct PreparedConfig {
   search: PreparedSearch,
   fetch: super::fetch::PreparedFetch,
   images: super::image_generation::PreparedImages,
-  videos: super::media_generation::PreparedMedia,
-  audio: super::media_generation::PreparedMedia,
-  asr: super::media_generation::PreparedMedia,
   shell: ShellCommand,
 }
 
@@ -219,21 +213,6 @@ impl App {
         &config.proxy,
         pools.clone(),
       )?,
-      videos: super::media_generation::MediaHub::new(
-        &config.video_generation,
-        &config.proxy,
-        pools.clone(),
-      ),
-      audio: super::media_generation::MediaHub::new(
-        &config.audio_generation,
-        &config.proxy,
-        pools.clone(),
-      ),
-      asr: super::media_generation::MediaHub::new(
-        &config.audio_transcription,
-        &config.proxy,
-        pools.clone(),
-      ),
     });
     super::archives::recover(&app).await?;
     super::chat_run_projection::repair(&app).await?;
@@ -533,9 +512,6 @@ impl App {
     let search = SearchHub::prepare(&next.resolved_search()?, &next.proxy)?;
     let fetch = super::fetch::FetchHub::prepare(&next.fetch, &next.proxy)?;
     let images = super::image_generation::ImageHub::prepare(&next.image_generation, &next.proxy)?;
-    let videos = super::media_generation::MediaHub::prepare(&next.video_generation, &next.proxy);
-    let audio = super::media_generation::MediaHub::prepare(&next.audio_generation, &next.proxy);
-    let asr = super::media_generation::MediaHub::prepare(&next.audio_transcription, &next.proxy);
     let shell = next.shell.resolve(&next.proxy)?;
     if next.listen != current.listen
       || next.ssh != current.ssh
@@ -568,20 +544,10 @@ impl App {
     // Validate core budgets without creating a persistent session.
     let _ = Session::new(next.defaults.session_config())?;
     let accounts = next.build_accounts()?;
-    Ok(PreparedConfig { accounts, providers, search, fetch, images, videos, audio, asr, shell })
+    Ok(PreparedConfig { accounts, providers, search, fetch, images, shell })
   }
   async fn apply_config(&self, prepared: PreparedConfig, config: &Config) {
-    let PreparedConfig {
-      accounts,
-      mut providers,
-      search,
-      fetch,
-      images,
-      videos,
-      audio,
-      asr,
-      shell,
-    } = prepared;
+    let PreparedConfig { accounts, mut providers, search, fetch, images, shell } = prepared;
     {
       let previous = self.providers.read().unwrap();
       for (id, provider) in &mut providers {
@@ -599,9 +565,6 @@ impl App {
     self.search.apply(search);
     self.fetch.apply(fetch);
     self.images.apply(images);
-    self.videos.apply(videos);
-    self.audio.apply(audio);
-    self.asr.apply(asr);
     self.management.set_stream_sample_limit(config.usage.stream_sample_limit);
     let management = self.management.clone();
     self.lifecycle.while_open(|| {

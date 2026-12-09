@@ -338,7 +338,7 @@ fn plan_files(
   let executions = data_dir.shell(id);
   let mut job_resources = Vec::new();
   let mut retained_artifacts = protected.clone();
-  let unreadable_jobs = super::media_generation::cleanup::visit(&blobs, |path, job| {
+  let unreadable_jobs = super::legacy_media_jobs::visit(&blobs, |path, job| {
     if job.terminal() && job.id.as_ref().is_some_and(|id| names.contains(id)) {
       job_resources.push(ResourceFiles::File { path, companions: vec![] });
     } else {

@@ -29,15 +29,3 @@ pub async fn fetch_check(
 pub async fn images(State(app): State<Arc<App>>) -> Json<Value> {
   Json(web_services::images_status(&app))
 }
-
-pub async fn videos(State(app): State<Arc<App>>) -> Json<Value> {
-  Json(web_services::videos_status(&app))
-}
-
-pub async fn audio(State(app): State<Arc<App>>) -> Json<Value> {
-  Json(web_services::audio_status(&app))
-}
-
-pub async fn asr(State(app): State<Arc<App>>) -> Json<Value> {
-  Json(web_services::asr_status(&app))
-}

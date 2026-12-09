@@ -68,6 +68,7 @@ impl RunBudget {
 pub struct SessionConfig {
   pub model: String,
   pub stream: bool,
+  #[serde(deserialize_with = "deserialize_tools")]
   pub tools: Vec<Tool>,
   pub max_output_tokens: Option<u64>,
   pub reasoning: Option<ReasoningConfig>,
@@ -75,6 +76,42 @@ pub struct SessionConfig {
   pub run: RunOptions,
   #[serde(default)]
   pub compaction: Option<super::CompactionConfig>,
+}
+
+fn deserialize_tools<'de, D: serde::Deserializer<'de>>(
+  deserializer: D,
+) -> Result<Vec<Tool>, D::Error> {
+  let mut tools = <Vec<Tool> as serde::Deserialize>::deserialize(deserializer)?;
+  // Drop stale built-in definitions when reopening a saved config or context generation.
+  // Historical tool calls/results are a different schema and remain untouched.
+  tools.retain(|tool| {
+    !matches!(
+      tool.name.as_str(),
+      "video_generate"
+        | "audio_generate"
+        | "audio_transcribe"
+        | "deepseek_speech"
+        | "deepseek_transcribe"
+        | "elevenlabs_music"
+        | "elevenlabs_sound"
+        | "elevenlabs_speech"
+        | "elevenlabs_transcribe"
+        | "luma_video"
+        | "minimax_speech"
+        | "minimax_video"
+        | "openai_speech"
+        | "openai_transcribe"
+        | "runninghub_video"
+        | "runway_video"
+        | "seedance_video"
+        | "siliconflow_transcribe"
+        | "xai_speech"
+        | "xai_transcribe"
+        | "xai_video"
+        | "xiaoyunque_video"
+    )
+  });
+  Ok(tools)
 }
 
 impl SessionConfig {
@@ -311,4 +348,25 @@ fn settings_edit_gate(point: &str) {
     std::thread::park_timeout(std::time::Duration::from_secs(15));
   }
   let _ = point;
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::json;
+
+  #[test]
+  fn retired_media_tool_definitions_are_discarded_on_load() {
+    let mut config = SessionConfig::new("test");
+    config.tools =
+      ["runway_video", "xai_speech", "openai_transcribe", "openai_image", "external_tool"]
+        .map(|name| Tool { name: name.into(), description: String::new(), input_schema: json!({}) })
+        .into();
+    let decoded: SessionConfig =
+      serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+    assert_eq!(
+      decoded.tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
+      ["openai_image", "external_tool"]
+    );
+  }
 }

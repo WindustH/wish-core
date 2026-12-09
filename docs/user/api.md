@@ -26,8 +26,8 @@ curl -H 'X-Wish-Api-Contract: 3' -H 'Authorization: Bearer <operator-token>' htt
 
   Successful transport does not mean every operation succeeded. Login polls, pooled account readings and MCP catalog rows
   retain `error` and publish nullable `error_code` and `error_details`; search status uses
-  `problem`, `problem_code` and `problem_details`. Media jobs keep their phase, also exposing
-  `error_code`/`error_details`; `operation.outcome_unknown` is **not** permission to submit again.
+  `problem`, `problem_code` and `problem_details`. An `operation.outcome_unknown` error
+  is **not** permission to submit again.
   Terminal WebSocket failures keep `{type:"error",message,...}` and model-call SSE failures keep
   the `error` event with `{message,error_code,error_details}`; both still finish the stream after
   a failure. Terminal `terminal.input_writer_closed` and MCP `mcp.outcome_unknown` mean an
@@ -87,7 +87,7 @@ A folder archive uses `kind: "folder"`. Its `folders.json` contains the root ID,
 | --- | --- | --- |
 | `GET`, `PUT` | `/api/config` | Read or atomically save `config.json` (secrets masked as `<redacted>`) |
 | `GET` | `/api/defaults` | Current `defaults` and initial `SessionConfig` |
-| `GET` | `/api/provider-presets`, `/api/search-presets`, `/api/fetch-presets`, `/api/image-presets`, `/api/media-presets` | Built-in presets |
+| `GET` | `/api/provider-presets`, `/api/search-presets`, `/api/fetch-presets`, `/api/image-presets` | Built-in presets |
 | `GET` | `/api/shells`, `/api/proxy-environment`, `/api/directories` | Host shells, redacted proxy env vars, directory browser (`path=~`, `include_files=true`) |
 | `GET`, `POST` | `/api/search/providers`, `/api/search/providers/{id}/check` | Search readiness and live check |
 | `GET`, `POST` | `/api/fetch/providers`, `/api/fetch/providers/{id}/check` | Fetch readiness and live check |
@@ -125,7 +125,6 @@ A folder archive uses `kind: "folder"`. Its `folders.json` contains the root ID,
 | `POST` | `/api/sessions/{id}/answer`, `/ask` | Reply/skip `ask_user` card; ask stateless BTW side question |
 | `GET` | `/api/sessions/{id}/events` | Session event stream (SSE) |
 | `GET`, `POST` | `/api/sessions/{id}/tasks`, `/tasks/background-shell` | List/control shell tasks or release foreground shell tasks |
-| `POST` | `/api/sessions/{id}/media/{kind}/{job}/status` | Poll or refresh a durable image/video/audio job |
 
 ### History, Blobs, Usage & Bridge
 | Method | Path | Purpose |
@@ -336,7 +335,7 @@ Client binary frames contain raw input bytes (maximum 32 KiB). Text controls are
 - `POST .../folders/{folder}/open` with `{"path": "relative/file"}` registers a hidden file link for preview. `PATCH .../folders/{folder}/children` with `{"path": "relative/item", "name": "Display name"}` renames its Library label. Folder links are read-only: uploads/moves into them are rejected, and deleting a link leaves the original tree intact.
 - `GET`/`POST /api/sessions/{id}/library/bookmarks` lists/adds message bookmarks. Send `{"seq": 42}` for the whole message or `{"seq": 42, "block": 0, "start": 6, "end": 10}` for a text excerpt. Ranges are UTF-16 offsets, start-inclusive/end-exclusive; the server validates and saves the original text. Duplicate targets return the existing bookmark. `PATCH .../bookmarks/{bookmark}` accepts `{"name": "Display name"}`; `DELETE` removes only the bookmark. Each session supports up to 1,000 bookmarks. A fork starts without bookmarks because its history sequences are newly assigned; pruning history can leave a bookmark whose original record is no longer available.
 - `/image?width=384|768|1536` serves lossless WebP thumbnails, `/pdf/page?page=1` extracts standalone single-page PDFs (both support `ETag`/`304`), and `POST .../playback` issues short-lived signed URLs for `<audio>`/`<video>` tags.
-- `POST /api/sessions/{id}/library/cleanup` previews (`{"missing_links": true, "unused_hidden": true, "dry_run": true}`) or deletes eligible files while protecting files referenced by active/standby contexts, pending inputs, or unfinished media jobs (`unreadable_jobs > 0` protects hidden files until damaged job records are fixed).
+- `POST /api/sessions/{id}/library/cleanup` previews (`{"missing_links": true, "unused_hidden": true, "dry_run": true}`) or deletes eligible files while protecting files referenced by active/standby contexts, pending inputs, or unfinished historical media jobs (`unreadable_jobs > 0` protects hidden files until damaged job records are fixed).
 
 ### Usage endpoints
 

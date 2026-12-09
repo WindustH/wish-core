@@ -32,7 +32,7 @@ HTTP / SSE / CLI
     client/          upstream binding, renewal handles, retry loops
        │
     protocol/        LLM wire codecs, Endpoint/AuthScheme/SigV4/OAuth, Error taxonomy
-    extensions/      bundled vendor packages (search, fetch, image, video, audio, ASR)
+    extensions/      bundled vendor packages (search, fetch, image)
     extension_host/  neutral runner contracts and registries
        │
     transport/       single HTTP attempt, timeouts, body limits, proxy policy

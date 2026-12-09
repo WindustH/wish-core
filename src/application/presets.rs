@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::sync::OnceLock;
 
 /// One user-facing service can offer model templates with different wire contracts.
-/// Template IDs remain stable for stored configurations and durable media jobs.
+/// Template IDs remain stable for stored configurations.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct PresetService {
   pub id: String,

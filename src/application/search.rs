@@ -329,7 +329,6 @@ impl SearchHub {
           id: id.clone(),
           name: built.preset["name"].as_str().unwrap_or(id).into(),
           preset: built.config.preset.clone(),
-          kind: None,
           model: built.preset["model"].as_str().map(str::to_owned),
           reference_images: None,
           mask_editing: None,
@@ -337,7 +336,6 @@ impl SearchHub {
           image_required: None,
           image_options: None,
           precise_references: None,
-          video: None,
           enabled: built.config.enabled,
           available: usable(built, accounts).is_ok(),
         })
