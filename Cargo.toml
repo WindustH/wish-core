@@ -1,0 +1,30 @@
+[workspace]
+members = ["protocol"]
+resolver = "3"
+
+[package]
+name = "wish-core"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+base64 = "0.23"
+lru = "0.19.2"
+wish-protocol = { path = "protocol" }
+futures-util = "0.3"
+hex = "0.4"
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+sha2 = "0.11"
+thiserror = "2.0.21"
+uuid = { version = "1", features = ["v4", "serde"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+settings-edit-test-faults = []
