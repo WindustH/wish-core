@@ -38,8 +38,7 @@ impl ModelCallRecord {
   }
   /// A prefix definitely seen by this conversation call. Legacy records may have counted
   /// one request-only instruction; today's setting cannot tell us what the call sent then.
-  pub(crate) fn observed_entry_count(&self) -> u64 {
-    debug_assert_eq!(self.purpose, ModelCallPurpose::Conversation);
+  pub fn observed_entry_count(&self) -> u64 {
     self.input_entry_count.saturating_sub(u64::from(!self.input_entry_count_is_exact))
   }
 
@@ -66,45 +65,73 @@ impl ModelCallRecord {
 impl Session {
   /// Starts the record of a side call, which becomes the call the session's entries and events
   /// belong to until it completes.
-  pub(crate) fn start_model_call(
+  pub fn start_model_call(
     &mut self,
     purpose: ModelCallPurpose,
     input_entry_count: u64,
   ) -> Result<(), SessionError> {
-    self.update(move |transaction| transaction.start_model_call(purpose, input_entry_count))
+    match purpose {
+      ModelCallPurpose::CompactionTranslation => self.require_stable()?,
+      ModelCallPurpose::UpstreamCompaction
+        if matches!(self.get_state(), crate::session::SessionState::Compacting { .. }) => {}
+      _ => return Err(SessionError::UnexpectedPhase),
+    }
+    self.update(move |transaction| {
+      if let Some(id) = transaction.record.active_model_call
+        && let Some(call) =
+          transaction.store.get_item::<ModelCallRecord>(&transaction.record.model_calls, id.0)?
+        && call.status == ModelCallStatus::Running
+      {
+        return Err(SessionError::Busy);
+      }
+      transaction.start_model_call(purpose, input_entry_count)
+    })
   }
-  pub(crate) fn complete_compaction_call(
+  pub fn complete_compaction_call(
     &mut self,
     observation: CallObservation,
     status: ModelCallStatus,
   ) -> Result<(), SessionError> {
-    self.update(move |transaction| transaction.complete_model_call(observation, status))
-  }
-  /// Records a finished standby summary call and returns its ID, which the summary it produced
-  /// then carries.
-  pub(crate) fn record_completed_compaction_call(
-    &mut self,
-    observation: CallObservation,
-    input_entry_count: u64,
-  ) -> Result<ModelCallId, SessionError> {
     self.update(move |transaction| {
-      let started_at = match (observation.finished_at, observation.elapsed_ms) {
-        (Some(finished), Some(elapsed)) => Timestamp(finished.0.saturating_sub(elapsed)),
-        _ => transaction.recorded_at,
-      };
-      let mut call = transaction.new_model_call(
-        ModelCallPurpose::CompactionSummary,
-        false,
-        input_entry_count,
-        started_at,
-      )?;
-      call.finish(ModelCallStatus::Completed, observation);
-      transaction.store.append_item(&transaction.record.model_calls, &call)?;
-      Ok(call.id)
+      let id = transaction.record.active_model_call.ok_or(SessionError::UnexpectedPhase)?;
+      let call = transaction
+        .store
+        .get_item::<ModelCallRecord>(&transaction.record.model_calls, id.0)?
+        .ok_or(SessionError::UnexpectedPhase)?;
+      if !matches!(
+        call.purpose,
+        ModelCallPurpose::UpstreamCompaction | ModelCallPurpose::CompactionTranslation
+      ) || call.status != ModelCallStatus::Running
+        || status == ModelCallStatus::Running
+      {
+        return Err(SessionError::UnexpectedPhase);
+      }
+      transaction.complete_model_call(observation, status)
     })
   }
 }
 impl SessionTransaction<'_, '_> {
+  /// Records a finished standby summary call and returns its ID, which the summary it produced
+  /// then carries.
+  pub(in crate::session) fn record_completed_compaction_call(
+    &mut self,
+    observation: CallObservation,
+    input_entry_count: u64,
+  ) -> Result<ModelCallId, SessionError> {
+    let started_at = match (observation.finished_at, observation.elapsed_ms) {
+      (Some(finished), Some(elapsed)) => Timestamp(finished.0.saturating_sub(elapsed)),
+      _ => self.recorded_at,
+    };
+    let mut call = self.new_model_call(
+      ModelCallPurpose::CompactionSummary,
+      false,
+      input_entry_count,
+      started_at,
+    )?;
+    call.finish(ModelCallStatus::Completed, observation);
+    self.store.append_item(&self.record.model_calls, &call)?;
+    Ok(call.id)
+  }
   /// Starts the record of a call, made with the session's model, which the session's entries and
   /// events then belong to.
   pub(in crate::session) fn start_model_call(

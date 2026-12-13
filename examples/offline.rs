@@ -8,7 +8,7 @@ use wish_core::{
     tool::ToolExecutor,
   },
   protocol::{ContentBlock, Message, Request, Response, StopReason, StreamEvent, Tool},
-  session::{RunOutcome, Session, SessionConfig, ToolCall, ToolOutcome},
+  session::{RunOutcome, Session, SessionConfig, SessionSender, ToolCall, ToolOutcome},
   storage::{Storage, StorageOptions},
 };
 
@@ -54,8 +54,12 @@ impl ModelCaller for Offline {
     })))
   }
 }
-impl ToolExecutor for Offline {
+struct Double(SessionSender);
+impl ToolExecutor for Double {
   async fn execute(&self, call: &ToolCall, _: &ExecutionControl) -> ToolOutcome {
+    // Reading a snapshot here must neither block on the owner nor expose half a tool turn.
+    let snap = self.0.snapshot().unwrap();
+    assert!(matches!(snap.messages(), [Message::User { .. }]));
     match (call.name.as_str(), call.arguments["value"].as_i64().and_then(|v| v.checked_mul(2))) {
       ("double", Some(answer)) => ToolOutcome::Success(json!(answer)),
       _ => ToolOutcome::Failed("expected double(value: integer)".into()),
@@ -77,8 +81,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     metadata: json!(null),
     content: vec![ContentBlock::Text { text: "Double 21".into() }],
   })?;
+  let tools = Double(session.create_sender());
   let outcome =
-    executor::run(&Offline, &mut session, &Offline, &ExecutionControl::new(), |_| {}).await?;
+    executor::run(&Offline, &mut session, &tools, &ExecutionControl::new(), |_| {}).await?;
   assert!(matches!(outcome, RunOutcome::Completed));
   drop(session);
   storage.shutdown()?;

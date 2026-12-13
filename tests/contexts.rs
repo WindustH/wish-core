@@ -113,3 +113,50 @@ fn reject_wrong_session_settings_incomplete_tools_and_lost_prefix() {
   assert_eq!(s.reader().get_entries().len().unwrap(), before);
   assert_eq!(s.snapshot().unwrap().generation(), snap.generation());
 }
+
+#[test]
+fn rollback_even_after_new_entries_and_generation_were_written() {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("context.sqlite");
+  let storage = Storage::open(&path, StorageOptions::default()).unwrap();
+  let mut s = Session::create(storage.clone(), "test", SessionConfig::new("offline")).unwrap();
+  append(&mut s, "original");
+  let snapshot = s.snapshot().unwrap();
+  let history = s.reader().get_history().len().unwrap();
+  let mut view = snapshot.slice(0..0).unwrap();
+  view.push(text("replacement"));
+  let sql = rusqlite::Connection::open(path).unwrap();
+  sql.execute_batch("CREATE TRIGGER reject_update BEFORE UPDATE ON wish_objects BEGIN SELECT RAISE(ABORT, 'publication fault'); END;").unwrap();
+  let error = s.commit_context(view.clone(), CommitMode::Exact).unwrap_err();
+  assert!(error.to_string().contains("publication fault"), "{error}");
+  assert_eq!(s.snapshot().unwrap().generation(), snapshot.generation());
+  assert_eq!(s.reader().get_history().len().unwrap(), history);
+  assert_eq!(s.reader().get_entries().len().unwrap(), 1);
+  sql.execute_batch("DROP TRIGGER reject_update;").unwrap();
+  s.commit_context(view, CommitMode::Exact).unwrap();
+  drop(s);
+  let restored = Session::load(storage, "test").unwrap();
+  assert_eq!(restored.reader().get_entries().len().unwrap(), 2);
+  assert_eq!(json!(restored.snapshot().unwrap().messages()), json!([text("replacement")]));
+}
+
+#[test]
+fn preserve_source_turns_and_do_not_publish_detached_projections() {
+  let mut s = new();
+  s.import_history(vec![(
+    Message::Assistant { phase: None, metadata: json!(null), content: vec![] },
+    EntryOrigin::Imported,
+  )])
+  .unwrap();
+  let snap = s.snapshot().unwrap();
+  assert_eq!(snap.context().replay_boundaries().unwrap(), [0, 1, 3]);
+  assert!(snap.slice(0..2).unwrap().validate().is_err());
+  let projected = s.project(snap.entries()[1..].to_vec()).unwrap();
+  assert!(matches!(
+    s.commit_context(projected.context(), CommitMode::Exact),
+    Err(SessionError::StaleGeneration)
+  ));
+  let pending = s.create_sender().enqueue_message(text("queued")).unwrap();
+  assert!(s.project(vec![pending]).is_err());
+  assert_eq!(s.snapshot().unwrap().entries(), snap.entries());
+}

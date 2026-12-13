@@ -29,7 +29,7 @@ pub fn deliver_new_events(
 }
 
 /// Records `event` now, then delivers it with anything committed before it.
-pub(crate) fn record_and_deliver(
+pub fn record_and_deliver(
   session: &mut Session,
   delivered: &mut u64,
   observe: &mut impl FnMut(&SessionEvent),

@@ -3,11 +3,11 @@ mod translation;
 mod upstream;
 
 use crate::protocol::Message;
-use crate::session::statistics::ModelCallId;
 use crate::session::{EntryId, EntryOrigin, GenerationId, Session, SessionError, SessionEvent};
+use crate::session::{SessionState, statistics::CallObservation};
 pub use tokens::{TokenEstimator, TokenMeasurement, TokenMeasurementSource};
 
-/// Explicit token budgets; absence from SessionConfig disables automatic compaction.
+/// Persisted host budgets. The default executor does not interpret them.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CompactionConfig {
   pub trigger_tokens: u64,
@@ -42,19 +42,45 @@ pub enum CompactionReason {
   Manual,
 }
 
+/// Compatibility publication for hosts retaining the original history schema. The annotation
+/// function must be pure and nonblocking: only the transaction knows the final event sequence.
+pub struct ContextChange {
+  pub measurement: TokenMeasurement,
+  pub reason: CompactionReason,
+  pub annotate: fn(Option<Message>, u64, GenerationId, GenerationId) -> Message,
+}
+impl ContextChange {
+  fn annotation(
+    &self,
+    existing: Option<Message>,
+    seq: u64,
+    previous: GenerationId,
+    active: GenerationId,
+  ) -> Result<Message, SessionError> {
+    let m = (self.annotate)(existing, seq, previous, active);
+    if !matches!(m, Message::User { .. } | Message::Developer { .. }) || m.is_fixed_instruction() {
+      return Err(SessionError::InvalidInput);
+    }
+    Ok(m)
+  }
+}
 impl Session {
   /// Appends a standby summary of the span `start..end` of the active generation, which must still
   /// be `expected_active`. The first summary of a standby starts it anew, over the active prefix
   /// before the span; each later one continues where the one before it ended.
-  pub(crate) fn append_standby_summary(
+  pub fn append_standby_summary(
     &mut self,
     expected_active: GenerationId,
     start: u64,
     end: u64,
     summary: Message,
-    call: ModelCallId,
+    observation: CallObservation,
+    input_entry_count: u64,
   ) -> Result<(), SessionError> {
     self.update(move |transaction| {
+      if !matches!(summary, Message::User { .. }) {
+        return Err(SessionError::InvalidInput);
+      }
       let active = transaction.load_generation(transaction.record.active)?;
       if active.id != expected_active {
         return Err(SessionError::StaleGeneration);
@@ -63,7 +89,8 @@ impl Session {
       let expected = standby.summarized_end(&active).unwrap_or(active.compaction_cursor.max(start));
       if start != expected
         || end <= start
-        || end > transaction.store.list_len::<EntryId>(&active.entries)?
+        || end > input_entry_count
+        || input_entry_count > transaction.store.list_len::<EntryId>(&active.entries)?
       {
         return Err(SessionError::StaleGeneration);
       }
@@ -78,6 +105,7 @@ impl Session {
       }
       // The summary and its event belong to the summary's own call, not to the conversation
       // call that may be running beside it.
+      let call = transaction.record_completed_compaction_call(observation, input_entry_count)?;
       transaction.with_model_call(call, |transaction| {
         let entry = transaction.store_entry(summary, EntryOrigin::Summary)?;
         transaction.store.append_item(&standby.entries, &entry)?;
@@ -97,15 +125,20 @@ impl Session {
   /// Commits a local cutover: the standby becomes the active generation holding `entries`, which
   /// are validated and measured already, with its first unsummarized position; a new standby
   /// starts from the entries before it.
-  pub(crate) fn commit_local_compaction(
+  pub fn commit_local_compaction(
     &mut self,
-    expected_active: GenerationId,
-    entries: Vec<EntryId>,
+    candidate: super::Context,
     compaction_cursor: u64,
     removed: u64,
-    measurement: TokenMeasurement,
-    reason: CompactionReason,
+    change: ContextChange,
   ) -> Result<(), SessionError> {
+    if !matches!(self.get_state(), SessionState::Compacting { .. }) {
+      return Err(SessionError::UnexpectedPhase);
+    }
+    let (expected_active, entries) = candidate.stored_candidate(self)?;
+    if compaction_cursor > entries.len() as u64 {
+      return Err(SessionError::StaleGeneration);
+    }
     self.update(move |transaction| {
       if transaction.record.active != expected_active {
         return Err(SessionError::StaleGeneration);
@@ -132,9 +165,9 @@ impl Session {
       transaction.record_event(SessionEvent::ContextCompacted {
         previous,
         active: standby.id,
-        reason,
+        reason: change.reason,
         removed_entries: removed,
-        measurement,
+        measurement: change.measurement,
       })?;
       let mut active = transaction.load_generation(standby.id)?;
       let active_ids = transaction.store.read_from::<EntryId>(&active.entries, 0)?;
@@ -145,8 +178,8 @@ impl Session {
           summary_pos = Some((pos, entry.message.clone()));
         }
       }
-      if let Some((pos, mut message)) = summary_pos {
-        append_compaction_marker(&mut message, compaction_seq, previous, active.id);
+      if let Some((pos, message)) = summary_pos {
+        let message = change.annotation(Some(message), compaction_seq, previous, active.id)?;
         let annotated = transaction.store_entry(message, EntryOrigin::Summary)?;
         transaction.store.set_item::<EntryId>(&active.entries, pos as u64, &annotated)?;
         let next_standby = transaction.load_generation(transaction.record.standby)?;
@@ -162,18 +195,7 @@ impl Session {
             break;
           }
         }
-        let notice = Message::Developer {
-          metadata: serde_json::json!({
-            "source": "wish_compaction_notice",
-            "compaction_sequence": compaction_seq,
-            "previous_generation": previous.0,
-            "active_generation": active.id.0,
-          }),
-          fixed: Some(false),
-          content: vec![crate::protocol::ContentBlock::Text {
-            text: compaction_marker_text(compaction_seq, previous, active.id),
-          }],
-        };
+        let notice = change.annotation(None, compaction_seq, previous, active.id)?;
         let notice_entry = transaction.store_entry(notice, EntryOrigin::Summary)?;
         let mut updated: Vec<EntryId> = active_ids.iter().map(|id| **id).collect();
         updated.insert(fixed, notice_entry);
@@ -196,39 +218,5 @@ impl Session {
       }
       Ok(())
     })
-  }
-}
-
-pub(super) fn compaction_marker_text(
-  compaction_seq: u64,
-  previous: GenerationId,
-  active: GenerationId,
-) -> String {
-  format!(
-    "[Context compacted at history #{compaction_seq}, generation {} -> {}. Earlier messages remain available via history.]",
-    previous.0, active.0
-  )
-}
-
-pub(super) fn append_compaction_marker(
-  message: &mut Message,
-  compaction_seq: u64,
-  previous: GenerationId,
-  active: GenerationId,
-) {
-  use crate::protocol::ContentBlock;
-  let note = compaction_marker_text(compaction_seq, previous, active);
-  match message {
-    Message::User { content, .. } | Message::Developer { content, .. } => {
-      if let Some(ContentBlock::Text { text }) = content.last_mut() {
-        if !text.is_empty() {
-          text.push_str("\n\n");
-        }
-        text.push_str(&note);
-      } else {
-        content.push(ContentBlock::Text { text: note });
-      }
-    }
-    _ => {}
   }
 }

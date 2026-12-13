@@ -2,11 +2,12 @@
 use std::{hint::black_box, time::Instant};
 use wish_core::{
   protocol::{ContentBlock, Message},
-  session::{EntryOrigin, Session, SessionConfig},
+  session::{CommitMode, EntryOrigin, Session, SessionConfig},
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   for n in std::env::args().skip(1) {
     let n: usize = n.parse()?;
+    assert!(n >= 4, "use at least four entries");
     let mut session = Session::new(SessionConfig::new("offline"))?;
     for batch in (0..n).step_by(1000) {
       session.import_history(
@@ -49,8 +50,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       candidates[0].messages().next().unwrap(),
       candidates[1].messages().next().unwrap()
     ));
+    let candidate = snapshot.slice(n / 2..n)?;
+    let start = Instant::now();
+    session.commit_context(candidate, CommitMode::Exact)?;
+    let publish = start.elapsed();
     println!(
-      "{n}: full request {full:?}, clone {copies:?}, capture {capture:?}, 100 views {views:?}"
+      "{n}: full request {full:?}, clone {copies:?}, capture {capture:?}, 100 views {views:?}, publish half {publish:?}"
     );
   }
   Ok(())

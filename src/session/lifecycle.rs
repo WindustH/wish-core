@@ -130,7 +130,7 @@ impl Session {
       legacy_instructions_ambiguous: false,
       arrivals: Default::default(),
       deferred_input: None,
-      failed_standby_spans: Default::default(),
+      settings_epoch: 0,
     };
     session.legacy_instructions_ambiguous = session.classify_legacy_instructions()?;
     Ok(session)

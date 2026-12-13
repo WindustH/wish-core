@@ -64,7 +64,7 @@ pub struct ModelCallRecord {
 }
 
 #[derive(Default)]
-pub(crate) struct CallObservation {
+pub struct CallObservation {
   pub first_event_at: Option<Timestamp>,
   pub finished_at: Option<Timestamp>,
   pub elapsed_ms: Option<u64>,
@@ -76,7 +76,7 @@ pub(crate) struct CallObservation {
 }
 impl CallObservation {
   /// Marks the call finished now, `started` being when the caller was first asked.
-  pub(crate) fn finish(&mut self, started: std::time::Instant) {
+  pub fn finish(&mut self, started: std::time::Instant) {
     self.finished_at = Some(Timestamp::now());
     self.elapsed_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
   }

@@ -19,10 +19,11 @@ pub use crate::storage::{ChatRunOutcome, LastRun};
 pub use config::SettingsCommit;
 pub use config::{RunBudget, RunOptions};
 pub use config::{SessionConfig, ToolMode};
-pub(crate) use context::EntryRequest;
+pub use context::EntryRequest;
 pub use context::{
-  CommitMode, CompactionConfig, CompactionReason, Context, ContextSnapshot, Generation,
-  GenerationId, GenerationStatus, TokenEstimator, TokenMeasurement, TokenMeasurementSource,
+  CommitMode, CompactionConfig, CompactionReason, Context, ContextChange, ContextSnapshot,
+  Generation, GenerationId, GenerationStatus, TokenEstimator, TokenMeasurement,
+  TokenMeasurementSource,
 };
 pub use custom_instructions::{
   CustomInstructions, MAX_BYTES as MAX_CUSTOM_INSTRUCTIONS, legacy_metadata,
@@ -55,8 +56,7 @@ pub struct Session {
   legacy_instructions_ambiguous: bool,
   // An operation receives one exact pending entry, never permission to consume later Q arrivals.
   deferred_input: Option<EntryId>,
-  // A scheduling hint for this live owner, not a durable ban on manual compaction.
-  pub(crate) failed_standby_spans: std::collections::HashSet<(GenerationId, u64, u64)>,
+  settings_epoch: u64,
 }
 
 mod tool_input;

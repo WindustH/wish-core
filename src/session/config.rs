@@ -180,6 +180,10 @@ impl Session {
   pub fn set_metadata(&mut self, value: Value) -> Result<(), SessionError> {
     self.update(move |tx| tx.put_metadata(value))
   }
+  /// Owner-local revision for invalidating transient host work on a settings edit.
+  pub fn settings_epoch(&self) -> u64 {
+    self.settings_epoch
+  }
   pub fn get_config(&self) -> &SessionConfig {
     &self.record.config
   }
@@ -187,7 +191,7 @@ impl Session {
     self.require_stable()?;
     config.validate()?;
     self.update(move |tx| tx.put_config(config))?;
-    self.failed_standby_spans.clear();
+    self.settings_epoch = self.settings_epoch.wrapping_add(1);
     Ok(())
   }
   pub fn edit_settings(
@@ -217,7 +221,7 @@ impl Session {
       Ok(())
     })?;
     if changed {
-      self.failed_standby_spans.clear();
+      self.settings_epoch = self.settings_epoch.wrapping_add(1);
     }
     settings_edit_gate("after_commit");
     Ok(())
@@ -271,7 +275,7 @@ impl Session {
       tx.record_event(SessionEvent::ConfigUpdated(Box::new(immediate)))?;
       Ok(())
     })?;
-    self.failed_standby_spans.clear();
+    self.settings_epoch = self.settings_epoch.wrapping_add(1);
     Ok(())
   }
   /// Rebind a saved delivery target on upgrade, without changing the current
@@ -361,7 +365,7 @@ impl Session {
       Ok(config_changed || changed || positions.is_empty())
     })?;
     if changed {
-      self.failed_standby_spans.clear();
+      self.settings_epoch = self.settings_epoch.wrapping_add(1);
     }
     Ok(())
   }

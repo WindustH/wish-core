@@ -106,17 +106,17 @@ impl Session {
       transaction.transition_to(SessionState::Ready { completed_turns: 0, needs_model: true })
     })
   }
-  pub(crate) fn require_stable(&self) -> Result<(), SessionError> {
+  pub fn require_stable(&self) -> Result<(), SessionError> {
     if self.record.state.is_stable() { Ok(()) } else { Err(SessionError::Busy) }
   }
-  pub(crate) fn begin_compaction(&mut self) -> Result<(), SessionError> {
+  pub fn begin_compaction(&mut self) -> Result<(), SessionError> {
     self.require_stable()?;
     self.update(|transaction| {
       let resume = Box::new(transaction.record.state.clone());
       transaction.transition_to(SessionState::Compacting { resume })
     })
   }
-  pub(crate) fn end_compaction(&mut self) -> Result<(), SessionError> {
+  pub fn end_compaction(&mut self) -> Result<(), SessionError> {
     self.update(|transaction| {
       let SessionState::Compacting { resume } = transaction.record.state.clone() else {
         return Err(SessionError::UnexpectedPhase);

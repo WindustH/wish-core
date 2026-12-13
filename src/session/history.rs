@@ -49,8 +49,8 @@ impl Fact<'_> {
 }
 
 impl Session {
-  /// Records events the executor observed at the times given, one history record each.
-  pub(crate) fn record_events(
+  /// Records host-side observations. State transitions and primary call facts remain runtime-only.
+  pub fn record_events(
     &mut self,
     events: Vec<(Timestamp, SessionEvent)>,
   ) -> Result<(), SessionError> {
@@ -59,6 +59,17 @@ impl Session {
     }
     self.update(move |transaction| {
       for (recorded_at, event) in events {
+        if !matches!(
+          event,
+          SessionEvent::UpstreamCompactionStarted { .. }
+            | SessionEvent::UpstreamCompactionCompleted { .. }
+            | SessionEvent::CompactionSummaryStarted { .. }
+            | SessionEvent::CompactionSummaryFailed { .. }
+            | SessionEvent::CompactionTranslationStarted { .. }
+            | SessionEvent::Application(_)
+        ) {
+          return Err(SessionError::UnexpectedPhase);
+        }
         transaction.recorded_at = recorded_at;
         transaction.record_event(event)?;
       }

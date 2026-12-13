@@ -7,7 +7,7 @@ use crate::session::{EntryId, Session, SessionConfig, SessionError, SessionSende
 
 /// A generation's persisted entries and their one-for-one projection. The session's
 /// custom instruction is request-only: it is always sent first but has no entry position.
-pub(crate) struct EntryRequest {
+pub struct EntryRequest {
   pub entries: Vec<EntryId>,
   pub messages: Vec<Message>,
   pub settings: Request,
@@ -50,16 +50,6 @@ impl Session {
       Ok(context.into_request())
     })
   }
-  pub(crate) fn build_active_context(&self) -> Result<(Generation, EntryRequest), SessionError> {
-    self.read(|tx| tx.build_active_context())
-  }
-  /// The same projection for a compaction candidate, including legacy reasoning provenance.
-  pub(crate) fn build_entry_context(
-    &self,
-    entries: Vec<EntryId>,
-  ) -> Result<EntryRequest, SessionError> {
-    self.read(move |tx| tx.build_entry_context(entries))
-  }
 }
 impl SessionTransaction<'_, '_> {
   /// The request the active context makes, with the session's settings.
@@ -74,7 +64,10 @@ impl SessionTransaction<'_, '_> {
     let context = self.build_entry_context(entries.iter().map(|id| **id).collect())?;
     Ok((generation, context))
   }
-  fn build_entry_context(&mut self, entries: Vec<EntryId>) -> Result<EntryRequest, SessionError> {
+  pub(super) fn build_entry_context(
+    &mut self,
+    entries: Vec<EntryId>,
+  ) -> Result<EntryRequest, SessionError> {
     let instruction =
       self.record.custom_instructions.as_ref().and_then(|slot| slot.request_message());
     let mut messages = Vec::with_capacity(entries.len());

@@ -1,23 +1,33 @@
-use super::TokenMeasurement;
+use super::ContextChange;
 use crate::{
   protocol::Message,
   session::{
-    CompactionReason, EntryId, EntryOrigin, GenerationId, GenerationStatus, Session, SessionError,
-    SessionEvent,
+    ContextSnapshot, EntryId, EntryOrigin, GenerationStatus, Session, SessionError, SessionEvent,
+    SessionState,
   },
 };
 
 impl Session {
   /// Append a fresh active generation directly. The standby is not used or seeded by this path.
-  pub(crate) fn commit_upstream_compaction(
+  pub fn commit_upstream_compaction(
     &mut self,
-    expected_active: GenerationId,
-    prefix: Vec<EntryId>,
+    base: &ContextSnapshot,
     body: Vec<Message>,
     continuation: Message,
-    measurement: TokenMeasurement,
-    reason: CompactionReason,
+    change: ContextChange,
   ) -> Result<(), SessionError> {
+    if !matches!(self.get_state(), SessionState::Compacting { .. }) {
+      return Err(SessionError::UnexpectedPhase);
+    }
+    if body.is_empty() || !body.iter().all(|m| matches!(m, Message::UpstreamCompaction { .. })) {
+      return Err(SessionError::InvalidInput);
+    }
+    if !base.is_active_capture() {
+      return Err(SessionError::StaleGeneration);
+    }
+    base.check_owner(self)?;
+    let expected_active = base.generation();
+    let prefix = base.entries()[..base.fixed_prefix_len()].to_vec();
     self.update(move |transaction| {
       let active = transaction.load_generation(transaction.record.active)?;
       if active.id != expected_active {
@@ -45,12 +55,11 @@ impl Session {
       transaction.record_event(SessionEvent::ContextCompacted {
         previous: active.id,
         active: id,
-        reason,
+        reason: change.reason,
         removed_entries: original_count - prefix.len() as u64,
-        measurement,
+        measurement: change.measurement,
       })?;
-      let mut continuation = continuation;
-      super::append_compaction_marker(&mut continuation, compaction_seq, active.id, id);
+      let continuation = change.annotation(Some(continuation), compaction_seq, active.id, id)?;
       let active_gen = transaction.load_generation(id)?;
       let entry = transaction.store_entry(continuation, EntryOrigin::Summary)?;
       transaction.store.append_item(&active_gen.entries, &entry)?;

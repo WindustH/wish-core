@@ -216,7 +216,7 @@ impl Session {
     }
   }
   /// Watches for input queued through this owner's senders from now on.
-  pub(crate) fn watch_input_arrivals(&self) -> watch::Receiver<()> {
+  pub fn watch_input_arrivals(&self) -> watch::Receiver<()> {
     self.arrivals.0.subscribe()
   }
   pub fn first_deferred_input(&self) -> Result<Option<EntryId>, SessionError> {
@@ -226,7 +226,7 @@ impl Session {
     self.deferred_input = entry;
   }
   /// Only input permitted for this run wakes it at a turn or standby boundary.
-  pub(crate) fn has_queued_input(&self) -> Result<bool, SessionError> {
+  pub fn has_queued_input(&self) -> Result<bool, SessionError> {
     let claimed = self.deferred_input;
     self.read(move |tx| tx.has_permitted_input(claimed))
   }

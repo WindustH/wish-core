@@ -36,6 +36,7 @@ struct Capture {
   projection: EntryRequest,
   fixed: usize,
   writable: bool,
+  source_len: u64,
 }
 
 fn settings(record: &SessionRecord) -> Result<Vec<u8>, SessionError> {
@@ -62,6 +63,17 @@ impl SessionTransaction<'_, '_> {
         projection.entries.pop();
       }
     }
+    let source_len = projection.entries.len() as u64;
+    self.project(owner, active, projection, source_len, self.record.state.is_stable())
+  }
+  fn project(
+    &self,
+    owner: Weak<QueueSize>,
+    active: super::Generation,
+    projection: EntryRequest,
+    source_len: u64,
+    writable: bool,
+  ) -> Result<ContextSnapshot, SessionError> {
     validate_tool_pairs(projection.messages.iter())?;
     let fixed = projection.messages.iter().take_while(|m| m.is_fixed_instruction()).count();
     Ok(ContextSnapshot(Arc::new(Capture {
@@ -71,7 +83,8 @@ impl SessionTransaction<'_, '_> {
       settings: settings(self.record)?,
       projection,
       fixed,
-      writable: self.record.state.is_stable(),
+      writable,
+      source_len,
     })))
   }
 }
@@ -94,6 +107,27 @@ impl Session {
     self.read(move |tx| tx.capture(owner))
   }
 
+  /// Project an ordered selection from active and standby entries for probing. It is not a
+  /// capture of the original active list and cannot be passed to `commit_context`.
+  pub fn project(&self, entries: Vec<EntryId>) -> Result<ContextSnapshot, SessionError> {
+    let owner = Arc::downgrade(&self.queue_size);
+    self.read(move |tx| {
+      let active = tx.load_generation(tx.record.active)?;
+      let standby = tx.load_generation(tx.record.standby)?;
+      let source = tx.store.read_from::<EntryId>(&active.entries, 0)?;
+      let source_len = source.len() as u64;
+      let allowed: std::collections::HashSet<_> = source
+        .into_iter()
+        .chain(tx.store.read_from::<EntryId>(&standby.entries, 0)?)
+        .map(|id| *id)
+        .collect();
+      if let Some(&id) = entries.iter().find(|id| !allowed.contains(id)) {
+        return Err(SessionError::InvalidEntry(id));
+      }
+      let projection = tx.build_entry_context(entries)?;
+      tx.project(owner, active, projection, source_len, false)
+    })
+  }
   /// Atomically publish a candidate based on this owner. An obsolete candidate is never
   /// rebased across a generation switch, settings edit or change to the original prefix.
   /// Model-specific validation and any network reads belong before this transaction.
@@ -108,8 +142,9 @@ impl Session {
       return Err(SessionError::StaleGeneration);
     }
     context.validate()?;
+    context.preserve_fixed()?;
     if base.fixed > 0
-      && !matches!(context.parts.first(), Some(Piece::Stored(range)) if range.start==0 && range.end>=base.fixed)
+      && !matches!(context.parts.first(), Some(Piece::Stored(range)) if range.start == 0 && range.end >= base.fixed)
     {
       return Err(SessionError::InvalidEntry(base.projection.entries[0]));
     }
@@ -142,7 +177,7 @@ impl SessionTransaction<'_, '_> {
     // a replacement requested after this candidate was validated.
     for id in self.pending_ids()? {
       let entry = self.load_entry(id)?;
-      if matches!(&entry.message,Message::System{metadata,..} if metadata.get("next_generation_instruction").is_some())
+      if matches!(&entry.message, Message::System { metadata, .. } if metadata.get("next_generation_instruction").is_some())
       {
         return Err(SessionError::StaleGeneration);
       }
@@ -158,11 +193,39 @@ impl SessionTransaction<'_, '_> {
     }
     entries.extend(current[len..].iter().map(|id| **id));
     self.prepare_generation(entries)?;
-    self.activate_generation()?;
+    // With no intervening transaction, prepare already validated precisely this list (including
+    // any append-only suffix). No second SQLite pass over the message bodies is necessary.
+    self.promote_standby()?;
+    self.append_standby(&[], 0, None)?;
     Ok(self.record.active)
   }
 }
 impl ContextSnapshot {
+  pub fn projection(&self) -> &EntryRequest {
+    &self.0.projection
+  }
+  pub(super) fn check_owner(&self, session: &Session) -> Result<(), SessionError> {
+    let base = &self.0;
+    if !base.owner.ptr_eq(&Arc::downgrade(&session.queue_size))
+      || base.generation != session.record.active
+      || settings(&session.record)? != base.settings
+    {
+      return Err(SessionError::StaleGeneration);
+    }
+    let list = base.list.clone();
+    let source_len = base.source_len;
+    session.read(move |tx| {
+      let active = tx.load_generation(tx.record.active)?;
+      if active.entries != list || tx.store.list_len::<EntryId>(&list)? != source_len {
+        return Err(SessionError::StaleGeneration);
+      }
+      Ok(())
+    })
+  }
+  pub(super) fn is_active_capture(&self) -> bool {
+    self.0.writable
+  }
+
   pub fn generation(&self) -> GenerationId {
     self.0.generation
   }
@@ -242,8 +305,57 @@ impl Context {
   pub fn replay_boundaries(&self) -> Result<Vec<usize>, Error> {
     replay_boundaries(self.messages())
   }
+  /// Verify both the assembled tool protocol and where each stored span cuts its source.
+  /// Use `ModelCaller::validate_request` separately for provider-specific rendering.
   pub fn validate(&self) -> Result<(), SessionError> {
-    validate_tool_pairs(self.messages())
+    validate_tool_pairs(self.messages())?;
+    let boundaries =
+      replay_boundaries(self.snapshot.messages()).map_err(|_| SessionError::UnpairedTools)?;
+    for piece in &self.parts {
+      if let Piece::Stored(range) = piece {
+        for at in [range.start, range.end] {
+          if boundaries.binary_search(&at).is_err() {
+            return Err(SessionError::InvalidEntry(self.snapshot.entries()[at]));
+          }
+        }
+      }
+    }
+    Ok(())
+  }
+  fn preserve_fixed(&self) -> Result<(), SessionError> {
+    let mut expected = self
+      .snapshot
+      .messages()
+      .iter()
+      .enumerate()
+      .filter(|(_, m)| m.is_fixed_instruction())
+      .map(|(i, _)| i);
+    for part in &self.parts {
+      if let Piece::Stored(range) = part {
+        for i in range.clone().filter(|&i| self.snapshot.messages()[i].is_fixed_instruction()) {
+          if expected.next() != Some(i) {
+            return Err(SessionError::InvalidEntry(self.snapshot.entries()[i]));
+          }
+        }
+      }
+    }
+    if let Some(i) = expected.next() {
+      return Err(SessionError::InvalidEntry(self.snapshot.entries()[i]));
+    }
+    Ok(())
+  }
+  pub(super) fn stored_candidate(
+    self,
+    session: &Session,
+  ) -> Result<(GenerationId, Vec<EntryId>), SessionError> {
+    self.snapshot.check_owner(session)?;
+    self.validate()?;
+    let mut entries = Vec::with_capacity(self.len);
+    for part in self.parts {
+      let Piece::Stored(range) = part else { return Err(SessionError::InvalidInput) };
+      entries.extend_from_slice(&self.snapshot.entries()[range]);
+    }
+    Ok((self.snapshot.generation(), entries))
   }
   fn visible(&self) -> impl Iterator<Item = &Message> {
     self
@@ -261,6 +373,8 @@ impl Context {
         total.saturating_add(estimator.estimate_message(m))
       })
   }
+  /// Materialize for inference. This permits incomplete candidates for inspection; call
+  /// `validate` before sending. Publication always validates independently.
   pub fn request(&self) -> Request {
     Request {
       conversation: self.visible().cloned().collect(),

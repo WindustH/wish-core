@@ -29,7 +29,7 @@ impl Generation {
   /// How far into `active` this standby replaces it - to the end of the last span summarized, or
   /// to the length `active` had when the standby was prepared - when it was prepared from `active`.
   /// A standby summary starts there.
-  pub(crate) fn summarized_end(&self, active: &Generation) -> Option<u64> {
+  pub fn summarized_end(&self, active: &Generation) -> Option<u64> {
     self.source.filter(|(id, _)| *id == active.id).map(|(_, end)| end)
   }
 }
@@ -61,21 +61,32 @@ impl SessionTransaction<'_, '_> {
     let pending: std::collections::HashSet<_> = self.pending_ids()?.into_iter().collect();
     let mut validator = ToolPairValidator::default();
     let mut compaction_cursor = 0;
-    for (position, id) in entries.into_iter().enumerate() {
-      let entry = self.load_entry(id)?;
-      if entry.origin == EntryOrigin::Input && pending.contains(&id) {
-        return Err(SessionError::PendingInput(id));
+    let mut entry_count = 0;
+    let mut entries = entries.into_iter();
+    loop {
+      let ids: Vec<_> = entries.by_ref().take(128).collect();
+      if ids.is_empty() {
+        break;
       }
-      validator.accept(&entry.message)?;
-      if entry.origin == EntryOrigin::Summary
-        || matches!(entry.message, crate::protocol::Message::UpstreamCompaction { .. })
-      {
-        compaction_cursor = position as u64 + 1;
+      let rows = self
+        .store
+        .gather::<crate::session::Entry>(&self.record.entries, ids.iter().map(|id| id.0 as u64))?;
+      for (&id, row) in ids.iter().zip(rows) {
+        let entry = row.ok_or(SessionError::InvalidEntry(id))?;
+        if entry.origin == EntryOrigin::Input && pending.contains(&id) {
+          return Err(SessionError::PendingInput(id));
+        }
+        validator.accept(&entry.message)?;
+        entry_count += 1;
+        if entry.origin == EntryOrigin::Summary
+          || matches!(entry.message, crate::protocol::Message::UpstreamCompaction { .. })
+        {
+          compaction_cursor = entry_count;
+        }
       }
-      self.store.append_item(&standby.entries, &id)?;
+      self.store.append_items(&standby.entries, &ids)?;
     }
     validator.finish()?;
-    let entry_count = self.store.list_len::<EntryId>(&standby.entries)?;
     standby.compaction_cursor = compaction_cursor;
     standby.source = Some((active.id, source_length));
     self.save_generation(&standby)?;

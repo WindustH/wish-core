@@ -21,9 +21,34 @@ impl Session {
     failure: Option<RunOutcome>,
     config: SessionConfig,
   ) -> Result<(), SessionError> {
+    self.require_stable()?;
     config.validate()?;
     self.update(move |transaction| {
       if transaction.record.active != expected_active {
+        return Err(SessionError::StaleGeneration);
+      }
+      // A handoff may replace one opaque item and omit other opaque items. It must not
+      // splice in entries from a different generation, drop a turn or consume queued input.
+      let active = transaction.load_generation(expected_active)?;
+      let ids = transaction.store.read_from::<EntryId>(&active.entries, 0)?;
+      if !matches!(replacement, Message::UpstreamCompaction { .. })
+        || prefix.len() >= ids.len()
+        || ids[..prefix.len()].iter().map(|id| **id).ne(prefix.iter().copied())
+      {
+        return Err(SessionError::StaleGeneration);
+      }
+      let mut rest = suffix.iter().peekable();
+      for (index, id) in ids[prefix.len()..].iter().enumerate() {
+        if index != 0 && rest.peek() == Some(&id.as_ref()) {
+          rest.next();
+        } else if !matches!(
+          transaction.load_entry(**id)?.message,
+          Message::UpstreamCompaction { .. }
+        ) {
+          return Err(SessionError::StaleGeneration);
+        }
+      }
+      if rest.next().is_some() {
         return Err(SessionError::StaleGeneration);
       }
       // The generations below take the new config.
@@ -49,6 +74,8 @@ impl Session {
       })?;
       transaction.record_event(SessionEvent::ConfigUpdated(Box::new(config)))?;
       Ok(())
-    })
+    })?;
+    self.settings_epoch = self.settings_epoch.wrapping_add(1);
+    Ok(())
   }
 }

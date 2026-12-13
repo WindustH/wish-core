@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// How a logical model call ended.
-pub(in crate::executor) enum ModelResult {
+pub enum ModelResult {
   Complete(Response, bool),
   Interrupted(PartialResponse),
   Failed(RunOutcome),
@@ -23,15 +23,15 @@ pub(in crate::executor) enum ModelResult {
 
 /// The continuation policy for a logical call; neither policy changes reported usage.
 #[derive(Clone, Copy)]
-pub(in crate::executor) enum ContinuationBudget {
+pub enum ContinuationBudget {
   Conversation,
-  Summary { segments: u32, output_tokens: u64 },
+  Bounded { segments: u32, output_tokens: u64 },
 }
 impl ContinuationBudget {
-  /// Tighten a known cap before validating the first summary request. An implicit provider
+  /// Tighten a known cap before validating the first bounded request. An implicit provider
   /// default stays implicit, since sending a new cap could actually raise it.
-  pub fn cap_summary_request(self, caller: &impl ModelCaller, request: &mut Request) {
-    if let Self::Summary { output_tokens, .. } = self {
+  pub fn cap_request(self, caller: &impl ModelCaller, request: &mut Request) {
+    if let Self::Bounded { output_tokens, .. } = self {
       tighten_output_cap(caller, request, output_tokens);
     }
   }
@@ -49,7 +49,7 @@ fn tighten_output_cap(caller: &impl ModelCaller, request: &mut Request, remainin
 /// Calls the model for `request`, continuing past output limits, and returns how the call ended
 /// with its observation. `estimator` estimates each completed request, to calibrate later
 /// estimates by; without one nothing is estimated.
-pub(in crate::executor) async fn execute_model(
+pub async fn execute_model(
   model_caller: &impl ModelCaller,
   request: &Request,
   control: &ExecutionControl,
@@ -66,7 +66,7 @@ pub(in crate::executor) async fn execute_model(
   let mut segments = 0;
   let (max_segments, mut remaining_output) = match budget {
     ContinuationBudget::Conversation => (8, 262_144u64),
-    ContinuationBudget::Summary { segments, output_tokens } => (segments, output_tokens),
+    ContinuationBudget::Bounded { segments, output_tokens } => (segments, output_tokens),
   };
   let mut stream_recoveries = 0u32;
   loop {
@@ -91,17 +91,17 @@ pub(in crate::executor) async fn execute_model(
         estimator.map(|estimator| estimator.estimate_request(&continuation.request));
     }
     if let SegmentResult::OutputLimited(partial) = result {
-      let is_summary = matches!(budget, ContinuationBudget::Summary { .. });
+      let is_bounded = matches!(budget, ContinuationBudget::Bounded { .. });
       let spent = match observation.usage.output_tokens.filter(|tokens| *tokens > 0) {
         Some(tokens) => tokens,
-        // Missing usage must not buy another summary segment for free. Charge its requested
+        // Missing usage must not buy another bounded segment for free. Charge its requested
         // cap, or the entire remainder if no cap could be sent or thinking can lift it.
-        None if is_summary && continuation.request.reasoning.is_none() => continuation
+        None if is_bounded && continuation.request.reasoning.is_none() => continuation
           .request
           .max_output_tokens
           .filter(|limit| *limit > 0)
           .unwrap_or(remaining_output),
-        None if is_summary => remaining_output,
+        None if is_bounded => remaining_output,
         None => 0,
       };
       let spent = spent.max(observation.usage.reasoning_tokens.unwrap_or_default());
@@ -110,7 +110,7 @@ pub(in crate::executor) async fn execute_model(
         result = SegmentResult::Failed(RunOutcome::StreamFailed(Box::new(partial)));
       } else {
         continuation.append_cut_output(partial.get_continuation_messages());
-        if is_summary {
+        if is_bounded {
           tighten_output_cap(model_caller, &mut continuation.request, remaining_output);
         }
         continuation.usage = Some(usage);
