@@ -60,3 +60,24 @@ pub fn omit_unsupported_side_call_tools(caller: &impl ModelCaller, request: &mut
     }
   }
 }
+
+/// Count a candidate without recording a turn. A configured provider failure is not an
+/// invitation to silently return a local estimate. Cancellation is distinct from failure.
+pub async fn measure(
+  caller: &impl ModelCaller,
+  control: &crate::executor::ExecutionControl,
+  request: &Request,
+  estimator: crate::session::TokenEstimator,
+  calibration: Option<f64>,
+) -> Result<Option<crate::session::TokenMeasurement>, Error> {
+  use crate::session::{TokenMeasurement, TokenMeasurementSource};
+  let Some(result) = control.run_until_cancelled(caller.count_tokens(request)).await else {
+    return Ok(None);
+  };
+  Ok(Some(match result? {
+    Some(count) => {
+      TokenMeasurement { tokens: count.input_tokens, source: TokenMeasurementSource::ProviderCount }
+    }
+    None => estimator.measure(request, calibration),
+  }))
+}

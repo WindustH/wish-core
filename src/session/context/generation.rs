@@ -49,7 +49,7 @@ impl Session {
   }
 }
 impl SessionTransaction<'_, '_> {
-  fn prepare_generation(
+  pub(super) fn prepare_generation(
     &mut self,
     entries: impl IntoIterator<Item = EntryId>,
   ) -> Result<(), SessionError> {
@@ -88,7 +88,7 @@ impl SessionTransaction<'_, '_> {
     })?;
     Ok(())
   }
-  fn activate_generation(&mut self) -> Result<(), SessionError> {
+  pub(super) fn activate_generation(&mut self) -> Result<(), SessionError> {
     let active = self.load_generation(self.record.active)?;
     let mut standby = self.load_generation(self.record.standby)?;
     let Some((source, source_length)) = standby.source else {

@@ -101,15 +101,37 @@ impl Transaction<'_> {
     if position >= self.list_len::<T>(list)? {
       return Ok(None);
     }
+    self.read_known_item(list, position)
+  }
+  /// Gather only the selected rows, preserving order and holes. Check list type and
+  /// length once per batch, not once per reference in the context.
+  pub(crate) fn gather<T: StoredValue>(
+    &mut self,
+    list: &ListId,
+    positions: impl Iterator<Item = u64>,
+  ) -> Result<Vec<Option<Arc<T>>>, StorageError> {
+    let length = self.list_len::<T>(list)?;
+    positions
+      .map(|pos| if pos < length { self.read_known_item(list, pos) } else { Ok(None) })
+      .collect()
+  }
+  fn read_known_item<T: StoredValue>(
+    &mut self,
+    list: &ListId,
+    position: u64,
+  ) -> Result<Option<Arc<T>>, StorageError> {
     let key = CacheKey::Item(list.0.clone(), position);
     if let Some(value) = self.load_cached(&key) {
       return Ok(Some(value));
     }
-    let bytes: Vec<u8> = self.sql.query_row(
-      concat!("SELECT value FROM wish_items WHERE list=", list_key!(), " AND position=?2"),
-      params![list.0, position as i64],
-      |row| row.get(0),
-    )?;
+    let bytes: Vec<u8> = self
+      .sql
+      .prepare_cached(concat!(
+        "SELECT value FROM wish_items WHERE list=",
+        list_key!(),
+        " AND position=?2"
+      ))?
+      .query_row(params![list.0, position as i64], |row| row.get(0))?;
     if bytes.is_empty() {
       return Ok(None);
     }

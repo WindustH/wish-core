@@ -1,9 +1,9 @@
-use super::{Generation, validate_tool_pairs};
+use super::Generation;
 use crate::protocol::{Message, Request, model_use::request::ToolChoice};
-use crate::session::persistence::{SessionRecord, SessionTransaction};
+use crate::session::Entry;
+use crate::session::persistence::SessionTransaction;
 use crate::session::statistics::ModelCallRecord;
-use crate::session::{EntryId, Session, SessionConfig, SessionError, SessionSender, SessionState};
-use crate::utils::time::Timestamp;
+use crate::session::{EntryId, Session, SessionConfig, SessionError, SessionSender};
 
 /// A generation's persisted entries and their one-for-one projection. The session's
 /// custom instruction is request-only: it is always sent first but has no entry position.
@@ -78,20 +78,28 @@ impl SessionTransaction<'_, '_> {
     let instruction =
       self.record.custom_instructions.as_ref().and_then(|slot| slot.request_message());
     let mut messages = Vec::with_capacity(entries.len());
-    for &id in &entries {
-      let entry = self.load_entry(id)?;
-      let mut message = entry.message.clone();
-      // Old entries already retain their call id. Recover the model in this read-only
-      // projection so retries, context inspection and forks need no history migration.
-      if let Message::Reasoning { source_model, .. } = &mut message
-        && source_model.is_none()
-        && let Some(id) = entry.model_call_id
-        && let Some(call) =
-          self.store.get_item::<ModelCallRecord>(&self.record.model_calls, id.0)?
-      {
-        *source_model = Some(call.model.clone());
+    for chunk in entries.chunks(128) {
+      let rows =
+        self.store.gather::<Entry>(&self.record.entries, chunk.iter().map(|id| id.0 as u64))?;
+      for (&id, row) in chunk.iter().zip(rows) {
+        let entry = row.ok_or(SessionError::InvalidEntry(id))?;
+        let call_id = entry.model_call_id;
+        let mut message = match std::sync::Arc::try_unwrap(entry) {
+          Ok(owned) => owned.message,
+          Err(shared) => shared.message.clone(),
+        };
+        // Old entries already retain their call id. Recover the model in this read-only
+        // projection so retries, context inspection and forks need no history migration.
+        if let Message::Reasoning { source_model, .. } = &mut message
+          && source_model.is_none()
+          && let Some(id) = call_id
+          && let Some(call) =
+            self.store.get_item::<ModelCallRecord>(&self.record.model_calls, id.0)?
+        {
+          *source_model = Some(call.model.clone());
+        }
+        messages.push(message);
       }
-      messages.push(message);
     }
     redact_legacy_entries(&mut messages, self.record.last_run.map(|r| r.sequence));
     let settings = self.record.config.build_request(Vec::new());
@@ -118,24 +126,7 @@ impl SessionSender {
   /// Atomically snapshot committed context without borrowing the running session.
   /// An in-flight tool batch is excluded as a whole, including its assistant turn.
   pub fn build_context_snapshot(&self) -> Result<Request, SessionError> {
-    let key = self.key.clone();
-    self.storage.rehearse(move |store| {
-      let mut record = (*store.load_object::<SessionRecord>(&key)?).clone();
-      let pending_tools = matches!(record.state, SessionState::ExecutingTools { .. });
-      let mut request =
-        SessionTransaction { record: &mut record, store, key: &key, recorded_at: Timestamp::now() }
-          .build_request()?;
-      if pending_tools {
-        while matches!(
-          request.conversation.last(),
-          Some(Message::Assistant { .. } | Message::Reasoning { .. } | Message::ToolUse { .. })
-        ) {
-          request.conversation.pop();
-        }
-      }
-      validate_tool_pairs(request.conversation.iter())?;
-      Ok(request)
-    })
+    Ok(self.snapshot()?.into_request())
   }
 }
 // Preserve historical retention limits and compaction positions without replaying transient instructions.

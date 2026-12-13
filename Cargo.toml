@@ -15,7 +15,7 @@ lru = "0.19.2"
 wish-protocol = { path = "protocol" }
 futures-util = "0.3"
 hex = "0.4"
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.11"

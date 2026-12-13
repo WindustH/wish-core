@@ -21,8 +21,8 @@ pub use config::{RunBudget, RunOptions};
 pub use config::{SessionConfig, ToolMode};
 pub(crate) use context::EntryRequest;
 pub use context::{
-  CompactionConfig, CompactionReason, Generation, GenerationId, GenerationStatus, TokenEstimator,
-  TokenMeasurement, TokenMeasurementSource,
+  CommitMode, CompactionConfig, CompactionReason, Context, ContextSnapshot, Generation,
+  GenerationId, GenerationStatus, TokenEstimator, TokenMeasurement, TokenMeasurementSource,
 };
 pub use custom_instructions::{
   CustomInstructions, MAX_BYTES as MAX_CUSTOM_INSTRUCTIONS, legacy_metadata,

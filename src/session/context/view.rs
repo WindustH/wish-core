@@ -1,0 +1,270 @@
+//! Owned, immutable capture; slicing and concatenation copy ranges, not message bodies.
+//! No database lock, transaction or session borrow survives the capture.
+use super::{EntryRequest, GenerationId, validate_tool_pairs};
+use crate::{
+  protocol::{Message, Request, error::Error, model_use::context::replay_boundaries},
+  session::{
+    EntryId, EntryOrigin, Session, SessionError, SessionSender, SessionState, TokenEstimator,
+    persistence::{SessionRecord, SessionTransaction},
+    queue::QueueSize,
+  },
+  storage::{ListId, StorageError},
+  utils::time::Timestamp,
+};
+use std::{
+  ops::Range,
+  sync::{Arc, Weak},
+};
+
+/// Which changes between snapshot and publication can be accepted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CommitMode {
+  Exact,
+  /// Preserve the complete suffix appended since capture, never unconsumed queue entries.
+  AppendOnly,
+}
+
+/// A capture belongs to one open session incarnation, not just its reusable string ID.
+/// The trusted request-only instruction is outside the numbered entries.
+#[derive(Clone)]
+pub struct ContextSnapshot(Arc<Capture>);
+struct Capture {
+  owner: Weak<QueueSize>,
+  generation: GenerationId,
+  list: ListId,
+  settings: Vec<u8>,
+  projection: EntryRequest,
+  fixed: usize,
+  writable: bool,
+}
+
+fn settings(record: &SessionRecord) -> Result<Vec<u8>, SessionError> {
+  serde_json::to_vec(&(
+    &record.config,
+    &record.custom_instructions,
+    &record.next_generation_tools,
+    &record.next_generation_instructions,
+    record.last_run,
+  ))
+  .map_err(|e| StorageError::from(e).into())
+}
+
+impl SessionTransaction<'_, '_> {
+  fn capture(&mut self, owner: Weak<QueueSize>) -> Result<ContextSnapshot, SessionError> {
+    let (active, mut projection) = self.build_active_context()?;
+    if matches!(self.record.state, SessionState::ExecutingTools { .. }) {
+      // A call and every result in the batch form one replay unit. Never expose a half turn.
+      while matches!(
+        projection.messages.last(),
+        Some(Message::Assistant { .. } | Message::Reasoning { .. } | Message::ToolUse { .. })
+      ) {
+        projection.messages.pop();
+        projection.entries.pop();
+      }
+    }
+    validate_tool_pairs(projection.messages.iter())?;
+    let fixed = projection.messages.iter().take_while(|m| m.is_fixed_instruction()).count();
+    Ok(ContextSnapshot(Arc::new(Capture {
+      owner,
+      generation: active.id,
+      list: active.entries,
+      settings: settings(self.record)?,
+      projection,
+      fixed,
+      writable: self.record.state.is_stable(),
+    })))
+  }
+}
+
+impl SessionSender {
+  /// Capture even during a model or tool call. Such a partial-boundary view is read-only.
+  pub fn snapshot(&self) -> Result<ContextSnapshot, SessionError> {
+    let owner = Arc::downgrade(&self.queue_size);
+    let key = self.key.clone();
+    self.storage.rehearse(move |store| {
+      let mut record = (*store.load_object::<SessionRecord>(&key)?).clone();
+      SessionTransaction { record: &mut record, store, key: &key, recorded_at: Timestamp::now() }
+        .capture(owner)
+    })
+  }
+}
+impl Session {
+  pub fn snapshot(&self) -> Result<ContextSnapshot, SessionError> {
+    let owner = Arc::downgrade(&self.queue_size);
+    self.read(move |tx| tx.capture(owner))
+  }
+
+  /// Atomically publish a candidate based on this owner. An obsolete candidate is never
+  /// rebased across a generation switch, settings edit or change to the original prefix.
+  /// Model-specific validation and any network reads belong before this transaction.
+  pub fn commit_context(
+    &mut self,
+    context: Context,
+    mode: CommitMode,
+  ) -> Result<GenerationId, SessionError> {
+    self.require_stable()?;
+    let base = &context.snapshot.0;
+    if !base.writable || !base.owner.ptr_eq(&Arc::downgrade(&self.queue_size)) {
+      return Err(SessionError::StaleGeneration);
+    }
+    context.validate()?;
+    if base.fixed > 0
+      && !matches!(context.parts.first(), Some(Piece::Stored(range)) if range.start==0 && range.end>=base.fixed)
+    {
+      return Err(SessionError::InvalidEntry(base.projection.entries[0]));
+    }
+    self.update_with_durability(true, move |tx| tx.commit_view(context, mode))
+  }
+}
+impl SessionTransaction<'_, '_> {
+  fn commit_view(
+    &mut self,
+    context: Context,
+    mode: CommitMode,
+  ) -> Result<GenerationId, SessionError> {
+    let base = &context.snapshot.0;
+    let active = self.load_generation(self.record.active)?;
+    if active.id != base.generation
+      || active.entries != base.list
+      || settings(self.record)? != base.settings
+    {
+      return Err(SessionError::StaleGeneration);
+    }
+    let current = self.store.read_from::<EntryId>(&active.entries, 0)?;
+    let len = base.projection.entries.len();
+    if current.len() < len
+      || (mode == CommitMode::Exact && current.len() != len)
+      || current[..len].iter().map(|id| **id).ne(base.projection.entries.iter().copied())
+    {
+      return Err(SessionError::StaleGeneration);
+    }
+    // Managed instruction changes are installed by switch_active. Do not silently include
+    // a replacement requested after this candidate was validated.
+    for id in self.pending_ids()? {
+      let entry = self.load_entry(id)?;
+      if matches!(&entry.message,Message::System{metadata,..} if metadata.get("next_generation_instruction").is_some())
+      {
+        return Err(SessionError::StaleGeneration);
+      }
+    }
+    let mut entries = Vec::with_capacity(context.len + current.len() - len);
+    for part in context.parts {
+      match part {
+        Piece::Stored(range) => entries.extend_from_slice(&base.projection.entries[range]),
+        Piece::Inline(message) => {
+          entries.push(self.store_entry(Arc::unwrap_or_clone(message), EntryOrigin::Context)?)
+        }
+      }
+    }
+    entries.extend(current[len..].iter().map(|id| **id));
+    self.prepare_generation(entries)?;
+    self.activate_generation()?;
+    Ok(self.record.active)
+  }
+}
+impl ContextSnapshot {
+  pub fn generation(&self) -> GenerationId {
+    self.0.generation
+  }
+  pub fn entries(&self) -> &[EntryId] {
+    &self.0.projection.entries
+  }
+  pub fn messages(&self) -> &[Message] {
+    &self.0.projection.messages
+  }
+  pub fn fixed_prefix_len(&self) -> usize {
+    self.0.fixed
+  }
+  pub fn context(&self) -> Context {
+    self.slice(0..self.entries().len()).expect("whole range")
+  }
+  pub fn slice(&self, range: Range<usize>) -> Result<Context, SessionError> {
+    let mut result = Context { snapshot: self.clone(), parts: Vec::new(), len: 0 };
+    result.extend(range)?;
+    Ok(result)
+  }
+  /// Materialize the unmodified snapshot, moving rather than copying on the single-owner path.
+  pub fn into_request(self) -> Request {
+    match Arc::try_unwrap(self.0) {
+      Ok(capture) => capture.projection.into_request(),
+      Err(shared) => Self(shared).context().request(),
+    }
+  }
+}
+
+#[derive(Clone)]
+enum Piece {
+  Stored(Range<usize>),
+  Inline(Arc<Message>),
+}
+/// A flat sequence of ranges over one snapshot and optional new messages. No chains of views.
+#[derive(Clone)]
+pub struct Context {
+  snapshot: ContextSnapshot,
+  parts: Vec<Piece>,
+  len: usize,
+}
+impl Context {
+  pub fn len(&self) -> usize {
+    self.len
+  }
+  pub fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+  /// All ranges are coordinates in the original snapshot, not in the mutable candidate.
+  pub fn extend(&mut self, range: Range<usize>) -> Result<&mut Self, SessionError> {
+    if range.start > range.end || range.end > self.snapshot.entries().len() {
+      return Err(StorageError::InvalidRange.into());
+    }
+    if !range.is_empty() {
+      self.len = self.len.checked_add(range.len()).ok_or(StorageError::InvalidRange)?;
+      if let Some(Piece::Stored(last)) = self.parts.last_mut()
+        && last.end == range.start
+      {
+        last.end = range.end;
+      } else {
+        self.parts.push(Piece::Stored(range));
+      }
+    }
+    Ok(self)
+  }
+  pub fn push(&mut self, message: Message) -> &mut Self {
+    self.parts.push(Piece::Inline(Arc::new(message)));
+    self.len += 1;
+    self
+  }
+  pub fn messages(&self) -> impl Iterator<Item = &Message> {
+    self.parts.iter().flat_map(|part| match part {
+      Piece::Stored(range) => self.snapshot.messages()[range.clone()].iter(),
+      Piece::Inline(message) => std::slice::from_ref(message.as_ref()).iter(),
+    })
+  }
+  pub fn replay_boundaries(&self) -> Result<Vec<usize>, Error> {
+    replay_boundaries(self.messages())
+  }
+  pub fn validate(&self) -> Result<(), SessionError> {
+    validate_tool_pairs(self.messages())
+  }
+  fn visible(&self) -> impl Iterator<Item = &Message> {
+    self
+      .snapshot
+      .0
+      .projection
+      .instruction()
+      .into_iter()
+      .chain(self.messages().filter(|m| m.get_metadata()["event_retired"] != true))
+  }
+  pub fn estimate(&self, estimator: TokenEstimator) -> u64 {
+    self
+      .visible()
+      .fold(estimator.estimate_request(&self.snapshot.0.projection.settings), |total, m| {
+        total.saturating_add(estimator.estimate_message(m))
+      })
+  }
+  pub fn request(&self) -> Request {
+    Request {
+      conversation: self.visible().cloned().collect(),
+      ..self.snapshot.0.projection.settings.clone()
+    }
+  }
+}

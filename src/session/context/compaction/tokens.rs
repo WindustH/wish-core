@@ -87,3 +87,17 @@ pub struct TokenMeasurement {
   pub tokens: u64,
   pub source: TokenMeasurementSource,
 }
+
+impl TokenEstimator {
+  /// Local measurement with optional calibration from a previous physical request.
+  pub fn measure(&self, request: &Request, calibration: Option<f64>) -> TokenMeasurement {
+    let tokens = self.estimate_request(request);
+    match calibration {
+      Some(ratio) if ratio.is_finite() && ratio >= 0.0 => TokenMeasurement {
+        tokens: (tokens as f64 * ratio).ceil() as u64,
+        source: TokenMeasurementSource::CalibratedEstimate,
+      },
+      _ => TokenMeasurement { tokens, source: TokenMeasurementSource::Estimate },
+    }
+  }
+}
