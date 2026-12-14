@@ -170,7 +170,7 @@ impl SessionTransaction<'_, '_> {
         self.store.read_from::<EntryId>(&activated.entries, 0)?.iter().enumerate()
       {
         let entry = self.load_entry(**id)?;
-        if let crate::protocol::Message::System { metadata, .. } = &entry.message {
+        if let crate::protocol::Message::System { metadata, content } = &entry.message {
           if metadata.get("next_generation_instruction").is_some() {
             continue;
           }
@@ -180,13 +180,22 @@ impl SessionTransaction<'_, '_> {
             if !installed.insert(source.to_owned()) {
               continue;
             }
-            let replacement = self.store_entry(
-              crate::protocol::Message::System {
-                metadata: serde_json::json!({"source":source}),
-                content: vec![crate::protocol::ContentBlock::Text { text: text.clone() }],
-              },
-              EntryOrigin::Context,
-            )?;
+            // Once installed, a managed instruction is immutable. Re-emitting it on
+            // every switch would change the identity of an otherwise stable prefix.
+            let target = serde_json::json!({"source":source});
+            let replacement = if *metadata == target
+              && matches!(content.as_slice(), [crate::protocol::ContentBlock::Text { text: current }] if current == text)
+            {
+              **id
+            } else {
+              self.store_entry(
+                crate::protocol::Message::System {
+                  metadata: target,
+                  content: vec![crate::protocol::ContentBlock::Text { text: text.clone() }],
+                },
+                EntryOrigin::Context,
+              )?
+            };
             entries.push(replacement);
             if (position as u64) < activated.compaction_cursor {
               cursor += 1;

@@ -160,3 +160,88 @@ fn preserve_source_turns_and_do_not_publish_detached_projections() {
   assert!(s.project(vec![pending]).is_err());
   assert_eq!(s.snapshot().unwrap().entries(), snap.entries());
 }
+
+fn standby_ids(session: &Session) -> Vec<wish_core::session::EntryId> {
+  let standby = session.get_standby_generation().unwrap();
+  session.reader().read_generation_entry_ids(standby.id).unwrap()
+}
+fn summarize(session: &mut Session, start: u64, end: u64) {
+  let active = session.get_active_generation().unwrap();
+  session
+    .append_standby_summary(active.id, start, end, text("summary"), Default::default(), end)
+    .unwrap();
+}
+
+#[test]
+fn edits_carry_only_complete_unchanged_summary_spans_without_recording_new_calls() {
+  for (remove, retained) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2), (6, 3)] {
+    let mut s = new();
+    // Identical text is deliberately not interchangeable with another entry.
+    for _ in 2..8 {
+      append(&mut s, "same");
+    }
+    for start in [0, 2, 4] {
+      summarize(&mut s, start, start + 2);
+    }
+    let summaries = standby_ids(&s);
+    let base = s.snapshot().unwrap();
+    let mut edit = base.slice(0..remove).unwrap();
+    edit.extend(remove + 1..8).unwrap().retain_standby_prefix();
+    let generation = s.commit_context(edit, CommitMode::Exact).unwrap();
+    assert_eq!(standby_ids(&s), summaries[..retained]);
+    assert_eq!(
+      s.get_standby_generation().unwrap().source,
+      (retained > 0).then_some((generation, 2 * retained as u64))
+    );
+    assert_eq!(s.reader().get_model_calls().len().unwrap(), 3);
+    assert_eq!(s.get_active_generation().unwrap().compaction_cursor, 0);
+    summarize(&mut s, 2 * retained as u64, 7);
+    assert_eq!(standby_ids(&s).len(), retained + 1);
+  }
+}
+
+#[test]
+fn repeated_edits_across_reopen_keep_promoted_summaries_and_respect_replay_boundaries() {
+  let store = Storage::open_in_memory(StorageOptions::default()).unwrap();
+  let mut s = Session::create(store.clone(), "edit", SessionConfig::new("offline")).unwrap();
+  s.import_history(vec![(text("prior"), EntryOrigin::Summary)]).unwrap();
+  for _ in 0..5 {
+    append(&mut s, "question");
+  }
+  summarize(&mut s, 1, 2);
+  summarize(&mut s, 2, 4);
+  let before = standby_ids(&s);
+  let mut edit = s.snapshot().unwrap().slice(0..5).unwrap();
+  edit.retain_standby_prefix();
+  s.commit_context(edit, CommitMode::Exact).unwrap();
+  assert_eq!(standby_ids(&s), before);
+  drop(s);
+  let mut s = Session::load(store, "edit").unwrap();
+  let base = s.snapshot().unwrap();
+  let mut edit = base.slice(0..4).unwrap();
+  // The new note now belongs to the unit that used to end at position four.
+  edit.push(Message::Assistant {
+    metadata: json!(null),
+    phase: None,
+    content: vec![ContentBlock::Text { text: "note".into() }],
+  });
+  edit.extend(4..5).unwrap().retain_standby_prefix();
+  let generation = s.commit_context(edit, CommitMode::Exact).unwrap();
+  assert_eq!(s.get_active_generation().unwrap().compaction_cursor, 1);
+  assert_eq!(standby_ids(&s), before[..2]);
+  assert_eq!(s.get_standby_generation().unwrap().source, Some((generation, 2)));
+}
+
+#[test]
+fn a_foreign_standby_plan_cannot_reuse_same_positions_for_different_entries() {
+  let mut s = new();
+  summarize(&mut s, 0, 1);
+  let foreign = standby_ids(&s);
+  let edit = s.snapshot().unwrap().slice(1..2).unwrap();
+  s.commit_context(edit, CommitMode::Exact).unwrap();
+  s.prepare_standby_generation(foreign).unwrap();
+  let mut edit = s.snapshot().unwrap().context();
+  edit.push(text("tail")).retain_standby_prefix();
+  s.commit_context(edit, CommitMode::Exact).unwrap();
+  assert!(standby_ids(&s).is_empty());
+}

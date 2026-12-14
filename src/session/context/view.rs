@@ -182,6 +182,18 @@ impl SessionTransaction<'_, '_> {
         return Err(SessionError::StaleGeneration);
       }
     }
+    // Take only entry IDs before prepare replaces the standby list. Never carry work
+    // across a new replay unit formed by a splice (e.g. an inserted assistant note).
+    let retained = if context.retain_standby && current.len() == len {
+      let cuts = context.replay_boundaries().map_err(|_| SessionError::UnpairedTools)?;
+      let prefix = match context.parts.first() {
+        Some(Piece::Stored(range)) if range.start == 0 => range.end,
+        _ => 0,
+      };
+      self.standby_prefix(&active, base.projection.entries.as_slice(), prefix, &cuts)?
+    } else {
+      None
+    };
     let mut entries = Vec::with_capacity(context.len + current.len() - len);
     for part in context.parts {
       match part {
@@ -196,6 +208,17 @@ impl SessionTransaction<'_, '_> {
     // With no intervening transaction, prepare already validated precisely this list (including
     // any append-only suffix). No second SQLite pass over the message bodies is necessary.
     self.promote_standby()?;
+    if let Some((ids, end)) = retained {
+      // Promotion can install deferred instructions, changing even an untouched prefix.
+      let next = self.load_generation(self.record.active)?;
+      let installed = self.store.read_page::<EntryId>(&next.entries, 0, end)?;
+      if next.compaction_cursor == active.compaction_cursor
+        && installed.items.iter().map(|id| **id).eq(base.projection.entries[..end].iter().copied())
+      {
+        self.append_standby(&ids, ids.len() as u64, Some((next.id, end as u64)))?;
+        return Ok(next.id);
+      }
+    }
     self.append_standby(&[], 0, None)?;
     Ok(self.record.active)
   }
@@ -242,7 +265,8 @@ impl ContextSnapshot {
     self.slice(0..self.entries().len()).expect("whole range")
   }
   pub fn slice(&self, range: Range<usize>) -> Result<Context, SessionError> {
-    let mut result = Context { snapshot: self.clone(), parts: Vec::new(), len: 0 };
+    let mut result =
+      Context { snapshot: self.clone(), parts: Vec::new(), len: 0, retain_standby: false };
     result.extend(range)?;
     Ok(result)
   }
@@ -266,8 +290,14 @@ pub struct Context {
   snapshot: ContextSnapshot,
   parts: Vec<Piece>,
   len: usize,
+  retain_standby: bool,
 }
 impl Context {
+  /// On publication, keep completed standby summaries covering an unchanged,
+  /// replayable source prefix. Does not summarize, charge or change the view itself.
+  pub fn retain_standby_prefix(&mut self) {
+    self.retain_standby = true;
+  }
   pub fn len(&self) -> usize {
     self.len
   }
